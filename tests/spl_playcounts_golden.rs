@@ -6,10 +6,10 @@
 //! PlayCounts tests verify the mhdp binary parser and positional merge logic.
 
 use rpodlib::{
-    playcounts::{merge_playcounts, parse_play_counts, parse_itunesstats, PlayCount},
     itunesdb::Track,
+    playcounts::{merge_playcounts, parse_itunesstats, parse_play_counts, PlayCount},
     ItunesDb, LimitSort, LimitType, Playlist, SplAction, SplActionType, SplField, SplFieldType,
-    SplMatch, SplPref, SplRule, SplRules, SplRuleValue,
+    SplMatch, SplPref, SplRule, SplRuleValue, SplRules,
 };
 
 // ---------------------------------------------------------------------------
@@ -19,23 +19,51 @@ use rpodlib::{
 struct Builder(Vec<u8>);
 
 impl Builder {
-    fn new() -> Self { Self(Vec::new()) }
-    fn pos(&self) -> usize { self.0.len() }
-    fn push_bytes(&mut self, b: &[u8]) { self.0.extend_from_slice(b); }
-    fn push_magic(&mut self, m: &[u8; 4]) { self.push_bytes(m); }
-    fn push_u8(&mut self, v: u8) { self.0.push(v); }
-    fn push_u16_le(&mut self, v: u16) { self.push_bytes(&v.to_le_bytes()); }
-    fn push_u32_le(&mut self, v: u32) { self.push_bytes(&v.to_le_bytes()); }
-    fn push_u32_be(&mut self, v: u32) { self.push_bytes(&v.to_be_bytes()); }
-    fn push_u64_le(&mut self, v: u64) { self.push_bytes(&v.to_le_bytes()); }
-    fn push_u64_be(&mut self, v: u64) { self.push_bytes(&v.to_be_bytes()); }
-    fn push_i64_be(&mut self, v: i64) { self.push_bytes(&v.to_be_bytes()); }
-    fn push_i32_le(&mut self, v: i32) { self.push_bytes(&v.to_le_bytes()); }
-    fn push_zeros(&mut self, n: usize) { self.0.extend(std::iter::repeat(0u8).take(n)); }
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+    fn pos(&self) -> usize {
+        self.0.len()
+    }
+    fn push_bytes(&mut self, b: &[u8]) {
+        self.0.extend_from_slice(b);
+    }
+    fn push_magic(&mut self, m: &[u8; 4]) {
+        self.push_bytes(m);
+    }
+    fn push_u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn push_u16_le(&mut self, v: u16) {
+        self.push_bytes(&v.to_le_bytes());
+    }
+    fn push_u32_le(&mut self, v: u32) {
+        self.push_bytes(&v.to_le_bytes());
+    }
+    fn push_u32_be(&mut self, v: u32) {
+        self.push_bytes(&v.to_be_bytes());
+    }
+    fn push_u64_le(&mut self, v: u64) {
+        self.push_bytes(&v.to_le_bytes());
+    }
+    fn push_u64_be(&mut self, v: u64) {
+        self.push_bytes(&v.to_be_bytes());
+    }
+    fn push_i64_be(&mut self, v: i64) {
+        self.push_bytes(&v.to_be_bytes());
+    }
+    fn push_i32_le(&mut self, v: i32) {
+        self.push_bytes(&v.to_le_bytes());
+    }
+    fn push_zeros(&mut self, n: usize) {
+        self.0.extend(std::iter::repeat(0u8).take(n));
+    }
     fn patch_u32_le(&mut self, pos: usize, v: u32) {
         self.0[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
     }
-    fn build(self) -> Vec<u8> { self.0 }
+    fn build(self) -> Vec<u8> {
+        self.0
+    }
 }
 
 const MAC_EPOCH_DIFF: u32 = 2_082_844_800;
@@ -69,17 +97,17 @@ fn push_mhod_splpref(
     let payload_len = 14usize;
     let total_len = (24 + payload_len) as u32;
     b.push_magic(b"mhod");
-    b.push_u32_le(24);         // header_len
-    b.push_u32_le(total_len);  // total_len
-    b.push_u32_le(50);         // MHOD_SPLPREF
-    b.push_zeros(8);           // header padding
-    // payload
+    b.push_u32_le(24); // header_len
+    b.push_u32_le(total_len); // total_len
+    b.push_u32_le(50); // MHOD_SPLPREF
+    b.push_zeros(8); // header padding
+                     // payload
     b.push_u8(live_update as u8);
     b.push_u8(check_rules as u8);
     b.push_u8(check_limits as u8);
     b.push_u8(limit_type);
     b.push_u8(limit_sort_raw);
-    b.push_zeros(3);           // padding +5..+7
+    b.push_zeros(3); // padding +5..+7
     b.push_u32_le(limit_value);
     b.push_u8(match_checked_only as u8);
     b.push_u8(limitsort_opposite as u8);
@@ -104,37 +132,28 @@ fn push_mhod_splpref(
 
 /// Emit an SPL numeric rule (INT / DATE / BOOLEAN / PLAYLIST / BINARY_AND).
 /// `fromunits` is typically 1 for simple comparisons, 0 otherwise.
-fn push_spl_numeric_rule(
-    b: &mut Builder,
-    field: u32,
-    action: u32,
-    fromvalue: u64,
-    fromunits: u64,
-) {
+fn push_spl_numeric_rule(b: &mut Builder, field: u32, action: u32, fromvalue: u64, fromunits: u64) {
     b.push_u32_be(field);
     b.push_u32_be(action);
-    b.push_zeros(44);          // per-rule padding
-    b.push_u32_be(0x44);       // length = 68 bytes
-    // payload
+    b.push_zeros(44); // per-rule padding
+    b.push_u32_be(0x44); // length = 68 bytes
+                         // payload
     b.push_u64_be(fromvalue);
-    b.push_i64_be(0);          // fromdate
+    b.push_i64_be(0); // fromdate
     b.push_u64_be(fromunits);
-    b.push_u64_be(0);          // tovalue
-    b.push_i64_be(0);          // todate
-    b.push_u64_be(0);          // tounits
-    b.push_u32_be(0);          // unk052
-    b.push_u32_be(0);          // unk056
-    b.push_u32_be(0);          // unk060
-    b.push_u32_be(0);          // unk064
-    b.push_u32_be(0);          // unk068
+    b.push_u64_be(0); // tovalue
+    b.push_i64_be(0); // todate
+    b.push_u64_be(0); // tounits
+    b.push_u32_be(0); // unk052
+    b.push_u32_be(0); // unk056
+    b.push_u32_be(0); // unk060
+    b.push_u32_be(0); // unk064
+    b.push_u32_be(0); // unk068
 }
 
 /// Emit an SPL string rule (STRING fields).  `text` is encoded as UTF-16 BE.
 fn push_spl_string_rule(b: &mut Builder, field: u32, action: u32, text: &str) {
-    let utf16_be: Vec<u8> = text
-        .encode_utf16()
-        .flat_map(|u| u.to_be_bytes())
-        .collect();
+    let utf16_be: Vec<u8> = text.encode_utf16().flat_map(|u| u.to_be_bytes()).collect();
     let length = utf16_be.len() as u32;
     b.push_u32_be(field);
     b.push_u32_be(action);
@@ -144,23 +163,29 @@ fn push_spl_string_rule(b: &mut Builder, field: u32, action: u32, text: &str) {
 }
 
 /// Build and emit a complete MHOD 51 with an explicit rule count.
-fn emit_mhod_splrules(b: &mut Builder, unk004: u32, match_op: u32, numrules: u32, rules_bytes: &[u8]) {
+fn emit_mhod_splrules(
+    b: &mut Builder,
+    unk004: u32,
+    match_op: u32,
+    numrules: u32,
+    rules_bytes: &[u8],
+) {
     let slst_header_len = 136usize;
     let slst_total = slst_header_len + rules_bytes.len();
     let mhod_total = 24 + slst_total;
 
     b.push_magic(b"mhod");
-    b.push_u32_le(24);                 // mhod header_len
-    b.push_u32_le(mhod_total as u32);  // mhod total_len
-    b.push_u32_le(51);                 // MHOD_SPLRULES
-    b.push_zeros(8);                   // header padding
+    b.push_u32_le(24); // mhod header_len
+    b.push_u32_le(mhod_total as u32); // mhod total_len
+    b.push_u32_le(51); // MHOD_SPLRULES
+    b.push_zeros(8); // header padding
 
     // SLst header (136 bytes, big-endian)
-    b.push_magic(b"SLst");             // +0
-    b.push_u32_be(unk004);             // +4
-    b.push_u32_be(numrules);           // +8
-    b.push_u32_be(match_op);           // +12
-    b.push_zeros(136 - 16);            // +16..+135 padding
+    b.push_magic(b"SLst"); // +0
+    b.push_u32_be(unk004); // +4
+    b.push_u32_be(numrules); // +8
+    b.push_u32_be(match_op); // +12
+    b.push_zeros(136 - 16); // +16..+135 padding
     b.push_bytes(rules_bytes);
 }
 
@@ -176,24 +201,24 @@ fn build_spl_db(spl_mhod_count: u32, mhod_bytes: &[u8]) -> Vec<u8> {
     // mhbd (0x70 bytes)
     b.push_magic(b"mhbd");
     b.push_u32_le(0x70); // header_len
-    b.push_u32_le(0);    // total_len (not used by parser)
-    b.push_u32_le(0);    // padding
-    b.push_u32_le(19);   // version
-    b.push_u32_le(2);    // mhsd_count
+    b.push_u32_le(0); // total_len (not used by parser)
+    b.push_u32_le(0); // padding
+    b.push_u32_le(19); // version
+    b.push_u32_le(2); // mhsd_count
     b.push_u64_le(0x0102030405060708);
-    b.push_zeros(76);    // pad to +0x6c
-    b.push_i32_le(0);    // tz_offset
+    b.push_zeros(76); // pad to +0x6c
+    b.push_i32_le(0); // tz_offset
 
     // mhsd type 1 (empty track list)
     let mhsd1_start = b.pos();
     b.push_magic(b"mhsd");
     b.push_u32_le(16); // header_len
     let mhsd1_total_pos = b.pos();
-    b.push_u32_le(0);  // backfilled
-    b.push_u32_le(1);  // type=1
+    b.push_u32_le(0); // backfilled
+    b.push_u32_le(1); // type=1
     b.push_magic(b"mhlt");
     b.push_u32_le(12); // header_len
-    b.push_u32_le(0);  // track_count=0
+    b.push_u32_le(0); // track_count=0
     b.patch_u32_le(mhsd1_total_pos, (b.pos() - mhsd1_start) as u32);
 
     // mhsd type 2 (playlist section)
@@ -201,27 +226,27 @@ fn build_spl_db(spl_mhod_count: u32, mhod_bytes: &[u8]) -> Vec<u8> {
     b.push_magic(b"mhsd");
     b.push_u32_le(16);
     let mhsd2_total_pos = b.pos();
-    b.push_u32_le(0);  // backfilled
-    b.push_u32_le(2);  // type=2
+    b.push_u32_le(0); // backfilled
+    b.push_u32_le(2); // type=2
     b.push_magic(b"mhlp");
     b.push_u32_le(12);
-    b.push_u32_le(1);  // playlist_count=1
+    b.push_u32_le(1); // playlist_count=1
 
     // mhyp (smart playlist, no mhip entries)
     let mhyp_start = b.pos();
     b.push_magic(b"mhyp");
-    b.push_u32_le(48);  // header_len
+    b.push_u32_le(48); // header_len
     let mhyp_total_pos = b.pos();
-    b.push_u32_le(0);   // backfilled
+    b.push_u32_le(0); // backfilled
     b.push_u32_le(spl_mhod_count); // mhod_count
-    b.push_u32_le(0);   // mhip_count=0
-    b.push_u8(0);       // pl_type (not master)
+    b.push_u32_le(0); // mhip_count=0
+    b.push_u8(0); // pl_type (not master)
     b.push_zeros(3);
-    b.push_u32_le(0);   // timestamp
+    b.push_u32_le(0); // timestamp
     b.push_u64_le(0xDEAD_BEEF_1234_5678); // id
     b.push_zeros(6);
-    b.push_u16_le(0);   // podcast_flag
-    b.push_u32_le(0);   // sort_order
+    b.push_u16_le(0); // podcast_flag
+    b.push_u32_le(0); // sort_order
     assert_eq!(b.pos() - mhyp_start, 48);
 
     // Emit the caller-provided MHOD bytes
@@ -242,14 +267,14 @@ fn spl_pref_fields_parse_correctly() {
     let mut mhod_buf = Builder::new();
     push_mhod_splpref(
         &mut mhod_buf,
-        true,    // live_update
-        true,    // check_rules
-        false,   // check_limits
-        0x03,    // limit_type = Songs
-        0x17,    // limit_sort_raw = HighestRating
-        25,      // limit_value
-        false,   // match_checked_only
-        false,   // limitsort_opposite
+        true,  // live_update
+        true,  // check_rules
+        false, // check_limits
+        0x03,  // limit_type = Songs
+        0x17,  // limit_sort_raw = HighestRating
+        25,    // limit_value
+        false, // match_checked_only
+        false, // limitsort_opposite
     );
     let data = build_spl_db(1, &mhod_buf.build());
     let db = ItunesDb::parse(&data).expect("spl pref db should parse");
@@ -272,7 +297,17 @@ fn spl_pref_fields_parse_correctly() {
 fn spl_pref_limitsort_opposite_sets_high_bit() {
     let mut mhod_buf = Builder::new();
     // limitsort_raw = 0x17 (HighestRating), opposite flag set → 0x80000017 = LowestRating
-    push_mhod_splpref(&mut mhod_buf, false, false, false, 0x05, 0x17, 0, false, true);
+    push_mhod_splpref(
+        &mut mhod_buf,
+        false,
+        false,
+        false,
+        0x05,
+        0x17,
+        0,
+        false,
+        true,
+    );
     let data = build_spl_db(1, &mhod_buf.build());
     let db = ItunesDb::parse(&data).expect("should parse");
     let pref = db.playlists[0].spl_pref.as_ref().unwrap();
@@ -306,7 +341,13 @@ fn spl_rules_int_rule_parse() {
     assert_eq!(rule.action, SplAction(0x0000_0010));
     assert_eq!(rule.field.field_type(), SplFieldType::Int);
 
-    let SplRuleValue::Numeric { fromvalue, fromunits, tovalue, .. } = &rule.value else {
+    let SplRuleValue::Numeric {
+        fromvalue,
+        fromunits,
+        tovalue,
+        ..
+    } = &rule.value
+    else {
         panic!("expected Numeric value");
     };
     assert_eq!(*fromvalue, 60);
@@ -333,7 +374,9 @@ fn spl_rules_string_rule_parse() {
 
     let rule = &rules.rules[0];
     assert_eq!(rule.field.field_type(), SplFieldType::String);
-    let SplRuleValue::String(s) = &rule.value else { panic!("expected String value") };
+    let SplRuleValue::String(s) = &rule.value else {
+        panic!("expected String value")
+    };
     assert_eq!(s, "Rock");
 }
 
@@ -342,7 +385,7 @@ fn spl_rules_two_rules() {
     // Two rules: RATING >= 60 (int), ARTIST (0x04) IS "ABBA" (string)
     let mut rules_buf = Builder::new();
     push_spl_numeric_rule(&mut rules_buf, 0x19, 0x0000_0001, 60, 1); // IS_INT
-    push_spl_string_rule(&mut rules_buf, 0x04, 0x0100_0001, "ABBA");   // IS_STRING
+    push_spl_string_rule(&mut rules_buf, 0x04, 0x0100_0001, "ABBA"); // IS_STRING
     let rules_bytes = rules_buf.build();
 
     let mut mhod_buf = Builder::new();
@@ -364,7 +407,17 @@ fn spl_pref_and_rules_both_set_is_spl() {
     push_spl_numeric_rule(&mut rules_buf, 0x16, 0x0000_0001, 0, 1); // PLAYCOUNT IS_INT 0
 
     let mut mhod_buf = Builder::new();
-    push_mhod_splpref(&mut mhod_buf, true, true, false, 0x03, 0x02, 10, false, false);
+    push_mhod_splpref(
+        &mut mhod_buf,
+        true,
+        true,
+        false,
+        0x03,
+        0x02,
+        10,
+        false,
+        false,
+    );
     emit_mhod_splrules(&mut mhod_buf, 0, 0, 1, &rules_buf.build());
     let data = build_spl_db(2, &mhod_buf.build());
     let db = ItunesDb::parse(&data).expect("should parse");
@@ -405,8 +458,13 @@ fn spl_date_rule_mac_to_unix_conversion() {
     let db = ItunesDb::parse(&data).expect("should parse");
 
     let rule = &db.playlists[0].spl_rules.as_ref().unwrap().rules[0];
-    let SplRuleValue::Numeric { fromvalue, .. } = &rule.value else { panic!() };
-    assert_eq!(*fromvalue, UNIX_2009, "Mac epoch must be converted to Unix epoch");
+    let SplRuleValue::Numeric { fromvalue, .. } = &rule.value else {
+        panic!()
+    };
+    assert_eq!(
+        *fromvalue, UNIX_2009,
+        "Mac epoch must be converted to Unix epoch"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -427,15 +485,15 @@ fn build_play_counts_binary(
     let mut b = Builder::new();
     // mhdp header (0x60 = 96 bytes)
     b.push_magic(b"mhdp");
-    b.push_u32_le(0x60);           // header_length
-    b.push_u32_le(entry_length);   // entry_length
-    b.push_u32_le(1);              // entry_num
-    b.push_zeros(0x60 - 16);       // pad to 0x60
+    b.push_u32_le(0x60); // header_length
+    b.push_u32_le(entry_length); // entry_length
+    b.push_u32_le(1); // entry_num
+    b.push_zeros(0x60 - 16); // pad to 0x60
 
     // Entry at offset 0x60
-    b.push_u32_le(playcount);       // +0
+    b.push_u32_le(playcount); // +0
     b.push_u32_le(mac_time_played); // +4
-    b.push_u32_le(bookmark_time);   // +8
+    b.push_u32_le(bookmark_time); // +8
     if entry_length >= 0x10 {
         b.push_u32_le(rating.unwrap_or(0)); // +12
     }
@@ -444,7 +502,7 @@ fn build_play_counts_binary(
     }
     if entry_length >= 0x1c {
         b.push_u32_le(skip_count.unwrap_or(0)); // +20
-        b.push_u32_le(mac_skip.unwrap_or(0));   // +24
+        b.push_u32_le(mac_skip.unwrap_or(0)); // +24
         b.push_zeros(4); // pad to entry_length
     }
     // Pad remaining bytes to hit entry_length exactly.
@@ -505,15 +563,15 @@ fn play_counts_big_endian_file() {
     data[0..4].copy_from_slice(b"pdhm");
     // Flip all u32 fields in the header (header_len at 4, entry_length at 8, entry_num at 12).
     for off in [4usize, 8, 12] {
-        let le = u32::from_le_bytes(data[off..off+4].try_into().unwrap());
-        data[off..off+4].copy_from_slice(&le.to_be_bytes());
+        let le = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+        data[off..off + 4].copy_from_slice(&le.to_be_bytes());
     }
     // Flip the 3 u32 fields in the single entry (at 0x60).
     let entry_start = 0x60usize;
     for i in 0..3 {
         let off = entry_start + i * 4;
-        let le = u32::from_le_bytes(data[off..off+4].try_into().unwrap());
-        data[off..off+4].copy_from_slice(&le.to_be_bytes());
+        let le = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+        data[off..off + 4].copy_from_slice(&le.to_be_bytes());
     }
     let pcs = parse_play_counts(&data).expect("big-endian mhdp should parse");
     assert_eq!(pcs[0].playcount, 5);
@@ -525,12 +583,20 @@ fn play_counts_big_endian_file() {
 // ---------------------------------------------------------------------------
 
 fn make_track(id: u32, play_count: u32) -> Track {
-    Track { id, play_count, ..Default::default() }
+    Track {
+        id,
+        play_count,
+        ..Default::default()
+    }
 }
 
 #[test]
 fn merge_updates_play_count_and_recent() {
-    let pc = vec![PlayCount { playcount: 4, time_played: 9999, ..Default::default() }];
+    let pc = vec![PlayCount {
+        playcount: 4,
+        time_played: 9999,
+        ..Default::default()
+    }];
     let mut tracks = vec![make_track(1, 10)];
     merge_playcounts(&mut tracks, pc);
     assert_eq!(tracks[0].play_count, 14);
@@ -540,7 +606,10 @@ fn merge_updates_play_count_and_recent() {
 
 #[test]
 fn merge_zero_playcount_leaves_play_count_unchanged() {
-    let pc = vec![PlayCount { playcount: 0, ..Default::default() }];
+    let pc = vec![PlayCount {
+        playcount: 0,
+        ..Default::default()
+    }];
     let mut tracks = vec![make_track(1, 7)];
     merge_playcounts(&mut tracks, pc);
     assert_eq!(tracks[0].play_count, 7); // 7 + 0 = 7
@@ -550,8 +619,14 @@ fn merge_zero_playcount_leaves_play_count_unchanged() {
 #[test]
 fn merge_excess_playcounts_ignored() {
     let pc = vec![
-        PlayCount { playcount: 1, ..Default::default() },
-        PlayCount { playcount: 2, ..Default::default() }, // extra — no track for this
+        PlayCount {
+            playcount: 1,
+            ..Default::default()
+        },
+        PlayCount {
+            playcount: 2,
+            ..Default::default()
+        }, // extra — no track for this
     ];
     let mut tracks = vec![make_track(1, 0)];
     merge_playcounts(&mut tracks, pc);
@@ -560,16 +635,30 @@ fn merge_excess_playcounts_ignored() {
 
 #[test]
 fn merge_mark_unplayed_cleared_when_nonzero() {
-    let pc = vec![PlayCount { playcount: 1, ..Default::default() }];
-    let mut tracks = vec![Track { id: 1, mark_unplayed: false, ..Default::default() }];
+    let pc = vec![PlayCount {
+        playcount: 1,
+        ..Default::default()
+    }];
+    let mut tracks = vec![Track {
+        id: 1,
+        mark_unplayed: false,
+        ..Default::default()
+    }];
     merge_playcounts(&mut tracks, pc);
     assert!(tracks[0].mark_unplayed);
 }
 
 #[test]
 fn merge_rating_updates_app_rating() {
-    let pc = vec![PlayCount { rating: Some(100), ..Default::default() }];
-    let mut tracks = vec![Track { id: 1, rating: 40, ..Default::default() }];
+    let pc = vec![PlayCount {
+        rating: Some(100),
+        ..Default::default()
+    }];
+    let mut tracks = vec![Track {
+        id: 1,
+        rating: 40,
+        ..Default::default()
+    }];
     merge_playcounts(&mut tracks, pc);
     assert_eq!(tracks[0].rating, 100);
     assert_eq!(tracks[0].app_rating, 40);
@@ -587,15 +676,15 @@ fn itunesstats_new_format_basic() {
     let entry_num: u32 = 1;
     let mut data = Vec::new();
     data.extend_from_slice(&entry_num.to_le_bytes()); // offset 0
-    data.extend_from_slice(&[0u8; 4]);                // offset 4 (pad)
-    // entry at offset 8:
+    data.extend_from_slice(&[0u8; 4]); // offset 4 (pad)
+                                       // entry at offset 8:
     data.extend_from_slice(&entry_len.to_le_bytes()); // +0 entry_length
-    data.extend_from_slice(&0u32.to_le_bytes());      // +4 bookmark_time
-    data.extend_from_slice(&3u32.to_le_bytes());      // +8 playcount
-    data.extend_from_slice(&MAC_2009.to_le_bytes());  // +12 time_played
-    data.extend_from_slice(&1u32.to_le_bytes());      // +16 skip_count
-    data.extend_from_slice(&0u32.to_le_bytes());      // +20 last_skipped
-    data.extend_from_slice(&[0u8; 8]);                // +24..+31 unknowns
+    data.extend_from_slice(&0u32.to_le_bytes()); // +4 bookmark_time
+    data.extend_from_slice(&3u32.to_le_bytes()); // +8 playcount
+    data.extend_from_slice(&MAC_2009.to_le_bytes()); // +12 time_played
+    data.extend_from_slice(&1u32.to_le_bytes()); // +16 skip_count
+    data.extend_from_slice(&0u32.to_le_bytes()); // +20 last_skipped
+    data.extend_from_slice(&[0u8; 8]); // +24..+31 unknowns
 
     let pcs = parse_itunesstats(&data).expect("new iTunesStats should parse");
     assert_eq!(pcs.len(), 1);
@@ -659,7 +748,10 @@ fn date_rule_in_the_last(field: u32, action: u32, fromdate: i64, fromunits: u64)
 // String field (SONG_NAME = 0x02)
 #[test]
 fn eval_string_is() {
-    let t = Track { title: Some("Bohemian Rhapsody".into()), ..Default::default() };
+    let t = Track {
+        title: Some("Bohemian Rhapsody".into()),
+        ..Default::default()
+    };
     assert!(str_rule(0x02, 0x01000001, "Bohemian Rhapsody").eval(&t, &[]));
     assert!(str_rule(0x02, 0x01000001, "bohemian rhapsody").eval(&t, &[])); // case fold
     assert!(!str_rule(0x02, 0x01000001, "Something Else").eval(&t, &[]));
@@ -667,35 +759,50 @@ fn eval_string_is() {
 
 #[test]
 fn eval_string_is_not() {
-    let t = Track { title: Some("Stairway to Heaven".into()), ..Default::default() };
+    let t = Track {
+        title: Some("Stairway to Heaven".into()),
+        ..Default::default()
+    };
     assert!(str_rule(0x02, 0x03000001, "Hotel California").eval(&t, &[]));
     assert!(!str_rule(0x02, 0x03000001, "stairway to heaven").eval(&t, &[]));
 }
 
 #[test]
 fn eval_string_contains() {
-    let t = Track { artist: Some("The Beatles".into()), ..Default::default() };
+    let t = Track {
+        artist: Some("The Beatles".into()),
+        ..Default::default()
+    };
     assert!(str_rule(0x04, 0x01000002, "beatles").eval(&t, &[])); // case-insensitive
     assert!(!str_rule(0x04, 0x01000002, "Stones").eval(&t, &[]));
 }
 
 #[test]
 fn eval_string_does_not_contain() {
-    let t = Track { genre: Some("Rock".into()), ..Default::default() };
+    let t = Track {
+        genre: Some("Rock".into()),
+        ..Default::default()
+    };
     assert!(str_rule(0x08, 0x03000002, "Jazz").eval(&t, &[]));
     assert!(!str_rule(0x08, 0x03000002, "rock").eval(&t, &[]));
 }
 
 #[test]
 fn eval_string_starts_with() {
-    let t = Track { album: Some("Led Zeppelin IV".into()), ..Default::default() };
+    let t = Track {
+        album: Some("Led Zeppelin IV".into()),
+        ..Default::default()
+    };
     assert!(str_rule(0x03, 0x01000004, "led").eval(&t, &[]));
     assert!(!str_rule(0x03, 0x01000004, "Zeppelin").eval(&t, &[]));
 }
 
 #[test]
 fn eval_string_ends_with() {
-    let t = Track { album: Some("Led Zeppelin IV".into()), ..Default::default() };
+    let t = Track {
+        album: Some("Led Zeppelin IV".into()),
+        ..Default::default()
+    };
     assert!(str_rule(0x03, 0x01000008, "iv").eval(&t, &[])); // case fold
     assert!(!str_rule(0x03, 0x01000008, "Led").eval(&t, &[]));
 }
@@ -703,42 +810,60 @@ fn eval_string_ends_with() {
 #[test]
 fn eval_string_missing_field_is_false() {
     // title is None — all string rules should return false
-    let t = Track { title: None, ..Default::default() };
+    let t = Track {
+        title: None,
+        ..Default::default()
+    };
     assert!(!str_rule(0x02, 0x01000001, "").eval(&t, &[]));
 }
 
 // Int field (RATING = 0x19)
 #[test]
 fn eval_int_is() {
-    let t = Track { rating: 80, ..Default::default() };
+    let t = Track {
+        rating: 80,
+        ..Default::default()
+    };
     assert!(int_rule(0x19, 0x00000001, 80, 0).eval(&t, &[]));
     assert!(!int_rule(0x19, 0x00000001, 60, 0).eval(&t, &[]));
 }
 
 #[test]
 fn eval_int_is_not() {
-    let t = Track { rating: 80, ..Default::default() };
+    let t = Track {
+        rating: 80,
+        ..Default::default()
+    };
     assert!(int_rule(0x19, 0x02000001, 60, 0).eval(&t, &[]));
     assert!(!int_rule(0x19, 0x02000001, 80, 0).eval(&t, &[]));
 }
 
 #[test]
 fn eval_int_greater_than() {
-    let t = Track { play_count: 10, ..Default::default() };
+    let t = Track {
+        play_count: 10,
+        ..Default::default()
+    };
     assert!(int_rule(0x16, 0x00000010, 5, 0).eval(&t, &[]));
     assert!(!int_rule(0x16, 0x00000010, 10, 0).eval(&t, &[]));
 }
 
 #[test]
 fn eval_int_less_than() {
-    let t = Track { play_count: 3, ..Default::default() };
+    let t = Track {
+        play_count: 3,
+        ..Default::default()
+    };
     assert!(int_rule(0x16, 0x00000040, 10, 0).eval(&t, &[]));
     assert!(!int_rule(0x16, 0x00000040, 3, 0).eval(&t, &[]));
 }
 
 #[test]
 fn eval_int_in_range() {
-    let t = Track { year: 2010, ..Default::default() };
+    let t = Track {
+        year: 2010,
+        ..Default::default()
+    };
     // Range [2005, 2015] — from=2005 to=2015
     assert!(int_rule(0x07, 0x00000100, 2005, 2015).eval(&t, &[]));
     // Range reversed order — from=2015 to=2005
@@ -748,7 +873,10 @@ fn eval_int_in_range() {
 
 #[test]
 fn eval_int_not_in_range() {
-    let t = Track { year: 1999, ..Default::default() };
+    let t = Track {
+        year: 1999,
+        ..Default::default()
+    };
     assert!(int_rule(0x07, 0x02000100, 2005, 2015).eval(&t, &[]));
     assert!(!int_rule(0x07, 0x02000100, 1990, 2000).eval(&t, &[]));
 }
@@ -756,9 +884,15 @@ fn eval_int_not_in_range() {
 // Boolean field (COMPILATION = 0x1f)
 #[test]
 fn eval_bool_compilation_is_set() {
-    let t_comp = Track { compilation: true, ..Default::default() };
-    let t_no   = Track { compilation: false, ..Default::default() };
-    let is_set     = int_rule(0x1f, 0x00000001, 0, 0); // IS_INT = "is set"
+    let t_comp = Track {
+        compilation: true,
+        ..Default::default()
+    };
+    let t_no = Track {
+        compilation: false,
+        ..Default::default()
+    };
+    let is_set = int_rule(0x1f, 0x00000001, 0, 0); // IS_INT = "is set"
     let is_not_set = int_rule(0x1f, 0x02000001, 0, 0); // IS_NOT_INT = "not set"
     assert!(is_set.eval(&t_comp, &[]));
     assert!(!is_set.eval(&t_no, &[]));
@@ -774,8 +908,14 @@ fn eval_date_in_the_last() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
-    let t_recent = Track { time_added: now, ..Default::default() };
-    let t_old    = Track { time_added: 0, ..Default::default() }; // 1970-01-01
+    let t_recent = Track {
+        time_added: now,
+        ..Default::default()
+    };
+    let t_old = Track {
+        time_added: 0,
+        ..Default::default()
+    }; // 1970-01-01
 
     // IS_IN_THE_LAST (0x200): fromdate=-7, fromunits=86400 (days)
     let rule = date_rule_in_the_last(0x10, 0x00000200, -7, 86400);
@@ -789,8 +929,14 @@ fn eval_date_not_in_the_last() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
-    let t_old    = Track { time_added: 0, ..Default::default() };
-    let t_recent = Track { time_added: now, ..Default::default() };
+    let t_old = Track {
+        time_added: 0,
+        ..Default::default()
+    };
+    let t_recent = Track {
+        time_added: now,
+        ..Default::default()
+    };
 
     let rule = date_rule_in_the_last(0x10, 0x02000200, -7, 86400);
     assert!(rule.eval(&t_old, &[]));
@@ -800,7 +946,10 @@ fn eval_date_not_in_the_last() {
 // Playlist field (0x28): track in / not in another playlist
 #[test]
 fn eval_playlist_is_in() {
-    let track = Track { id: 42, ..Default::default() };
+    let track = Track {
+        id: 42,
+        ..Default::default()
+    };
     let target = Playlist {
         id: 1001,
         name: "Favourites".into(),
@@ -815,19 +964,25 @@ fn eval_playlist_is_in() {
     };
     let playlists = vec![target];
 
-    let is_in_rule  = int_rule(0x28, 0x00000001, 1001, 0);
+    let is_in_rule = int_rule(0x28, 0x00000001, 1001, 0);
     let not_in_rule = int_rule(0x28, 0x02000001, 1001, 0);
     assert!(is_in_rule.eval(&track, &playlists));
     assert!(!not_in_rule.eval(&track, &playlists));
 
-    let track_absent = Track { id: 7, ..Default::default() };
+    let track_absent = Track {
+        id: 7,
+        ..Default::default()
+    };
     assert!(!is_in_rule.eval(&track_absent, &playlists));
     assert!(not_in_rule.eval(&track_absent, &playlists));
 }
 
 #[test]
 fn eval_playlist_missing_playlist_id() {
-    let track = Track { id: 1, ..Default::default() };
+    let track = Track {
+        id: 1,
+        ..Default::default()
+    };
     // fromvalue = 9999 — no playlist with that ID
     let rule = int_rule(0x28, 0x00000001, 9999, 0);
     assert!(!rule.eval(&track, &[]));
@@ -836,7 +991,10 @@ fn eval_playlist_missing_playlist_id() {
 // BinaryAnd field (VIDEO_KIND = 0x3c)
 #[test]
 fn eval_binary_and() {
-    let t = Track { media_type: 0b1010, ..Default::default() };
+    let t = Track {
+        media_type: 0b1010,
+        ..Default::default()
+    };
     assert!(int_rule(0x3c, 0x00000400, 0b0010, 0).eval(&t, &[])); // BINARY_AND
     assert!(!int_rule(0x3c, 0x00000400, 0b0100, 0).eval(&t, &[]));
     assert!(int_rule(0x3c, 0x02000400, 0b0100, 0).eval(&t, &[])); // NOT_BINARY_AND
@@ -883,11 +1041,21 @@ fn basic_pref(check_rules: bool) -> SplPref {
 #[test]
 fn spl_update_no_rules_returns_all_tracks() {
     let tracks = vec![
-        Track { id: 1, ..Default::default() },
-        Track { id: 2, ..Default::default() },
+        Track {
+            id: 1,
+            ..Default::default()
+        },
+        Track {
+            id: 2,
+            ..Default::default()
+        },
     ];
     let pref = basic_pref(true);
-    let rules = SplRules { unk004: 0, match_operator: SplMatch::And, rules: vec![] };
+    let rules = SplRules {
+        unk004: 0,
+        match_operator: SplMatch::And,
+        rules: vec![],
+    };
     let db = make_db_with_spl(tracks, pref, rules);
     let spl = &db.playlists[0];
     assert_eq!(db.spl_update(spl).len(), 2);
@@ -896,8 +1064,16 @@ fn spl_update_no_rules_returns_all_tracks() {
 #[test]
 fn spl_update_check_rules_false_returns_all_tracks() {
     let tracks = vec![
-        Track { id: 1, rating: 20, ..Default::default() },
-        Track { id: 2, rating: 80, ..Default::default() },
+        Track {
+            id: 1,
+            rating: 20,
+            ..Default::default()
+        },
+        Track {
+            id: 2,
+            rating: 80,
+            ..Default::default()
+        },
     ];
     // Rule: rating > 60 — but check_rules=false so it's ignored.
     let pref = basic_pref(false);
@@ -914,9 +1090,24 @@ fn spl_update_check_rules_false_returns_all_tracks() {
 #[test]
 fn spl_update_and_match_filters_correctly() {
     let tracks = vec![
-        Track { id: 1, rating: 80, year: 2010, ..Default::default() },  // matches both
-        Track { id: 2, rating: 80, year: 1999, ..Default::default() },  // only rating
-        Track { id: 3, rating: 20, year: 2010, ..Default::default() },  // only year
+        Track {
+            id: 1,
+            rating: 80,
+            year: 2010,
+            ..Default::default()
+        }, // matches both
+        Track {
+            id: 2,
+            rating: 80,
+            year: 1999,
+            ..Default::default()
+        }, // only rating
+        Track {
+            id: 3,
+            rating: 20,
+            year: 2010,
+            ..Default::default()
+        }, // only year
     ];
     // rating >= 60 AND year >= 2000
     let pref = basic_pref(true);
@@ -924,7 +1115,7 @@ fn spl_update_and_match_filters_correctly() {
         unk004: 0,
         match_operator: SplMatch::And,
         rules: vec![
-            int_rule(0x19, 0x02000040, 60, 0), // rating IS_NOT_LESS_THAN 60
+            int_rule(0x19, 0x02000040, 60, 0),   // rating IS_NOT_LESS_THAN 60
             int_rule(0x07, 0x02000040, 2000, 0), // year IS_NOT_LESS_THAN 2000
         ],
     };
@@ -938,16 +1129,31 @@ fn spl_update_and_match_filters_correctly() {
 #[test]
 fn spl_update_or_match_filters_correctly() {
     let tracks = vec![
-        Track { id: 1, rating: 80, year: 1990, ..Default::default() }, // high rating
-        Track { id: 2, rating: 20, year: 2010, ..Default::default() }, // recent year
-        Track { id: 3, rating: 20, year: 1990, ..Default::default() }, // neither
+        Track {
+            id: 1,
+            rating: 80,
+            year: 1990,
+            ..Default::default()
+        }, // high rating
+        Track {
+            id: 2,
+            rating: 20,
+            year: 2010,
+            ..Default::default()
+        }, // recent year
+        Track {
+            id: 3,
+            rating: 20,
+            year: 1990,
+            ..Default::default()
+        }, // neither
     ];
     let pref = basic_pref(true);
     let rules = SplRules {
         unk004: 0,
         match_operator: SplMatch::Or,
         rules: vec![
-            int_rule(0x19, 0x02000040, 60, 0), // rating >= 60
+            int_rule(0x19, 0x02000040, 60, 0),   // rating >= 60
             int_rule(0x07, 0x02000040, 2000, 0), // year >= 2000
         ],
     };
@@ -963,15 +1169,27 @@ fn spl_update_or_match_filters_correctly() {
 #[test]
 fn spl_update_match_checked_only_skips_unchecked() {
     let tracks = vec![
-        Track { id: 1, checked: true,  ..Default::default() },
-        Track { id: 2, checked: false, ..Default::default() },
+        Track {
+            id: 1,
+            checked: true,
+            ..Default::default()
+        },
+        Track {
+            id: 2,
+            checked: false,
+            ..Default::default()
+        },
     ];
     let pref = SplPref {
         match_checked_only: true,
         check_rules: false,
         ..basic_pref(false)
     };
-    let rules = SplRules { unk004: 0, match_operator: SplMatch::And, rules: vec![] };
+    let rules = SplRules {
+        unk004: 0,
+        match_operator: SplMatch::And,
+        rules: vec![],
+    };
     let db = make_db_with_spl(tracks, pref, rules);
     let spl = &db.playlists[0];
     let result = db.spl_update(spl);
@@ -982,9 +1200,21 @@ fn spl_update_match_checked_only_skips_unchecked() {
 #[test]
 fn spl_update_limit_songs() {
     let tracks = vec![
-        Track { id: 1, rating: 100, ..Default::default() },
-        Track { id: 2, rating: 80,  ..Default::default() },
-        Track { id: 3, rating: 60,  ..Default::default() },
+        Track {
+            id: 1,
+            rating: 100,
+            ..Default::default()
+        },
+        Track {
+            id: 2,
+            rating: 80,
+            ..Default::default()
+        },
+        Track {
+            id: 3,
+            rating: 60,
+            ..Default::default()
+        },
     ];
     let pref = SplPref {
         check_rules: false,
@@ -994,7 +1224,11 @@ fn spl_update_limit_songs() {
         limit_value: 2,
         ..basic_pref(false)
     };
-    let rules = SplRules { unk004: 0, match_operator: SplMatch::And, rules: vec![] };
+    let rules = SplRules {
+        unk004: 0,
+        match_operator: SplMatch::And,
+        rules: vec![],
+    };
     let db = make_db_with_spl(tracks, pref, rules);
     let spl = &db.playlists[0];
     let result = db.spl_update(spl);
@@ -1009,9 +1243,21 @@ fn spl_update_limit_songs() {
 fn spl_update_limit_minutes() {
     // 3 tracks of 2 minutes each; limit = 5 minutes → only 2 fit (4 min <= 5 min)
     let tracks = vec![
-        Track { id: 1, duration_ms: 120_000, ..Default::default() },
-        Track { id: 2, duration_ms: 120_000, ..Default::default() },
-        Track { id: 3, duration_ms: 120_000, ..Default::default() },
+        Track {
+            id: 1,
+            duration_ms: 120_000,
+            ..Default::default()
+        },
+        Track {
+            id: 2,
+            duration_ms: 120_000,
+            ..Default::default()
+        },
+        Track {
+            id: 3,
+            duration_ms: 120_000,
+            ..Default::default()
+        },
     ];
     let pref = SplPref {
         check_rules: false,
@@ -1021,7 +1267,11 @@ fn spl_update_limit_minutes() {
         limit_value: 5,
         ..basic_pref(false)
     };
-    let rules = SplRules { unk004: 0, match_operator: SplMatch::And, rules: vec![] };
+    let rules = SplRules {
+        unk004: 0,
+        match_operator: SplMatch::And,
+        rules: vec![],
+    };
     let db = make_db_with_spl(tracks, pref, rules);
     let spl = &db.playlists[0];
     let result = db.spl_update(spl);
@@ -1031,12 +1281,24 @@ fn spl_update_limit_minutes() {
 #[test]
 fn spl_update_not_spl_returns_empty() {
     let db = ItunesDb {
-        version: 1, id: 0, tz_offset: 0,
-        tracks: vec![Track { id: 1, ..Default::default() }],
+        version: 1,
+        id: 0,
+        tz_offset: 0,
+        tracks: vec![Track {
+            id: 1,
+            ..Default::default()
+        }],
         playlists: vec![Playlist {
-            id: 1, name: "Regular".into(), is_master: false, is_podcast: false,
-            sort_order: 0, timestamp: 0, track_ids: vec![1],
-            is_spl: false, spl_pref: None, spl_rules: None,
+            id: 1,
+            name: "Regular".into(),
+            is_master: false,
+            is_podcast: false,
+            sort_order: 0,
+            timestamp: 0,
+            track_ids: vec![1],
+            is_spl: false,
+            spl_pref: None,
+            spl_rules: None,
         }],
     };
     let spl = &db.playlists[0];
@@ -1137,7 +1399,16 @@ fn validate_int_single_copies_to_and_resets_dates() {
     // RATING IS_INT: tovalue should become fromvalue; dates reset to 0, units to 1.
     let mut r = numeric_rule(0x19, 0x00000001, 80, 0);
     assert!(r.validate());
-    let SplRuleValue::Numeric { fromvalue, fromdate, fromunits, tovalue, todate, tounits, .. } = r.value else {
+    let SplRuleValue::Numeric {
+        fromvalue,
+        fromdate,
+        fromunits,
+        tovalue,
+        todate,
+        tounits,
+        ..
+    } = r.value
+    else {
         panic!("expected Numeric");
     };
     assert_eq!(fromvalue, 80);
@@ -1153,7 +1424,16 @@ fn validate_range_int_resets_dates_only() {
     // YEAR IS_IN_THE_RANGE: from/to kept, dates reset.
     let mut r = numeric_rule(0x07, 0x00000100, 2005, 2020);
     assert!(r.validate());
-    let SplRuleValue::Numeric { fromvalue, tovalue, fromdate, fromunits, todate, tounits, .. } = r.value else {
+    let SplRuleValue::Numeric {
+        fromvalue,
+        tovalue,
+        fromdate,
+        fromunits,
+        todate,
+        tounits,
+        ..
+    } = r.value
+    else {
         panic!("expected Numeric");
     };
     assert_eq!(fromvalue, 2005);
@@ -1169,7 +1449,13 @@ fn validate_in_the_last_sets_date_identifier() {
     const DATE_ID: u64 = 0x2dae_2dae_2dae_2dae;
     let mut r = date_rule_in_the_last(0x10, 0x00000200, -7, 86400);
     assert!(r.validate());
-    let SplRuleValue::Numeric { fromvalue, tovalue, tounits, .. } = r.value else {
+    let SplRuleValue::Numeric {
+        fromvalue,
+        tovalue,
+        tounits,
+        ..
+    } = r.value
+    else {
         panic!("expected Numeric");
     };
     assert_eq!(fromvalue, DATE_ID);
@@ -1182,7 +1468,9 @@ fn validate_string_rule_is_noop_on_string_variant() {
     // SONG_NAME CONTAINS — value is already String; validate returns true without panic.
     let mut r = str_rule(0x02, 0x01000002, "Jazz");
     assert!(r.validate());
-    let SplRuleValue::String(ref s) = r.value else { panic!("expected String"); };
+    let SplRuleValue::String(ref s) = r.value else {
+        panic!("expected String");
+    };
     assert_eq!(s, "Jazz");
 }
 
@@ -1217,7 +1505,10 @@ fn playlist_shuffle_reorders_track_ids() {
     let mut sorted = pl.track_ids.clone();
     sorted.sort();
     assert_eq!(sorted, original);
-    assert_ne!(pl.track_ids, original, "shuffle must change order for 10 elements");
+    assert_ne!(
+        pl.track_ids, original,
+        "shuffle must change order for 10 elements"
+    );
 }
 
 #[test]
@@ -1304,9 +1595,21 @@ fn make_two_spl_db() -> ItunesDb {
         id: 0,
         tz_offset: 0,
         tracks: vec![
-            Track { id: 1, rating: 80, ..Default::default() },
-            Track { id: 2, rating: 20, ..Default::default() },
-            Track { id: 3, rating: 60, ..Default::default() },
+            Track {
+                id: 1,
+                rating: 80,
+                ..Default::default()
+            },
+            Track {
+                id: 2,
+                rating: 20,
+                ..Default::default()
+            },
+            Track {
+                id: 3,
+                rating: 60,
+                ..Default::default()
+            },
         ],
         playlists: vec![spl_a, spl_b],
     }
@@ -1319,12 +1622,24 @@ fn spl_update_all_covers_all_spl_playlists() {
     assert_eq!(all.len(), 2, "both SPLs should be in the result");
 
     let hot_ids: Vec<u32> = all[&10].iter().map(|t| t.id).collect();
-    assert!(hot_ids.contains(&1), "track id=1 (rating 80) should match RATING>50");
-    assert!(hot_ids.contains(&3), "track id=3 (rating 60) should match RATING>50");
-    assert!(!hot_ids.contains(&2), "track id=2 (rating 20) should not match");
+    assert!(
+        hot_ids.contains(&1),
+        "track id=1 (rating 80) should match RATING>50"
+    );
+    assert!(
+        hot_ids.contains(&3),
+        "track id=3 (rating 60) should match RATING>50"
+    );
+    assert!(
+        !hot_ids.contains(&2),
+        "track id=2 (rating 20) should not match"
+    );
 
     let low_ids: Vec<u32> = all[&20].iter().map(|t| t.id).collect();
-    assert!(low_ids.contains(&2), "track id=2 (rating 20) should match RATING<=20");
+    assert!(
+        low_ids.contains(&2),
+        "track id=2 (rating 20) should match RATING<=20"
+    );
     assert!(!low_ids.contains(&1));
     assert!(!low_ids.contains(&3));
 }
@@ -1335,8 +1650,14 @@ fn spl_update_live_covers_only_live_update_playlists() {
     let live = db.spl_update_live();
     // Only SPL A has live_update=true.
     assert_eq!(live.len(), 1);
-    assert!(live.contains_key(&10), "only SPL A (live_update=true) should appear");
-    assert!(!live.contains_key(&20), "SPL B (live_update=false) must be excluded");
+    assert!(
+        live.contains_key(&10),
+        "only SPL A (live_update=true) should appear"
+    );
+    assert!(
+        !live.contains_key(&20),
+        "SPL B (live_update=false) must be excluded"
+    );
 }
 
 #[test]
@@ -1345,21 +1666,22 @@ fn spl_update_all_excludes_regular_playlists() {
         version: 1,
         id: 0,
         tz_offset: 0,
-        tracks: vec![Track { id: 1, ..Default::default() }],
-        playlists: vec![
-            Playlist {
-                id: 1,
-                name: "Regular".into(),
-                is_master: false,
-                is_podcast: false,
-                sort_order: 0,
-                timestamp: 0,
-                track_ids: vec![1],
-                is_spl: false,
-                spl_pref: None,
-                spl_rules: None,
-            },
-        ],
+        tracks: vec![Track {
+            id: 1,
+            ..Default::default()
+        }],
+        playlists: vec![Playlist {
+            id: 1,
+            name: "Regular".into(),
+            is_master: false,
+            is_podcast: false,
+            sort_order: 0,
+            timestamp: 0,
+            track_ids: vec![1],
+            is_spl: false,
+            spl_pref: None,
+            spl_rules: None,
+        }],
     };
     assert!(db.spl_update_all().is_empty());
 }

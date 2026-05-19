@@ -8,11 +8,7 @@
 //! - `"iTunesStats"` — Shuffle-specific binary file (two sub-formats), positional.
 //! - `"PlayCounts.plist"` — XML plist, keyed by track DBID.
 
-use crate::{
-    itunesdb::Track,
-    plist::Value,
-    Error, ErrorKind, Result,
-};
+use crate::{itunesdb::Track, plist::Value, Error, ErrorKind, Result};
 use std::collections::HashMap;
 
 /// Seconds between the Mac OS classic epoch (1904-01-01) and Unix epoch.
@@ -71,7 +67,11 @@ pub fn parse_play_counts(data: &[u8]) -> Result<Vec<PlayCount>> {
 
     let read_u32 = |off: usize| -> Option<u32> {
         let b: [u8; 4] = data.get(off..off + 4)?.try_into().ok()?;
-        Some(if reversed { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) })
+        Some(if reversed {
+            u32::from_be_bytes(b)
+        } else {
+            u32::from_le_bytes(b)
+        })
     };
 
     // The C code guards on filestat.st_size >= 0x60; return empty for tiny files.
@@ -119,7 +119,14 @@ pub fn parse_play_counts(data: &[u8]) -> Result<Vec<PlayCount>> {
         } else {
             (0, 0)
         };
-        result.push(PlayCount { playcount, time_played, bookmark_time, rating, skip_count, last_skipped });
+        result.push(PlayCount {
+            playcount,
+            time_played,
+            bookmark_time,
+            rating,
+            skip_count,
+            last_skipped,
+        });
     }
 
     Ok(result)
@@ -186,7 +193,14 @@ pub fn parse_itunesstats(data: &[u8]) -> Result<Vec<PlayCount>> {
             let skip_count = read_u32_le(seek + 16).unwrap_or(0);
             let mac_skip = read_u32_le(seek + 20).unwrap_or(0);
             let last_skipped = mac_to_unix(mac_skip);
-            result.push(PlayCount { playcount, time_played, bookmark_time, rating: None, skip_count, last_skipped });
+            result.push(PlayCount {
+                playcount,
+                time_played,
+                bookmark_time,
+                rating: None,
+                skip_count,
+                last_skipped,
+            });
             seek += entry_length;
         }
         return Ok(result);
@@ -234,8 +248,8 @@ pub fn parse_itunesstats(data: &[u8]) -> Result<Vec<PlayCount>> {
 ///
 /// Returns an error only for fatal parse or format failures.
 pub fn parse_playcounts_plist(data: &[u8]) -> Result<HashMap<u64, PlayCount>> {
-    let xml = std::str::from_utf8(data)
-        .map_err(|_| pc_err("PlayCounts.plist is not valid UTF-8"))?;
+    let xml =
+        std::str::from_utf8(data).map_err(|_| pc_err("PlayCounts.plist is not valid UTF-8"))?;
     let root = crate::plist::parse_xml(xml)
         .map_err(|_| pc_err("failed to parse PlayCounts.plist as XML plist"))?;
 
@@ -253,7 +267,9 @@ pub fn parse_playcounts_plist(data: &[u8]) -> Result<HashMap<u64, PlayCount>> {
     let mut map = HashMap::new();
 
     for entry in tracks {
-        let Value::Dictionary(d) = entry else { continue };
+        let Value::Dictionary(d) = entry else {
+            continue;
+        };
 
         let dbid = match d.get("persistentID") {
             Some(Value::Integer(v)) => *v as u64,
@@ -275,9 +291,23 @@ pub fn parse_playcounts_plist(data: &[u8]) -> Result<HashMap<u64, PlayCount>> {
         let mac_skip = get_i64("skipMacOSDate") as u32;
         let last_skipped = mac_to_unix(mac_skip);
         let raw_rating = get_i64("userRating") as u8;
-        let rating = if raw_rating == 0 { None } else { Some(raw_rating) };
+        let rating = if raw_rating == 0 {
+            None
+        } else {
+            Some(raw_rating)
+        };
 
-        map.insert(dbid, PlayCount { playcount, time_played, bookmark_time, rating, skip_count, last_skipped });
+        map.insert(
+            dbid,
+            PlayCount {
+                playcount,
+                time_played,
+                bookmark_time,
+                rating,
+                skip_count,
+                last_skipped,
+            },
+        );
     }
 
     Ok(map)
@@ -364,12 +394,30 @@ mod tests {
     #[test]
     fn merge_playcounts_positional() {
         let pc = vec![
-            PlayCount { playcount: 3, time_played: 1_000, bookmark_time: 0, rating: None, skip_count: 0, last_skipped: 0 },
-            PlayCount { playcount: 0, ..Default::default() },
+            PlayCount {
+                playcount: 3,
+                time_played: 1_000,
+                bookmark_time: 0,
+                rating: None,
+                skip_count: 0,
+                last_skipped: 0,
+            },
+            PlayCount {
+                playcount: 0,
+                ..Default::default()
+            },
         ];
         let mut tracks = vec![
-            Track { id: 1, play_count: 5, ..Default::default() },
-            Track { id: 2, play_count: 2, ..Default::default() },
+            Track {
+                id: 1,
+                play_count: 5,
+                ..Default::default()
+            },
+            Track {
+                id: 2,
+                play_count: 2,
+                ..Default::default()
+            },
         ];
         merge_playcounts(&mut tracks, pc);
         assert_eq!(tracks[0].play_count, 8);
@@ -381,8 +429,15 @@ mod tests {
 
     #[test]
     fn merge_playcounts_updates_rating() {
-        let pc = vec![PlayCount { rating: Some(80), ..Default::default() }];
-        let mut tracks = vec![Track { id: 1, rating: 60, ..Default::default() }];
+        let pc = vec![PlayCount {
+            rating: Some(80),
+            ..Default::default()
+        }];
+        let mut tracks = vec![Track {
+            id: 1,
+            rating: 60,
+            ..Default::default()
+        }];
         merge_playcounts(&mut tracks, pc);
         assert_eq!(tracks[0].rating, 80);
         assert_eq!(tracks[0].app_rating, 60);
@@ -391,10 +446,24 @@ mod tests {
     #[test]
     fn merge_playcounts_by_dbid_matches_by_dbid() {
         let mut map = HashMap::new();
-        map.insert(0xABCD_u64, PlayCount { playcount: 7, ..Default::default() });
+        map.insert(
+            0xABCD_u64,
+            PlayCount {
+                playcount: 7,
+                ..Default::default()
+            },
+        );
         let mut tracks = vec![
-            Track { id: 1, dbid: 0xABCD, ..Default::default() },
-            Track { id: 2, dbid: 0x1234, ..Default::default() },
+            Track {
+                id: 1,
+                dbid: 0xABCD,
+                ..Default::default()
+            },
+            Track {
+                id: 2,
+                dbid: 0x1234,
+                ..Default::default()
+            },
         ];
         merge_playcounts_by_dbid(&mut tracks, map);
         assert_eq!(tracks[0].recent_playcount, 7);

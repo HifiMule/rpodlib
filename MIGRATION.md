@@ -44,7 +44,9 @@ Out of scope for the current slices:
 | `gtkpod-libgpod/src/itdb_tzinfo_data.h` city-index table | `src/tzinfo.rs` |
 | `gtkpod-libgpod/src/itdb_itunesdb.c` MHOD_ID_CHAPTERDATA parser | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb_track.c` `itdb_track_by_id`, `itdb_track_id_tree_*` | `src/itunesdb.rs` |
+| `gtkpod-libgpod/src/itdb_itunesdb.c` `itdb_tracks_number*`, `itdb_playlists_number` | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb_playlist.c` sort comparators (`compTitle` … `compLowestRating`) | `src/itunesdb.rs` |
+| `gtkpod-libgpod/src/itdb_playlist.c` playlist lookup/membership helpers | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb_zlib.c` `itdb_zlib_check_decompress_fimp` (inflate path) | `src/zlib.rs` |
 
 ## Parity Decisions
@@ -176,6 +178,20 @@ Out of scope for the current slices:
 - Numeric comparators use `.cmp()` rather than the raw integer subtraction
   used in the C `comp*` functions; this avoids signed overflow on
   `time_added` / `time_played` values that span the full `i64` range.
+- Playlist lookup helpers mirror libgpod's observable contracts:
+  `master_playlist` only returns the first playlist when it is marked master,
+  `podcasts_playlist` scans for the first Podcasts playlist, name lookup is
+  exact and case-sensitive, and membership checks use the master playlist when
+  no playlist is supplied.
+- `track_playlist_count` skips playlist index 0, matching
+  `itdb_playlist_contain_track_number` excluding the master playlist.
+- `playlist_is_audiobooks` returns false for empty playlists and dangling track
+  IDs; otherwise every referenced track must carry the `ITDB_MEDIATYPE_AUDIOBOOK`
+  bit.
+- Tracks parsed from an iTunesDB are marked `transferred = true`, matching
+  `get_mhit()` setting `track->transferred = TRUE`; newly constructed Rust
+  tracks default to false, so `tracks_number_nontransferred()` counts pending
+  additions the same way as `itdb_tracks_number_nontransferred()`.
 
 ## ChapterData Parity Decisions
 
@@ -345,3 +361,24 @@ Out of scope for the current slices:
     type branches), 5 `validate` tests (Int-single, RangeInt, InTheLast, String
     no-op, invalid returns false), 2 `shuffle` tests (reorders, single-element noop),
     and 5 `spl_update_all/live` integration tests.
+
+14. ~~Playlist lookup and membership helpers~~ — **done** (`src/itunesdb.rs`,
+    `src/ffi.rs`, `include/rpodlib.h`).
+    Adds `ItunesDb::playlist_by_index`, `playlist_by_name`, `master_playlist`,
+    `podcasts_playlist`, `playlist_contains_track`, `track_playlist_count`, and
+    `playlist_is_audiobooks`, plus `Playlist::contains_track`, `add_track`, and
+    `remove_track`.  FFI now exposes playlist lookup by ID/name, master and
+    Podcasts playlist discovery, non-master membership counts, and audiobook
+    playlist checks.  Unit tests cover libgpod's index-0 master invariant,
+    exact name matching, `NULL`-playlist membership fallback, master-skip
+    membership counts, empty/dangling audiobook behavior, and playlist track-ID
+    add/remove ordering.
+
+15. ~~Track transferred-state and count helpers~~ — **done**
+    (`src/itunesdb.rs`, `src/ffi.rs`, `include/rpodlib.h`).
+    Adds `Track::transferred`, `ItunesDb::tracks_number`,
+    `tracks_number_nontransferred`, and `playlists_number`. Parsed tracks are
+    marked transferred; newly added/default tracks remain non-transferred until
+    caller-side sync code marks them. FFI exposes
+    `rpodlib_itunesdb_nontransferred_track_count` and
+    `rpodlib_track_transferred`.

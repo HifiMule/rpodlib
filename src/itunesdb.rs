@@ -305,6 +305,12 @@ pub struct Track {
     pub recent_playcount: u32,
     /// Skips added from the most-recent "Play Counts" / "iTunesStats" file.
     pub recent_skipcount: u32,
+    /// Whether this track's media file is already present on the iPod.
+    ///
+    /// Tracks parsed from an iTunesDB are marked transferred, matching
+    /// libgpod's import path. Newly constructed tracks default to false until
+    /// caller-side sync/transfer code marks them complete.
+    pub transferred: bool,
 }
 
 /// A playlist entry from the iTunesDB.
@@ -341,7 +347,11 @@ pub enum SplMatch {
 
 impl SplMatch {
     fn from_u32(v: u32) -> Self {
-        if v == 0 { SplMatch::And } else { SplMatch::Or }
+        if v == 0 {
+            SplMatch::And
+        } else {
+            SplMatch::Or
+        }
     }
 }
 
@@ -440,11 +450,11 @@ impl SplField {
     pub fn field_type(self) -> SplFieldType {
         match self.0 {
             // String fields
-            0x02 | 0x03 | 0x04 | 0x08 | 0x09 | 0x0e | 0x12 | 0x27 | 0x36 | 0x37 | 0x3e
-            | 0x47 | 0x4e | 0x4f | 0x50 | 0x51 | 0x52 | 0x53 => SplFieldType::String,
+            0x02 | 0x03 | 0x04 | 0x08 | 0x09 | 0x0e | 0x12 | 0x27 | 0x36 | 0x37 | 0x3e | 0x47
+            | 0x4e | 0x4f | 0x50 | 0x51 | 0x52 | 0x53 => SplFieldType::String,
             // Int fields
-            0x05 | 0x06 | 0x07 | 0x0b | 0x0c | 0x0d | 0x16 | 0x18 | 0x19 | 0x23 | 0x39
-            | 0x3f | 0x44 | 0x5a => SplFieldType::Int,
+            0x05 | 0x06 | 0x07 | 0x0b | 0x0c | 0x0d | 0x16 | 0x18 | 0x19 | 0x23 | 0x39 | 0x3f
+            | 0x44 | 0x5a => SplFieldType::Int,
             // Boolean fields
             0x1f | 0x29 => SplFieldType::Boolean,
             // Date fields
@@ -537,61 +547,66 @@ pub struct SplRules {
 // ---------------------------------------------------------------------------
 
 // SplAction constants (ItdbSPLAction from itdb.h).
-const ACTION_IS_INT: u32            = 0x00000001;
-const ACTION_IS_GREATER_THAN: u32   = 0x00000010;
-const ACTION_IS_LESS_THAN: u32      = 0x00000040;
-const ACTION_IS_IN_THE_RANGE: u32   = 0x00000100;
-const ACTION_IS_IN_THE_LAST: u32    = 0x00000200;
-const ACTION_BINARY_AND: u32        = 0x00000400;
-const ACTION_IS_STRING: u32         = 0x01000001;
-const ACTION_CONTAINS: u32          = 0x01000002;
-const ACTION_STARTS_WITH: u32       = 0x01000004;
-const ACTION_ENDS_WITH: u32         = 0x01000008;
-const ACTION_IS_NOT_INT: u32        = 0x02000001;
+const ACTION_IS_INT: u32 = 0x00000001;
+const ACTION_IS_GREATER_THAN: u32 = 0x00000010;
+const ACTION_IS_LESS_THAN: u32 = 0x00000040;
+const ACTION_IS_IN_THE_RANGE: u32 = 0x00000100;
+const ACTION_IS_IN_THE_LAST: u32 = 0x00000200;
+const ACTION_BINARY_AND: u32 = 0x00000400;
+const ACTION_IS_STRING: u32 = 0x01000001;
+const ACTION_CONTAINS: u32 = 0x01000002;
+const ACTION_STARTS_WITH: u32 = 0x01000004;
+const ACTION_ENDS_WITH: u32 = 0x01000008;
+const ACTION_IS_NOT_INT: u32 = 0x02000001;
 const ACTION_IS_NOT_GREATER_THAN: u32 = 0x02000010;
-const ACTION_IS_NOT_LESS_THAN: u32  = 0x02000040;
+const ACTION_IS_NOT_LESS_THAN: u32 = 0x02000040;
 const ACTION_IS_NOT_IN_THE_RANGE: u32 = 0x02000100;
-const ACTION_IS_NOT_IN_THE_LAST: u32  = 0x02000200;
-const ACTION_NOT_BINARY_AND: u32    = 0x02000400;
-const ACTION_IS_NOT: u32            = 0x03000001;
-const ACTION_DOES_NOT_CONTAIN: u32  = 0x03000002;
+const ACTION_IS_NOT_IN_THE_LAST: u32 = 0x02000200;
+const ACTION_NOT_BINARY_AND: u32 = 0x02000400;
+const ACTION_IS_NOT: u32 = 0x03000001;
+const ACTION_DOES_NOT_CONTAIN: u32 = 0x03000002;
 const ACTION_DOES_NOT_START_WITH: u32 = 0x03000004;
-const ACTION_DOES_NOT_END_WITH: u32   = 0x03000008;
+const ACTION_DOES_NOT_END_WITH: u32 = 0x03000008;
 
 // SplField constants (ItdbSPLField from itdb.h).
-const FIELD_SONG_NAME: u32    = 0x02;
-const FIELD_ALBUM: u32        = 0x03;
-const FIELD_ARTIST: u32       = 0x04;
-const FIELD_BITRATE: u32      = 0x05;
-const FIELD_SAMPLE_RATE: u32  = 0x06;
-const FIELD_YEAR: u32         = 0x07;
-const FIELD_GENRE: u32        = 0x08;
-const FIELD_KIND: u32         = 0x09;
+const FIELD_SONG_NAME: u32 = 0x02;
+const FIELD_ALBUM: u32 = 0x03;
+const FIELD_ARTIST: u32 = 0x04;
+const FIELD_BITRATE: u32 = 0x05;
+const FIELD_SAMPLE_RATE: u32 = 0x06;
+const FIELD_YEAR: u32 = 0x07;
+const FIELD_GENRE: u32 = 0x08;
+const FIELD_KIND: u32 = 0x09;
 const FIELD_DATE_MODIFIED: u32 = 0x0a;
-const FIELD_TRACKNUMBER: u32  = 0x0b;
-const FIELD_SIZE: u32         = 0x0c;
-const FIELD_TIME: u32         = 0x0d;
-const FIELD_COMMENT: u32      = 0x0e;
-const FIELD_DATE_ADDED: u32   = 0x10;
-const FIELD_COMPOSER: u32     = 0x12;
-const FIELD_PLAYCOUNT: u32    = 0x16;
-const FIELD_LAST_PLAYED: u32  = 0x17;
-const FIELD_DISC_NUMBER: u32  = 0x18;
-const FIELD_RATING: u32       = 0x19;
-const FIELD_COMPILATION: u32  = 0x1f;
-const FIELD_BPM: u32          = 0x23;
-const FIELD_GROUPING: u32     = 0x27;
-const FIELD_PLAYLIST: u32     = 0x28;
-const FIELD_TVSHOW: u32       = 0x3e;
-const FIELD_SEASON_NR: u32    = 0x3f;
-const FIELD_SKIPCOUNT: u32    = 0x44;
+const FIELD_TRACKNUMBER: u32 = 0x0b;
+const FIELD_SIZE: u32 = 0x0c;
+const FIELD_TIME: u32 = 0x0d;
+const FIELD_COMMENT: u32 = 0x0e;
+const FIELD_DATE_ADDED: u32 = 0x10;
+const FIELD_COMPOSER: u32 = 0x12;
+const FIELD_PLAYCOUNT: u32 = 0x16;
+const FIELD_LAST_PLAYED: u32 = 0x17;
+const FIELD_DISC_NUMBER: u32 = 0x18;
+const FIELD_RATING: u32 = 0x19;
+const FIELD_COMPILATION: u32 = 0x1f;
+const FIELD_BPM: u32 = 0x23;
+const FIELD_GROUPING: u32 = 0x27;
+const FIELD_PLAYLIST: u32 = 0x28;
+const FIELD_TVSHOW: u32 = 0x3e;
+const FIELD_SEASON_NR: u32 = 0x3f;
+const FIELD_SKIPCOUNT: u32 = 0x44;
 const FIELD_LAST_SKIPPED: u32 = 0x45;
-const FIELD_ALBUMARTIST: u32  = 0x47;
-const FIELD_VIDEO_KIND: u32   = 0x3c;
+const FIELD_ALBUMARTIST: u32 = 0x47;
+const FIELD_VIDEO_KIND: u32 = 0x3c;
 
 /// Magic sentinel used by IS_IN_THE_LAST / IS_NOT_IN_THE_LAST rule values.
 /// Matches `ITDB_SPL_DATE_IDENTIFIER` in `itdb.h`.
 const DATE_IDENTIFIER: u64 = 0x2dae_2dae_2dae_2dae;
+
+/// Track media-type bit for audiobook tracks.
+///
+/// Matches `ITDB_MEDIATYPE_AUDIOBOOK` in `itdb.h`.
+pub const MEDIA_TYPE_AUDIOBOOK: u32 = 1 << 3;
 
 impl SplRule {
     /// Derive the resolved action-type category for this rule.
@@ -621,10 +636,8 @@ impl SplRule {
                 | ACTION_IS_NOT_LESS_THAN
         );
         let is_int_range = matches!(action, ACTION_IS_IN_THE_RANGE | ACTION_IS_NOT_IN_THE_RANGE);
-        let is_in_the_last =
-            matches!(action, ACTION_IS_IN_THE_LAST | ACTION_IS_NOT_IN_THE_LAST);
-        let is_binary =
-            matches!(action, ACTION_BINARY_AND | ACTION_NOT_BINARY_AND);
+        let is_in_the_last = matches!(action, ACTION_IS_IN_THE_LAST | ACTION_IS_NOT_IN_THE_LAST);
+        let is_binary = matches!(action, ACTION_BINARY_AND | ACTION_NOT_BINARY_AND);
 
         match self.field.field_type() {
             SplFieldType::String => {
@@ -691,9 +704,19 @@ impl SplRule {
             SplActionType::Invalid | SplActionType::Unknown => return false,
             SplActionType::String | SplActionType::None => {
                 // Zero all numeric sub-fields; keep String variant as-is.
-                if let SplRuleValue::Numeric { ref mut fromvalue, ref mut fromdate,
-                    ref mut fromunits, ref mut tovalue, ref mut todate, ref mut tounits,
-                    unk052: _, unk056: _, unk060: _, unk064: _, unk068: _ } = self.value
+                if let SplRuleValue::Numeric {
+                    ref mut fromvalue,
+                    ref mut fromdate,
+                    ref mut fromunits,
+                    ref mut tovalue,
+                    ref mut todate,
+                    ref mut tounits,
+                    unk052: _,
+                    unk056: _,
+                    unk060: _,
+                    unk064: _,
+                    unk068: _,
+                } = self.value
                 {
                     *fromvalue = 0;
                     *fromdate = 0;
@@ -708,9 +731,19 @@ impl SplRule {
             | SplActionType::Playlist
             | SplActionType::Date
             | SplActionType::BinaryAnd => {
-                if let SplRuleValue::Numeric { ref fromvalue, ref mut fromdate,
-                    ref mut fromunits, ref mut tovalue, ref mut todate, ref mut tounits,
-                    unk052: _, unk056: _, unk060: _, unk064: _, unk068: _ } = self.value
+                if let SplRuleValue::Numeric {
+                    ref fromvalue,
+                    ref mut fromdate,
+                    ref mut fromunits,
+                    ref mut tovalue,
+                    ref mut todate,
+                    ref mut tounits,
+                    unk052: _,
+                    unk056: _,
+                    unk060: _,
+                    unk064: _,
+                    unk068: _,
+                } = self.value
                 {
                     // tovalue mirrors fromvalue; date/unit fields reset to canonical defaults.
                     *tovalue = *fromvalue;
@@ -721,8 +754,13 @@ impl SplRule {
                 }
             }
             SplActionType::RangeInt | SplActionType::RangeDate => {
-                if let SplRuleValue::Numeric { ref mut fromdate, ref mut fromunits,
-                    ref mut todate, ref mut tounits, .. } = self.value
+                if let SplRuleValue::Numeric {
+                    ref mut fromdate,
+                    ref mut fromunits,
+                    ref mut todate,
+                    ref mut tounits,
+                    ..
+                } = self.value
                 {
                     *fromdate = 0;
                     *fromunits = 1;
@@ -731,8 +769,12 @@ impl SplRule {
                 }
             }
             SplActionType::InTheLast => {
-                if let SplRuleValue::Numeric { ref mut fromvalue, ref mut tovalue,
-                    ref mut tounits, .. } = self.value
+                if let SplRuleValue::Numeric {
+                    ref mut fromvalue,
+                    ref mut tovalue,
+                    ref mut tounits,
+                    ..
+                } = self.value
                 {
                     *fromvalue = DATE_IDENTIFIER;
                     *tovalue = DATE_IDENTIFIER;
@@ -789,14 +831,14 @@ impl SplRule {
                 let t = track_str.to_lowercase();
                 let r = rule_str.to_lowercase();
                 match action {
-                    ACTION_IS_STRING          => t == r,
-                    ACTION_IS_NOT             => t != r,
-                    ACTION_CONTAINS           => t.contains(r.as_str()),
-                    ACTION_DOES_NOT_CONTAIN   => !t.contains(r.as_str()),
-                    ACTION_STARTS_WITH        => t.starts_with(r.as_str()),
+                    ACTION_IS_STRING => t == r,
+                    ACTION_IS_NOT => t != r,
+                    ACTION_CONTAINS => t.contains(r.as_str()),
+                    ACTION_DOES_NOT_CONTAIN => !t.contains(r.as_str()),
+                    ACTION_STARTS_WITH => t.starts_with(r.as_str()),
                     ACTION_DOES_NOT_START_WITH => !t.starts_with(r.as_str()),
-                    ACTION_ENDS_WITH          => t.ends_with(r.as_str()),
-                    ACTION_DOES_NOT_END_WITH  => !t.ends_with(r.as_str()),
+                    ACTION_ENDS_WITH => t.ends_with(r.as_str()),
+                    ACTION_DOES_NOT_END_WITH => !t.ends_with(r.as_str()),
                     _ => false,
                 }
             }
@@ -819,20 +861,24 @@ impl SplRule {
                     _ => return false,
                 };
                 let (from, to) = match &self.value {
-                    SplRuleValue::Numeric { fromvalue, tovalue, .. } => (*fromvalue, *tovalue),
+                    SplRuleValue::Numeric {
+                        fromvalue, tovalue, ..
+                    } => (*fromvalue, *tovalue),
                     _ => return false,
                 };
                 match action {
-                    ACTION_IS_INT          => intcomp == from,
-                    ACTION_IS_NOT_INT      => intcomp != from,
+                    ACTION_IS_INT => intcomp == from,
+                    ACTION_IS_NOT_INT => intcomp != from,
                     ACTION_IS_GREATER_THAN => intcomp > from,
-                    ACTION_IS_LESS_THAN    => intcomp < from,
+                    ACTION_IS_LESS_THAN => intcomp < from,
                     ACTION_IS_NOT_GREATER_THAN => intcomp <= from,
-                    ACTION_IS_NOT_LESS_THAN    => intcomp >= from,
-                    ACTION_IS_IN_THE_RANGE =>
-                        (intcomp <= from && intcomp >= to) || (intcomp >= from && intcomp <= to),
-                    ACTION_IS_NOT_IN_THE_RANGE =>
-                        (intcomp < from && intcomp < to) || (intcomp > from && intcomp > to),
+                    ACTION_IS_NOT_LESS_THAN => intcomp >= from,
+                    ACTION_IS_IN_THE_RANGE => {
+                        (intcomp <= from && intcomp >= to) || (intcomp >= from && intcomp <= to)
+                    }
+                    ACTION_IS_NOT_IN_THE_RANGE => {
+                        (intcomp < from && intcomp < to) || (intcomp > from && intcomp > to)
+                    }
                     _ => false,
                 }
             }
@@ -843,7 +889,7 @@ impl SplRule {
                     _ => return false,
                 };
                 match action {
-                    ACTION_IS_INT     => boolcomp,
+                    ACTION_IS_INT => boolcomp,
                     ACTION_IS_NOT_INT => !boolcomp,
                     _ => false,
                 }
@@ -851,30 +897,37 @@ impl SplRule {
             SplFieldType::Date => {
                 let datecomp: u64 = match field {
                     FIELD_DATE_MODIFIED => track.time_modified as u64,
-                    FIELD_DATE_ADDED    => track.time_added as u64,
-                    FIELD_LAST_PLAYED   => track.time_played as u64,
-                    FIELD_LAST_SKIPPED  => track.last_skipped as u64,
+                    FIELD_DATE_ADDED => track.time_added as u64,
+                    FIELD_LAST_PLAYED => track.time_played as u64,
+                    FIELD_LAST_SKIPPED => track.last_skipped as u64,
                     _ => return false,
                 };
                 let (from, to, fromdate, fromunits) = match &self.value {
-                    SplRuleValue::Numeric { fromvalue, tovalue, fromdate, fromunits, .. } =>
-                        (*fromvalue, *tovalue, *fromdate, *fromunits),
+                    SplRuleValue::Numeric {
+                        fromvalue,
+                        tovalue,
+                        fromdate,
+                        fromunits,
+                        ..
+                    } => (*fromvalue, *tovalue, *fromdate, *fromunits),
                     _ => return false,
                 };
                 match action {
-                    ACTION_IS_INT          => datecomp == from,
-                    ACTION_IS_NOT_INT      => datecomp != from,
+                    ACTION_IS_INT => datecomp == from,
+                    ACTION_IS_NOT_INT => datecomp != from,
                     ACTION_IS_GREATER_THAN => datecomp > from,
-                    ACTION_IS_LESS_THAN    => datecomp < from,
+                    ACTION_IS_LESS_THAN => datecomp < from,
                     ACTION_IS_NOT_GREATER_THAN => datecomp <= from,
-                    ACTION_IS_NOT_LESS_THAN    => datecomp >= from,
+                    ACTION_IS_NOT_LESS_THAN => datecomp >= from,
                     ACTION_IS_IN_THE_LAST => {
                         let now = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_secs())
                             .unwrap_or(0);
                         // C: t = time(NULL) + fromdate * fromunits; return datecomp > t
-                        let threshold = (now as i64).wrapping_add(fromdate.wrapping_mul(fromunits as i64)) as u64;
+                        let threshold = (now as i64)
+                            .wrapping_add(fromdate.wrapping_mul(fromunits as i64))
+                            as u64;
                         datecomp > threshold
                     }
                     ACTION_IS_NOT_IN_THE_LAST => {
@@ -882,13 +935,17 @@ impl SplRule {
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_secs())
                             .unwrap_or(0);
-                        let threshold = (now as i64).wrapping_add(fromdate.wrapping_mul(fromunits as i64)) as u64;
+                        let threshold = (now as i64)
+                            .wrapping_add(fromdate.wrapping_mul(fromunits as i64))
+                            as u64;
                         datecomp <= threshold
                     }
-                    ACTION_IS_IN_THE_RANGE =>
-                        (datecomp <= from && datecomp >= to) || (datecomp >= from && datecomp <= to),
-                    ACTION_IS_NOT_IN_THE_RANGE =>
-                        (datecomp < from && datecomp < to) || (datecomp > from && datecomp > to),
+                    ACTION_IS_IN_THE_RANGE => {
+                        (datecomp <= from && datecomp >= to) || (datecomp >= from && datecomp <= to)
+                    }
+                    ACTION_IS_NOT_IN_THE_RANGE => {
+                        (datecomp < from && datecomp < to) || (datecomp > from && datecomp > to)
+                    }
                     _ => false,
                 }
             }
@@ -906,7 +963,7 @@ impl SplRule {
                 };
                 let in_playlist = target.track_ids.contains(&track.id);
                 match action {
-                    ACTION_IS_INT     => in_playlist,
+                    ACTION_IS_INT => in_playlist,
                     ACTION_IS_NOT_INT => !in_playlist,
                     _ => false,
                 }
@@ -921,7 +978,7 @@ impl SplRule {
                     _ => return false,
                 };
                 match action {
-                    ACTION_BINARY_AND     => (intcomp & from) != 0,
+                    ACTION_BINARY_AND => (intcomp & from) != 0,
                     ACTION_NOT_BINARY_AND => (intcomp & from) == 0,
                     _ => false,
                 }
@@ -993,6 +1050,27 @@ pub struct ItunesDb {
 }
 
 impl ItunesDb {
+    /// Count tracks in the database.
+    ///
+    /// Mirrors `itdb_tracks_number()` in `itdb_itunesdb.c`.
+    pub fn tracks_number(&self) -> usize {
+        self.tracks.len()
+    }
+
+    /// Count tracks whose media files have not yet been transferred.
+    ///
+    /// Mirrors `itdb_tracks_number_nontransferred()` in `itdb_itunesdb.c`.
+    pub fn tracks_number_nontransferred(&self) -> usize {
+        self.tracks.iter().filter(|t| !t.transferred).count()
+    }
+
+    /// Count playlists in the database, including the master playlist.
+    ///
+    /// Mirrors `itdb_playlists_number()` in `itdb_itunesdb.c`.
+    pub fn playlists_number(&self) -> usize {
+        self.playlists.len()
+    }
+
     /// Parse an iTunesDB (or compressed iTunesCDB) from raw bytes.
     ///
     /// Automatically decompresses the payload when the compression flag at
@@ -1085,9 +1163,80 @@ impl ItunesDb {
 
     /// Return the first playlist whose `id` matches, or `None`.
     ///
-    /// Used internally by `spl_update` for `ITDB_SPLFIELD_PLAYLIST` rules.
+    /// Mirrors `itdb_playlist_by_id()` in `itdb_playlist.c`.
     pub fn playlist_by_id(&self, id: u64) -> Option<&Playlist> {
         self.playlists.iter().find(|p| p.id == id)
+    }
+
+    /// Return the playlist at `idx`, or `None` if it is out of bounds.
+    ///
+    /// Mirrors `itdb_playlist_by_nr()` in `itdb_playlist.c`.
+    pub fn playlist_by_index(&self, idx: usize) -> Option<&Playlist> {
+        self.playlists.get(idx)
+    }
+
+    /// Return the first playlist whose name exactly matches `name`.
+    ///
+    /// Mirrors `itdb_playlist_by_name()` in `itdb_playlist.c`.
+    pub fn playlist_by_name(&self, name: &str) -> Option<&Playlist> {
+        self.playlists.iter().find(|p| p.name == name)
+    }
+
+    /// Return the master playlist if the first playlist is marked as master.
+    ///
+    /// Mirrors `itdb_playlist_mpl()` in `itdb_playlist.c`, including the
+    /// libgpod invariant that the master playlist lives at index 0.
+    pub fn master_playlist(&self) -> Option<&Playlist> {
+        self.playlists.first().filter(|p| p.is_master)
+    }
+
+    /// Return the first Podcasts playlist, if present.
+    ///
+    /// Mirrors `itdb_playlist_podcasts()` in `itdb_playlist.c`.
+    pub fn podcasts_playlist(&self) -> Option<&Playlist> {
+        self.playlists.iter().find(|p| p.is_podcast)
+    }
+
+    /// Return `true` when `track_id` is present in `playlist`.
+    ///
+    /// Passing `None` uses the master playlist, matching
+    /// `itdb_playlist_contains_track()` when its playlist argument is `NULL`.
+    pub fn playlist_contains_track(&self, playlist: Option<&Playlist>, track_id: u32) -> bool {
+        let playlist = match playlist {
+            Some(p) => p,
+            None => match self.master_playlist() {
+                Some(p) => p,
+                None => return false,
+            },
+        };
+        playlist.contains_track(track_id)
+    }
+
+    /// Count non-master playlists containing `track_id`.
+    ///
+    /// Mirrors `itdb_playlist_contain_track_number()` in `itdb_playlist.c`,
+    /// which intentionally skips playlist index 0.
+    pub fn track_playlist_count(&self, track_id: u32) -> usize {
+        self.playlists
+            .iter()
+            .skip(1)
+            .filter(|p| p.contains_track(track_id))
+            .count()
+    }
+
+    /// Return `true` if every track in `playlist` is an audiobook.
+    ///
+    /// Mirrors `itdb_playlist_is_audiobooks()` in `itdb_playlist.c`.  Empty
+    /// playlists return `false`; dangling track IDs also return `false` because
+    /// the C implementation only works with live track pointers.
+    pub fn playlist_is_audiobooks(&self, playlist: &Playlist) -> bool {
+        if playlist.track_ids.is_empty() {
+            return false;
+        }
+        playlist.track_ids.iter().all(|id| {
+            self.track_by_id(*id)
+                .map_or(false, |track| track.media_type & MEDIA_TYPE_AUDIOBOOK != 0)
+        })
     }
 
     /// Return the tracks that match the smart playlist `spl`, with limits
@@ -1149,22 +1298,36 @@ impl ItunesDb {
                 let n = sel.len();
                 let mut state: u64 = 0x123456789abcdef1;
                 for i in (1..n).rev() {
-                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
                     let j = (state >> 33) as usize % (i + 1);
                     sel.swap(i, j);
                 }
             }
             LimitSort::SongName => sel.sort_by(|a, b| {
-                a.title.as_deref().unwrap_or("").cmp(b.title.as_deref().unwrap_or(""))
+                a.title
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(b.title.as_deref().unwrap_or(""))
             }),
             LimitSort::Album => sel.sort_by(|a, b| {
-                a.album.as_deref().unwrap_or("").cmp(b.album.as_deref().unwrap_or(""))
+                a.album
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(b.album.as_deref().unwrap_or(""))
             }),
             LimitSort::Artist => sel.sort_by(|a, b| {
-                a.artist.as_deref().unwrap_or("").cmp(b.artist.as_deref().unwrap_or(""))
+                a.artist
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(b.artist.as_deref().unwrap_or(""))
             }),
             LimitSort::Genre => sel.sort_by(|a, b| {
-                a.genre.as_deref().unwrap_or("").cmp(b.genre.as_deref().unwrap_or(""))
+                a.genre
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(b.genre.as_deref().unwrap_or(""))
             }),
             LimitSort::MostRecentlyAdded => sel.sort_by(|a, b| b.time_added.cmp(&a.time_added)),
             LimitSort::LeastRecentlyAdded => sel.sort_by(|a, b| a.time_added.cmp(&b.time_added)),
@@ -1216,12 +1379,7 @@ impl ItunesDb {
     pub fn spl_update_live(&self) -> std::collections::HashMap<u64, Vec<&Track>> {
         self.playlists
             .iter()
-            .filter(|p| {
-                p.is_spl
-                    && p.spl_pref
-                        .as_ref()
-                        .map_or(false, |pref| pref.live_update)
-            })
+            .filter(|p| p.is_spl && p.spl_pref.as_ref().map_or(false, |pref| pref.live_update))
             .map(|p| (p.id, self.spl_update(p)))
             .collect()
     }
@@ -1232,6 +1390,36 @@ impl ItunesDb {
 // ---------------------------------------------------------------------------
 
 impl Playlist {
+    /// Return `true` when this playlist contains `track_id`.
+    ///
+    /// Mirrors the membership test inside `itdb_playlist_contains_track()`.
+    pub fn contains_track(&self, track_id: u32) -> bool {
+        self.track_ids.contains(&track_id)
+    }
+
+    /// Add `track_id` to this playlist at `pos`, or append when `pos` is
+    /// `None`.
+    ///
+    /// Mirrors `itdb_playlist_add_track()` in `itdb_playlist.c`.
+    pub fn add_track(&mut self, track_id: u32, pos: Option<usize>) {
+        match pos {
+            Some(i) => self.track_ids.insert(i.min(self.track_ids.len()), track_id),
+            None => self.track_ids.push(track_id),
+        }
+    }
+
+    /// Remove the first matching `track_id` from this playlist.
+    ///
+    /// Returns `true` when a track ID was removed.  Mirrors
+    /// `itdb_playlist_remove_track()` in `itdb_playlist.c`.
+    pub fn remove_track(&mut self, track_id: u32) -> bool {
+        let Some(pos) = self.track_ids.iter().position(|id| *id == track_id) else {
+            return false;
+        };
+        self.track_ids.remove(pos);
+        true
+    }
+
     /// Shuffle the playlist's track-id list in-place using Fisher-Yates with an
     /// LCG random number generator.
     ///
@@ -1790,6 +1978,7 @@ fn parse_mhit(r: &Reader<'_>, seek: usize) -> Result<(Track, usize)> {
         chapterdata,
         recent_playcount: 0,
         recent_skipcount: 0,
+        transferred: true,
     };
 
     let next = seek
@@ -1993,11 +2182,19 @@ fn parse_splrules(r: &Reader<'_>, base: usize) -> Option<SplRules> {
             }
         };
 
-        rules.push(SplRule { field, action, value });
+        rules.push(SplRule {
+            field,
+            action,
+            value,
+        });
         seek += length + 4;
     }
 
-    Some(SplRules { unk004, match_operator, rules })
+    Some(SplRules {
+        unk004,
+        match_operator,
+        rules,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2531,6 +2728,7 @@ mod tests {
         assert_eq!(db.tracks.len(), 1);
         assert_eq!(db.tracks[0].id, 42);
         assert_ne!(db.tracks[0].dbid, 0); // defaults applied
+        assert!(!db.tracks[0].transferred);
 
         let removed = db.remove_track(42);
         assert!(removed.is_some());
@@ -2544,10 +2742,16 @@ mod tests {
             version: 1,
             id: 0,
             tz_offset: 0,
-            tracks: vec![Track { id: 1, ..Default::default() }],
+            tracks: vec![Track {
+                id: 1,
+                ..Default::default()
+            }],
             playlists: vec![],
         };
-        let t = Track { id: 2, ..Default::default() };
+        let t = Track {
+            id: 2,
+            ..Default::default()
+        };
         db.add_track(t, Some(0), false);
         assert_eq!(db.tracks[0].id, 2);
         assert_eq!(db.tracks[1].id, 1);
@@ -2567,5 +2771,160 @@ mod tests {
         assert_eq!(t.artwork_count, 0);
         assert_eq!(t.mhii_link, 0);
         assert_eq!(t.has_artwork, 0x02);
+    }
+
+    #[test]
+    fn database_count_helpers_match_libgpod_contracts() {
+        let db = ItunesDb {
+            version: 1,
+            id: 0,
+            tz_offset: 0,
+            tracks: vec![
+                Track {
+                    id: 1,
+                    transferred: true,
+                    ..Default::default()
+                },
+                Track {
+                    id: 2,
+                    transferred: false,
+                    ..Default::default()
+                },
+                Track {
+                    id: 3,
+                    transferred: false,
+                    ..Default::default()
+                },
+            ],
+            playlists: vec![playlist(1, "Master", vec![1, 2, 3])],
+        };
+
+        assert_eq!(db.tracks_number(), 3);
+        assert_eq!(db.tracks_number_nontransferred(), 2);
+        assert_eq!(db.playlists_number(), 1);
+    }
+
+    fn playlist(id: u64, name: &str, track_ids: Vec<u32>) -> Playlist {
+        Playlist {
+            id,
+            name: name.into(),
+            is_master: false,
+            is_podcast: false,
+            sort_order: 0,
+            timestamp: 0,
+            track_ids,
+            is_spl: false,
+            spl_pref: None,
+            spl_rules: None,
+        }
+    }
+
+    fn playlist_helper_db() -> ItunesDb {
+        let mut master = playlist(1, "Master", vec![10, 20, 30]);
+        master.is_master = true;
+        let mut podcasts = playlist(2, "Podcasts", vec![20]);
+        podcasts.is_podcast = true;
+        ItunesDb {
+            version: 1,
+            id: 0,
+            tz_offset: 0,
+            tracks: vec![
+                Track {
+                    id: 10,
+                    media_type: MEDIA_TYPE_AUDIOBOOK,
+                    ..Default::default()
+                },
+                Track {
+                    id: 20,
+                    media_type: MEDIA_TYPE_AUDIOBOOK,
+                    ..Default::default()
+                },
+                Track {
+                    id: 30,
+                    media_type: 0x0000_0001,
+                    ..Default::default()
+                },
+            ],
+            playlists: vec![
+                master,
+                playlist(4, "Books", vec![10, 20]),
+                podcasts,
+                playlist(5, "Mixed", vec![10, 30]),
+            ],
+        }
+    }
+
+    #[test]
+    fn playlist_lookup_helpers_match_libgpod_contracts() {
+        let db = playlist_helper_db();
+
+        assert_eq!(db.playlist_by_index(1).map(|p| p.id), Some(4));
+        assert!(db.playlist_by_index(99).is_none());
+        assert_eq!(
+            db.playlist_by_id(2).map(|p| p.name.as_str()),
+            Some("Podcasts")
+        );
+        assert_eq!(db.playlist_by_name("Books").map(|p| p.id), Some(4));
+        assert!(
+            db.playlist_by_name("books").is_none(),
+            "lookup is exact/case-sensitive"
+        );
+        assert_eq!(db.master_playlist().map(|p| p.id), Some(1));
+        assert_eq!(db.podcasts_playlist().map(|p| p.id), Some(2));
+    }
+
+    #[test]
+    fn master_playlist_must_be_first_entry() {
+        let db = ItunesDb {
+            version: 1,
+            id: 0,
+            tz_offset: 0,
+            tracks: vec![],
+            playlists: vec![playlist(9, "Regular", vec![])],
+        };
+        assert!(db.master_playlist().is_none());
+    }
+
+    #[test]
+    fn playlist_membership_helpers_use_master_when_playlist_missing() {
+        let db = playlist_helper_db();
+        let books = db.playlist_by_name("Books").unwrap();
+
+        assert!(books.contains_track(10));
+        assert!(!books.contains_track(30));
+        assert!(db.playlist_contains_track(Some(books), 20));
+        assert!(
+            db.playlist_contains_track(None, 30),
+            "None means master playlist"
+        );
+        assert_eq!(db.track_playlist_count(10), 2, "master playlist is skipped");
+        assert_eq!(db.track_playlist_count(20), 2);
+        assert_eq!(db.track_playlist_count(30), 1);
+    }
+
+    #[test]
+    fn playlist_add_remove_track_ids() {
+        let mut pl = playlist(1, "Queue", vec![1, 3]);
+        pl.add_track(2, Some(1));
+        assert_eq!(pl.track_ids, vec![1, 2, 3]);
+
+        pl.add_track(4, None);
+        assert_eq!(pl.track_ids, vec![1, 2, 3, 4]);
+        assert!(pl.remove_track(2));
+        assert_eq!(pl.track_ids, vec![1, 3, 4]);
+        assert!(!pl.remove_track(99));
+    }
+
+    #[test]
+    fn playlist_is_audiobooks_requires_nonempty_resolved_audiobook_tracks() {
+        let db = playlist_helper_db();
+        assert!(db.playlist_is_audiobooks(db.playlist_by_name("Books").unwrap()));
+        assert!(!db.playlist_is_audiobooks(db.playlist_by_name("Mixed").unwrap()));
+
+        let empty = playlist(10, "Empty", vec![]);
+        assert!(!db.playlist_is_audiobooks(&empty));
+
+        let dangling = playlist(11, "Dangling", vec![999]);
+        assert!(!db.playlist_is_audiobooks(&dangling));
     }
 }

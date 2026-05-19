@@ -491,6 +491,13 @@ void rpodlib_itunesdb_free(RpodlibItunesDb *db);
 size_t rpodlib_itunesdb_track_count(const RpodlibItunesDb *db);
 
 /**
+ * Return the number of tracks whose media files are not yet transferred.
+ *
+ * Mirrors itdb_tracks_number_nontransferred. Returns 0 on NULL db.
+ */
+size_t rpodlib_itunesdb_nontransferred_track_count(const RpodlibItunesDb *db);
+
+/**
  * Return a borrowed pointer to the track at idx, or NULL if out of bounds.
  *
  * The returned pointer is valid until rpodlib_itunesdb_free is called.
@@ -515,6 +522,53 @@ size_t rpodlib_itunesdb_playlist_count(const RpodlibItunesDb *db);
  * Do NOT free it.
  */
 const RpodlibPlaylist *rpodlib_itunesdb_playlist_at(const RpodlibItunesDb *db, size_t idx);
+
+/**
+ * Return a borrowed pointer to the first playlist with id, or NULL.
+ *
+ * Mirrors itdb_playlist_by_id.  Do NOT free the returned pointer.
+ */
+const RpodlibPlaylist *rpodlib_itunesdb_playlist_by_id(const RpodlibItunesDb *db, uint64_t id);
+
+/**
+ * Return a borrowed pointer to the first playlist whose name exactly matches,
+ * or NULL.
+ *
+ * Mirrors itdb_playlist_by_name.  Do NOT free the returned pointer.
+ */
+const RpodlibPlaylist *rpodlib_itunesdb_playlist_by_name(
+    const RpodlibItunesDb *db,
+    const char *name);
+
+/**
+ * Return the master playlist (index 0 and marked master), or NULL.
+ *
+ * Mirrors itdb_playlist_mpl.  Do NOT free the returned pointer.
+ */
+const RpodlibPlaylist *rpodlib_itunesdb_master_playlist(const RpodlibItunesDb *db);
+
+/**
+ * Return the Podcasts playlist, or NULL.
+ *
+ * Mirrors itdb_playlist_podcasts.  Do NOT free the returned pointer.
+ */
+const RpodlibPlaylist *rpodlib_itunesdb_podcasts_playlist(const RpodlibItunesDb *db);
+
+/**
+ * Count non-master playlists containing track_id.
+ *
+ * Mirrors itdb_playlist_contain_track_number.
+ */
+size_t rpodlib_itunesdb_track_playlist_count(const RpodlibItunesDb *db, uint32_t track_id);
+
+/**
+ * Return 1 when every track in playlist is an audiobook, 0 otherwise.
+ *
+ * Mirrors itdb_playlist_is_audiobooks.
+ */
+int rpodlib_itunesdb_playlist_is_audiobooks(
+    const RpodlibItunesDb *db,
+    const RpodlibPlaylist *playlist);
 
 /* -------------------------------------------------------------------------
  * Sorted playlist tracks
@@ -613,6 +667,9 @@ uint32_t rpodlib_track_bitrate(const RpodlibTrack *track);
 
 /** Return the track number within its album. */
 uint32_t rpodlib_track_track_number(const RpodlibTrack *track);
+
+/** Return 1 if the track's media file is already transferred, 0 otherwise. */
+int rpodlib_track_transferred(const RpodlibTrack *track);
 
 /* -------------------------------------------------------------------------
  * Playlist field accessors

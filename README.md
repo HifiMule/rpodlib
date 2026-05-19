@@ -18,6 +18,11 @@ typed API plus parity tests before more of the C implementation is replaced.
 - `Itdb_IpodInfo` model-number lookup and serial suffix mapping.
 - Device path discovery helpers for control, iTunes, artwork, photo, and music
   directories, including libgpod's case-insensitive path repair.
+- Read-only iTunesDB playlist helpers for lookup by index, ID, or name; master
+  and Podcasts playlist discovery; membership checks; non-master membership
+  counts; and audiobook playlist detection.
+- iTunesDB track transferred-state parity for parsed tracks and pending-track
+  counting.
 
 ## Example
 

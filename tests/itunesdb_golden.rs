@@ -111,7 +111,7 @@ fn push_mhod_string(b: &mut Builder, mhod_type: u32, utf8_payload: bool, text: &
     b.push_u32_le(total_len);
     b.push_u32_le(mhod_type);
     b.push_zeros(8); // header padding
-    // payload
+                     // payload
     b.push_u32_le(if utf8_payload { 2 } else { 1 }); // string_type
     b.push_u32_le(byte_len);
     b.push_zeros(8); // payload padding
@@ -169,10 +169,10 @@ fn build_test_db() -> Vec<u8> {
     b.push_u32_le(19); // version
     b.push_u32_le(2); // mhsd_count
     b.push_u64_le(0x0102030405060708); // id
-    // pad from offset 32 (0x20) to offset 108 (0x6c): 76 bytes
+                                       // pad from offset 32 (0x20) to offset 108 (0x6c): 76 bytes
     b.push_zeros(76);
     b.push_i32_le(3600); // tz_offset = UTC+1
-    // now at 112 = 0x70 ✓
+                         // now at 112 = 0x70 ✓
 
     // ------------------------------------------------------------------
     // mhsd type 1 (track list) — starts at 0x70
@@ -237,7 +237,7 @@ fn build_test_db() -> Vec<u8> {
     b.push_u32_le(MAC_2009_JAN_01); // +0x8c time_released
     b.push_zeros(2); // +0x90 padding
     b.push_u16_le(0); // +0x92 explicit_flag
-    // pad to header_len = 0x9c (8 more bytes from +0x94)
+                      // pad to header_len = 0x9c (8 more bytes from +0x94)
     b.push_zeros(8);
     assert_eq!(b.pos() - mhit_start, 0x9c);
 
@@ -335,6 +335,9 @@ fn db_top_level_fields() {
     assert_eq!(db.tz_offset, 3600);
     assert_eq!(db.tracks.len(), 1);
     assert_eq!(db.playlists.len(), 2);
+    assert_eq!(db.tracks_number(), 1);
+    assert_eq!(db.playlists_number(), 2);
+    assert_eq!(db.tracks_number_nontransferred(), 0);
 }
 
 #[test]
@@ -363,6 +366,12 @@ fn track_numeric_fields() {
 fn track_checked_inversion() {
     // The binary stores 0 = checked; Rust should expose this as `true`.
     assert!(parsed_db().tracks[0].checked);
+}
+
+#[test]
+fn parsed_track_is_marked_transferred() {
+    // libgpod marks tracks read from an iTunesDB as already present on-device.
+    assert!(parsed_db().tracks[0].transferred);
 }
 
 #[test]
@@ -401,7 +410,11 @@ fn track_unset_string_fields_are_none() {
 #[test]
 fn master_playlist() {
     let db = parsed_db();
-    let master = db.playlists.iter().find(|p| p.is_master).expect("master playlist not found");
+    let master = db
+        .playlists
+        .iter()
+        .find(|p| p.is_master)
+        .expect("master playlist not found");
 
     assert_eq!(master.name, "Master-PL");
     assert!(!master.is_podcast);
@@ -413,7 +426,11 @@ fn master_playlist() {
 #[test]
 fn named_playlist() {
     let db = parsed_db();
-    let pl = db.playlists.iter().find(|p| !p.is_master).expect("named playlist not found");
+    let pl = db
+        .playlists
+        .iter()
+        .find(|p| !p.is_master)
+        .expect("named playlist not found");
 
     assert_eq!(pl.name, "My Playlist");
     assert!(!pl.is_podcast);
@@ -709,13 +726,19 @@ fn sorted_ids(db: &ItunesDb, order: SortOrder) -> Vec<u32> {
 #[test]
 fn sort_by_title() {
     // "Apple" < "Banana" < "Cherry"  →  ids [2, 1, 3]
-    assert_eq!(sorted_ids(&sorting_test_db(), SortOrder::Title), vec![2, 1, 3]);
+    assert_eq!(
+        sorted_ids(&sorting_test_db(), SortOrder::Title),
+        vec![2, 1, 3]
+    );
 }
 
 #[test]
 fn sort_by_artist() {
     // "Bob" < "Mia" < "Zara"  →  ids [2, 3, 1]
-    assert_eq!(sorted_ids(&sorting_test_db(), SortOrder::Artist), vec![2, 3, 1]);
+    assert_eq!(
+        sorted_ids(&sorting_test_db(), SortOrder::Artist),
+        vec![2, 3, 1]
+    );
 }
 
 #[test]
@@ -819,10 +842,10 @@ fn build_extended_header_test_db() -> Vec<u8> {
     b.push_u32_le(19); // +0x10 version
     b.push_u32_le(2); // +0x14 mhsd_count
     b.push_u64_le(0x0102030405060708); // +0x18 id
-    // pad 0x20 → 0x6c (76 bytes)
+                                       // pad 0x20 → 0x6c (76 bytes)
     b.push_zeros(76);
     b.push_i32_le(3600); // +0x6c tz_offset = UTC+1
-    // pad 0x70 → 0xb0 (64 bytes, includes offset 0xa8 which stays 0 here)
+                         // pad 0x70 → 0xb0 (64 bytes, includes offset 0xa8 which stays 0 here)
     b.push_zeros(64);
     assert_eq!(b.pos(), HEADER_LEN as usize);
 
@@ -960,8 +983,7 @@ fn compressed_cdb_auto_decompresses() {
     // same fields as the equivalent uncompressed database.
     let plain = ItunesDb::parse(&build_extended_header_test_db())
         .expect("extended-header uncompressed should parse");
-    let cdb = ItunesDb::parse(&build_compressed_cdb())
-        .expect("compressed CDB should parse");
+    let cdb = ItunesDb::parse(&build_compressed_cdb()).expect("compressed CDB should parse");
 
     assert_eq!(cdb.version, plain.version);
     assert_eq!(cdb.id, plain.id);
@@ -993,7 +1015,10 @@ fn compressed_cdb_correct_field_values() {
 fn uncompressed_flag_zero_passes_through() {
     // flag byte 0xa8 == 0 → no decompression, parse succeeds normally.
     let data = build_extended_header_test_db();
-    assert_eq!(data[0xa8], 0, "flag should be 0 in the plain extended-header binary");
+    assert_eq!(
+        data[0xa8], 0,
+        "flag should be 0 in the plain extended-header binary"
+    );
     let db = ItunesDb::parse(&data).expect("flag=0 should parse without decompression");
     assert_eq!(db.id, 0x0102030405060708);
 }
