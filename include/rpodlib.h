@@ -121,6 +121,19 @@ typedef struct RpodlibTrackList RpodlibTrackList;
 #define RPODLIB_SORT_LOWEST_RATING        11
 
 /* -------------------------------------------------------------------------
+ * Smart playlist helpers
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Return 1 when action is a libgpod-recognised ItdbSPLAction code, 0
+ * otherwise.
+ *
+ * This mirrors itdb_spl_action_known().  A recognised action can still be
+ * invalid for a particular smart-playlist field.
+ */
+int32_t rpodlib_spl_action_known(uint32_t action);
+
+/* -------------------------------------------------------------------------
  * String memory management
  * ------------------------------------------------------------------------- */
 
@@ -383,6 +396,12 @@ int32_t rpodlib_generation_shadow_db_version(int32_t generation);
  * Free return values with rpodlib_string_free.
  * ------------------------------------------------------------------------- */
 
+/** Convert a filesystem-style path to libgpod's colon-separated iPod path. */
+char *rpodlib_filename_fs_to_ipod(const char *filename);
+
+/** Convert libgpod's colon-separated iPod path to a filesystem-style path. */
+char *rpodlib_filename_ipod_to_fs(const char *ipod_file);
+
 /** Return the iTunes/iPod control directory path under mountpoint. */
 char *rpodlib_get_control_dir(const char *mountpoint);
 
@@ -524,6 +543,24 @@ size_t rpodlib_itunesdb_playlist_count(const RpodlibItunesDb *db);
 const RpodlibPlaylist *rpodlib_itunesdb_playlist_at(const RpodlibItunesDb *db, size_t idx);
 
 /**
+ * Return the number of private mhsd type-5 playlists in the database.
+ *
+ * These mirror libgpod's private mhsd5_playlists list and are not included
+ * in rpodlib_itunesdb_playlist_count. Returns 0 on NULL db.
+ */
+size_t rpodlib_itunesdb_mhsd5_playlist_count(const RpodlibItunesDb *db);
+
+/**
+ * Return a borrowed pointer to the private mhsd type-5 playlist at idx, or NULL.
+ *
+ * The returned pointer is valid until rpodlib_itunesdb_free is called.
+ * Do NOT free it.
+ */
+const RpodlibPlaylist *rpodlib_itunesdb_mhsd5_playlist_at(
+    const RpodlibItunesDb *db,
+    size_t idx);
+
+/**
  * Return a borrowed pointer to the first playlist with id, or NULL.
  *
  * Mirrors itdb_playlist_by_id.  Do NOT free the returned pointer.
@@ -644,6 +681,14 @@ char *rpodlib_track_genre(const RpodlibTrack *track);
  */
 char *rpodlib_track_ipod_path(const RpodlibTrack *track);
 
+/**
+ * Return the resolved filesystem path for this track below mountpoint.
+ *
+ * Mirrors itdb_filename_on_ipod. The returned path must already exist.
+ * Free with rpodlib_string_free.
+ */
+char *rpodlib_track_filename_on_ipod(const RpodlibTrack *track, const char *mountpoint);
+
 /** Return the track duration in milliseconds. */
 uint32_t rpodlib_track_duration_ms(const RpodlibTrack *track);
 
@@ -689,6 +734,13 @@ int rpodlib_playlist_is_master(const RpodlibPlaylist *playlist);
 
 /** Return 1 if this is the special Podcasts playlist, 0 otherwise. */
 int rpodlib_playlist_is_podcast(const RpodlibPlaylist *playlist);
+
+/**
+ * Return the mhsd type-5 playlist subtype.
+ *
+ * Returns -1 when playlist is NULL or is not from the private type-5 list.
+ */
+int32_t rpodlib_playlist_mhsd5_type(const RpodlibPlaylist *playlist);
 
 /** Return the number of track IDs in the playlist. */
 size_t rpodlib_playlist_track_count(const RpodlibPlaylist *playlist);

@@ -319,6 +319,135 @@ fn build_test_db() -> Vec<u8> {
     b.build()
 }
 
+/// Build a minimal iTunesDB with a type-5 `mhsd` playlist section.
+///
+/// Libgpod keeps these playlists in a separate private list (`mhsd5_playlists`)
+/// instead of the normal playlist list. The fixture keeps the normal playlist
+/// section empty so the separation is easy to assert.
+fn build_mhsd5_db() -> Vec<u8> {
+    let mut b = Builder::new();
+
+    // mhbd with three sections: tracks, normal playlists, type-5 playlists.
+    b.push_magic(b"mhbd");
+    b.push_u32_le(0x70);
+    b.push_u32_le(0);
+    b.push_u32_le(0);
+    b.push_u32_le(19);
+    b.push_u32_le(3);
+    b.push_u64_le(0x0102030405060708);
+    b.push_zeros(76);
+    b.push_i32_le(0);
+
+    // Empty mhsd type 1 track list.
+    let mhsd1_start = b.pos();
+    b.push_magic(b"mhsd");
+    b.push_u32_le(16);
+    let mhsd1_total_pos = b.pos();
+    b.push_u32_le(0);
+    b.push_u32_le(1);
+    b.push_magic(b"mhlt");
+    b.push_u32_le(12);
+    b.push_u32_le(0);
+    b.patch_u32_le(mhsd1_total_pos, (b.pos() - mhsd1_start) as u32);
+
+    // Empty normal playlist section.
+    let mhsd2_start = b.pos();
+    b.push_magic(b"mhsd");
+    b.push_u32_le(16);
+    let mhsd2_total_pos = b.pos();
+    b.push_u32_le(0);
+    b.push_u32_le(2);
+    b.push_magic(b"mhlp");
+    b.push_u32_le(12);
+    b.push_u32_le(0);
+    b.patch_u32_le(mhsd2_total_pos, (b.pos() - mhsd2_start) as u32);
+
+    // Type-5 playlist section with one named SPL.
+    let mhsd5_start = b.pos();
+    b.push_magic(b"mhsd");
+    b.push_u32_le(16);
+    let mhsd5_total_pos = b.pos();
+    b.push_u32_le(0);
+    b.push_u32_le(5);
+    b.push_magic(b"mhlp");
+    b.push_u32_le(12);
+    b.push_u32_le(1);
+
+    let mhyp_start = b.pos();
+    b.push_magic(b"mhyp");
+    b.push_u32_le(0x6c);
+    let mhyp_total_pos = b.pos();
+    b.push_u32_le(0);
+    b.push_u32_le(2); // title + SPL pref
+    b.push_u32_le(0); // type-5 playlists carry no mhip entries on write
+    b.push_u8(0);
+    b.push_zeros(3);
+    b.push_u32_le(MAC_2009_JAN_01);
+    b.push_u64_le(0x11223344_55667788);
+    b.push_zeros(6);
+    b.push_u16_le(0);
+    b.push_u32_le(0);
+    b.push_zeros(0x50 - 0x30);
+    b.push_u16_le(6); // mhsd5_type, read by libgpod at mhyp+0x50
+    b.push_u16_le(6); // writer duplicates the subtype at mhyp+0x52
+    b.push_zeros(0x6c - 0x54);
+    assert_eq!(b.pos() - mhyp_start, 0x6c);
+
+    push_mhod_string(&mut b, 1, true, "Purchased");
+    push_mhod_splpref(&mut b);
+
+    b.patch_u32_le(mhyp_total_pos, (b.pos() - mhyp_start) as u32);
+    b.patch_u32_le(mhsd5_total_pos, (b.pos() - mhsd5_start) as u32);
+
+    b.build()
+}
+
+fn push_mhod_splpref(b: &mut Builder) {
+    b.push_magic(b"mhod");
+    b.push_u32_le(24);
+    b.push_u32_le(38);
+    b.push_u32_le(50);
+    b.push_zeros(8);
+    b.push_u8(1); // live_update
+    b.push_u8(1); // check_rules
+    b.push_u8(0); // check_limits
+    b.push_u8(1); // limit_type = songs
+    b.push_u8(2); // limit_sort raw
+    b.push_zeros(3);
+    b.push_u32_le(25); // limit_value
+    b.push_u8(1); // match_checked_only
+    b.push_u8(0); // limitsort_opposite
+}
+
+fn build_otg_playlist(entries: &[u32], header_len: u32, entry_len: u32, reversed: bool) -> Vec<u8> {
+    let mut data = Vec::new();
+    if reversed {
+        data.extend_from_slice(b"ophm");
+        data.extend_from_slice(&header_len.to_be_bytes());
+        data.extend_from_slice(&entry_len.to_be_bytes());
+        data.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        data.extend_from_slice(&0u32.to_be_bytes());
+    } else {
+        data.extend_from_slice(b"mhpo");
+        data.extend_from_slice(&header_len.to_le_bytes());
+        data.extend_from_slice(&entry_len.to_le_bytes());
+        data.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+    }
+    data.resize(header_len as usize, 0);
+
+    for entry in entries {
+        let start = data.len();
+        if reversed {
+            data.extend_from_slice(&entry.to_be_bytes());
+        } else {
+            data.extend_from_slice(&entry.to_le_bytes());
+        }
+        data.resize(start + entry_len as usize, 0xaa);
+    }
+    data
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -335,9 +464,99 @@ fn db_top_level_fields() {
     assert_eq!(db.tz_offset, 3600);
     assert_eq!(db.tracks.len(), 1);
     assert_eq!(db.playlists.len(), 2);
+    assert_eq!(db.mhsd5_playlists.len(), 0);
     assert_eq!(db.tracks_number(), 1);
     assert_eq!(db.playlists_number(), 2);
+    assert_eq!(db.mhsd5_playlists_number(), 0);
     assert_eq!(db.tracks_number_nontransferred(), 0);
+}
+
+#[test]
+fn parses_mhsd5_playlists_separately() {
+    let db = ItunesDb::parse(&build_mhsd5_db()).expect("mhsd5 fixture should parse");
+
+    assert_eq!(db.playlists_number(), 0);
+    assert_eq!(db.mhsd5_playlists_number(), 1);
+    assert!(db.mhsd5_playlist_by_index(1).is_none());
+
+    let pl = db.mhsd5_playlist_by_index(0).unwrap();
+    assert_eq!(pl.name, "Purchased");
+    assert_eq!(pl.id, 0x11223344_55667788);
+    assert_eq!(pl.track_ids, Vec::<u32>::new());
+    assert_eq!(pl.mhsd5_type, Some(6));
+    assert!(pl.is_spl);
+
+    let pref = pl.spl_pref.as_ref().unwrap();
+    assert!(pref.live_update);
+    assert!(pref.check_rules);
+    assert!(!pref.check_limits);
+    assert!(pref.match_checked_only);
+    assert_eq!(pref.limit_value, 25);
+}
+
+#[test]
+fn add_otg_playlist_appends_named_playlist() {
+    let mut db = sorting_test_db();
+    let otg = build_otg_playlist(&[2, 0], 0x18, 0x08, false);
+
+    assert!(db
+        .add_otg_playlist(&otg, Some("OTG Playlist 1"))
+        .expect("OTG playlist should parse"));
+
+    assert_eq!(db.playlists_number(), 2);
+    let pl = db.playlist_by_index(1).unwrap();
+    assert_eq!(pl.name, "OTG Playlist 1");
+    assert_eq!(pl.track_ids, vec![3, 1]);
+    assert!(!pl.is_master);
+    assert!(!pl.is_spl);
+    assert_eq!(pl.sort_order, 1);
+    assert_ne!(pl.id, 0);
+}
+
+#[test]
+fn add_otg_playlist_accepts_reversed_endianness_and_default_name() {
+    let mut db = sorting_test_db();
+    let otg = build_otg_playlist(&[1], 0x14, 0x04, true);
+
+    assert!(db
+        .add_otg_playlist(&otg, None)
+        .expect("reversed OTG playlist should parse"));
+
+    let pl = db.playlist_by_index(1).unwrap();
+    assert_eq!(pl.name, "OTG Playlist");
+    assert_eq!(pl.track_ids, vec![2]);
+}
+
+#[test]
+fn add_otg_playlist_empty_file_adds_nothing() {
+    let mut db = sorting_test_db();
+    let otg = build_otg_playlist(&[], 0x14, 0x04, false);
+
+    assert!(!db
+        .add_otg_playlist(&otg, Some("Empty OTG"))
+        .expect("empty OTG playlist should parse"));
+
+    assert_eq!(db.playlists_number(), 1);
+}
+
+#[test]
+fn add_otg_playlist_rejects_dangling_track_index() {
+    let mut db = sorting_test_db();
+    let otg = build_otg_playlist(&[3], 0x14, 0x04, false);
+
+    assert!(db.add_otg_playlist(&otg, Some("Bad OTG")).is_err());
+    assert_eq!(db.playlists_number(), 1);
+}
+
+#[test]
+fn add_otg_playlist_rejects_short_header_and_entry() {
+    let mut db = sorting_test_db();
+
+    let short_header = build_otg_playlist(&[0], 0x10, 0x04, false);
+    assert!(db.add_otg_playlist(&short_header, None).is_err());
+
+    let short_entry = build_otg_playlist(&[0], 0x14, 0x03, false);
+    assert!(db.add_otg_playlist(&short_entry, None).is_err());
 }
 
 #[test]

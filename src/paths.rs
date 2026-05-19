@@ -1,6 +1,20 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Convert a filesystem-style path to libgpod's iTunesDB path form.
+///
+/// Mirrors `itdb_filename_fs2ipod()`: platform path separators become `:`.
+pub fn filename_fs_to_ipod(filename: &str) -> String {
+    filename.replace(std::path::MAIN_SEPARATOR, ":")
+}
+
+/// Convert libgpod's iTunesDB path form to a filesystem-style path.
+///
+/// Mirrors `itdb_filename_ipod2fs()`: `:` becomes the platform path separator.
+pub fn filename_ipod_to_fs(ipod_file: &str) -> String {
+    ipod_file.replace(':', std::path::MAIN_SEPARATOR_STR)
+}
+
 /// Resolve a path component-by-component using libgpod's case-repair behavior.
 ///
 /// Exact matches are preferred. When an exact path does not exist, the current
@@ -135,13 +149,17 @@ fn find_case_insensitive_component(dir: &Path, component: &str) -> Option<String
 #[cfg(test)]
 mod tests {
     use super::{
-        get_artworkdb_path, get_control_dir, get_device_dir, get_itunescdb_path, get_itunesdb_path,
-        get_itunessd_path, get_music_dir, get_path, get_photodb_path, get_photos_thumb_dir,
-        musicdirs_number_by_mountpoint, resolve_path,
+        filename_fs_to_ipod, filename_ipod_to_fs, get_artworkdb_path, get_control_dir,
+        get_device_dir, get_itunescdb_path, get_itunesdb_path, get_itunessd_path, get_music_dir,
+        get_path, get_photodb_path, get_photos_thumb_dir, musicdirs_number_by_mountpoint,
+        resolve_path,
     };
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     struct TempMount {
         root: PathBuf,
@@ -153,8 +171,11 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let root =
-                std::env::temp_dir().join(format!("rpodlib-paths-{}-{unique}", std::process::id()));
+            let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "rpodlib-paths-{}-{unique}-{counter}",
+                std::process::id()
+            ));
             fs::create_dir(&root).unwrap();
             Self { root }
         }
@@ -189,6 +210,18 @@ mod tests {
 
     fn assert_same_path(left: &Path, right: &Path) {
         assert_eq!(left, right);
+    }
+
+    #[test]
+    fn filename_conversion_matches_libgpod_colon_format() {
+        assert_eq!(
+            filename_fs_to_ipod("/iPod_Control/Music/F00/test.MP3"),
+            ":iPod_Control:Music:F00:test.MP3"
+        );
+        assert_eq!(
+            filename_ipod_to_fs(":iPod_Control:Music:F00:test.MP3"),
+            "/iPod_Control/Music/F00/test.MP3"
+        );
     }
 
     #[test]

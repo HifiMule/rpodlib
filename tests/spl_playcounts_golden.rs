@@ -745,6 +745,45 @@ fn date_rule_in_the_last(field: u32, action: u32, fromdate: i64, fromunits: u64)
     }
 }
 
+// SplAction::is_known — mirrors itdb_spl_action_known()
+#[test]
+fn spl_action_known_accepts_all_libgpod_action_codes() {
+    let known = [
+        0x00000001, // IS_INT
+        0x00000010, // IS_GREATER_THAN
+        0x00000040, // IS_LESS_THAN
+        0x00000100, // IS_IN_THE_RANGE
+        0x00000200, // IS_IN_THE_LAST
+        0x00000400, // BINARY_AND
+        0x00000800, // BINARY_UNKNOWN1, still recognised by libgpod
+        0x01000001, // IS_STRING
+        0x01000002, // CONTAINS
+        0x01000004, // STARTS_WITH
+        0x01000008, // ENDS_WITH
+        0x02000001, // IS_NOT_INT
+        0x02000010, // IS_NOT_GREATER_THAN
+        0x02000040, // IS_NOT_LESS_THAN
+        0x02000100, // IS_NOT_IN_THE_RANGE
+        0x02000200, // IS_NOT_IN_THE_LAST
+        0x02000400, // NOT_BINARY_AND
+        0x02000800, // BINARY_UNKNOWN2, still recognised by libgpod
+        0x03000001, // IS_NOT
+        0x03000002, // DOES_NOT_CONTAIN
+        0x03000004, // DOES_NOT_START_WITH
+        0x03000008, // DOES_NOT_END_WITH
+    ];
+
+    for action in known {
+        assert!(SplAction(action).is_known(), "action {action:#x}");
+    }
+}
+
+#[test]
+fn spl_action_known_rejects_unknown_action_codes() {
+    assert!(!SplAction(0).is_known());
+    assert!(!SplAction(0x0400_0001).is_known());
+}
+
 // String field (SONG_NAME = 0x02)
 #[test]
 fn eval_string_is() {
@@ -961,6 +1000,7 @@ fn eval_playlist_is_in() {
         is_spl: false,
         spl_pref: None,
         spl_rules: None,
+        mhsd5_type: None,
     };
     let playlists = vec![target];
 
@@ -1016,6 +1056,7 @@ fn make_db_with_spl(tracks: Vec<Track>, pref: SplPref, rules: SplRules) -> Itune
         is_spl: true,
         spl_pref: Some(pref),
         spl_rules: Some(rules),
+        mhsd5_type: None,
     };
     ItunesDb {
         version: 1,
@@ -1023,6 +1064,7 @@ fn make_db_with_spl(tracks: Vec<Track>, pref: SplPref, rules: SplRules) -> Itune
         tz_offset: 0,
         tracks,
         playlists: vec![spl],
+        mhsd5_playlists: vec![],
     }
 }
 
@@ -1299,7 +1341,9 @@ fn spl_update_not_spl_returns_empty() {
             is_spl: false,
             spl_pref: None,
             spl_rules: None,
+            mhsd5_type: None,
         }],
+        mhsd5_playlists: vec![],
     };
     let spl = &db.playlists[0];
     assert!(db.spl_update(spl).is_empty());
@@ -1498,6 +1542,7 @@ fn playlist_shuffle_reorders_track_ids() {
         is_spl: false,
         spl_pref: None,
         spl_rules: None,
+        mhsd5_type: None,
     };
     let original: Vec<u32> = pl.track_ids.clone();
     pl.shuffle();
@@ -1524,6 +1569,7 @@ fn playlist_shuffle_single_element_is_noop() {
         is_spl: false,
         spl_pref: None,
         spl_rules: None,
+        mhsd5_type: None,
     };
     pl.shuffle();
     assert_eq!(pl.track_ids, vec![42]);
@@ -1560,6 +1606,7 @@ fn make_two_spl_db() -> ItunesDb {
         is_spl: true,
         spl_pref: Some(pref_a),
         spl_rules: Some(rules_a),
+        mhsd5_type: None,
     };
 
     // SPL B — live_update=false, matches tracks with rating <= 20 (IS_NOT_GREATER_THAN 20).
@@ -1588,6 +1635,7 @@ fn make_two_spl_db() -> ItunesDb {
         is_spl: true,
         spl_pref: Some(pref_b),
         spl_rules: Some(rules_b),
+        mhsd5_type: None,
     };
 
     ItunesDb {
@@ -1612,6 +1660,7 @@ fn make_two_spl_db() -> ItunesDb {
             },
         ],
         playlists: vec![spl_a, spl_b],
+        mhsd5_playlists: vec![],
     }
 }
 
@@ -1681,7 +1730,9 @@ fn spl_update_all_excludes_regular_playlists() {
             is_spl: false,
             spl_pref: None,
             spl_rules: None,
+            mhsd5_type: None,
         }],
+        mhsd5_playlists: vec![],
     };
     assert!(db.spl_update_all().is_empty());
 }

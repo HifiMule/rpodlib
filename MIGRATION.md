@@ -35,6 +35,7 @@ Out of scope for the current slices:
 | `gtkpod-libgpod/src/itdb_device.c` serial suffix mapping | `src/ipod_info.rs` |
 | `gtkpod-libgpod/src/itdb.h` `Itdb_IpodModel` | `src/ipod_info.rs` |
 | `gtkpod-libgpod/src/itdb_itunesdb.c` path helpers | `src/paths.rs` |
+| `gtkpod-libgpod/src/itdb_itunesdb.c` filename conversion / `itdb_filename_on_ipod` | `src/paths.rs`, `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb_photoalbum.c` photo path helpers | `src/paths.rs` |
 | `gtkpod-libgpod/src/itdb_itunesdb.c` read path (`mhbd`→`mhit`/`mhyp`) | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb.h` `Itdb_Track`, `Itdb_Playlist`, `Itdb_iTunesDB` | `src/itunesdb.rs` |
@@ -47,7 +48,10 @@ Out of scope for the current slices:
 | `gtkpod-libgpod/src/itdb_itunesdb.c` `itdb_tracks_number*`, `itdb_playlists_number` | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb_playlist.c` sort comparators (`compTitle` … `compLowestRating`) | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb_playlist.c` playlist lookup/membership helpers | `src/itunesdb.rs` |
+| `gtkpod-libgpod/src/itdb_playlist.c` playlist construction/add/move/remove | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb_zlib.c` `itdb_zlib_check_decompress_fimp` (inflate path) | `src/zlib.rs` |
+| `gtkpod-libgpod/src/itdb_itunesdb.c` `mhsd` type-5 playlist read path | `src/itunesdb.rs` |
+| `gtkpod-libgpod/src/itdb_itunesdb.c` `process_OTG_file` | `src/itunesdb.rs` |
 
 ## Parity Decisions
 
@@ -78,6 +82,14 @@ Out of scope for the current slices:
 - Path discovery mirrors libgpod's component-by-component case repair and
   control-directory priority: `iTunes_Control`, then `iPod_Control`, then
   `iTunes/iTunes_Control`.
+- Filename conversion mirrors `itdb_filename_fs2ipod` / `itdb_filename_ipod2fs`:
+  platform path separators become `:` for iTunesDB storage, and `:` becomes the
+  platform path separator for filesystem lookups.
+- `Track::filename_on_ipod` mirrors `itdb_filename_on_ipod`: it returns `None`
+  when `ipod_path` is missing or the target file does not exist, tries the
+  direct converted path first, then falls back to component-by-component
+  case repair. On case-insensitive filesystems this may return the requested
+  casing, matching libgpod's exact-first `g_file_test` branch.
 - `iTunesDB` discovery checks `iTunesCDB` first, matching libgpod's compressed
   database preference.
 - Music directory counting stops at the first missing `Fnn` entry and uses the
@@ -271,6 +283,10 @@ Out of scope for the current slices:
 
 ## Smart Playlist Parity Decisions
 
+- `SplAction::is_known` mirrors `itdb_spl_action_known()`: all documented
+  integer/string/date/binary actions return true, and libgpod's two
+  `BINARY_UNKNOWN` action codes are treated as recognised even though their
+  field/action category remains unknown.
 - `is_spl` is set to `true` when either MHOD type 50 (`MHOD_SPLPREF`) or type 51
   (`MHOD_SPLRULES`) is present in the mhyp, matching the C `plitem->is_spl = TRUE`
   assignments.
@@ -293,8 +309,12 @@ Out of scope for the current slices:
   IS_LESS_THAN / IS_NOT_LESS_THAN / IS_IN_THE_RANGE / IS_NOT_IN_THE_RANGE actions,
   `fromvalue` and `tovalue` are converted from Mac epoch to Unix epoch (lower 32 bits
   only), matching the C `device_time_mac_to_time_t` call.
-- Smart playlists from mhsd type 5 (newer iPods) are not yet parsed; only mhsd types
-  2 and 3 are processed.
+- Smart playlists from `mhsd` type 5 are parsed after the normal type-2/type-3
+  playlist section, matching `parse_fimp()`. They are stored in
+  `ItunesDb::mhsd5_playlists` instead of `ItunesDb::playlists`, matching
+  libgpod's private `mhsd5_playlists` list.
+- The extended `mhyp` header subtype at offset `0x50` is exposed as
+  `Playlist::mhsd5_type` only for type-5 playlists.
 
 ## PlayCounts File Parity Decisions
 
@@ -321,6 +341,20 @@ Out of scope for the current slices:
   heuristically: if the first entry's `entry_length` is ≥ 32 and the file is large
   enough to hold all entries, the new format is assumed; otherwise the old Shuffle 2G
   format (24-bit counts, `entry_num` as u24 at offset 0) is used.
+
+## On-The-Go Playlist Parity Decisions
+
+- `ItunesDb::add_otg_playlist` ports `process_OTG_file()` for already-loaded
+  `OTGPlaylistInfo*` bytes. File discovery and automatic numbering remain with
+  callers.
+- The parser accepts normal `mhpo` and reversed-endian `ophm` headers, matching
+  libgpod's retry with `fcontents_set_reversed(TRUE)`.
+- Header lengths below `0x14` and entry lengths below `0x04` are rejected; longer
+  headers and entries are accepted with extra bytes ignored.
+- OTG entries are zero-based indexes into `ItunesDb::tracks`, matching
+  `g_list_nth_data(fimp->itdb->tracks, num)`. Dangling indexes are rejected.
+- Empty OTG files add no playlist. Non-empty files append a normal manual-sort
+  playlist named by the caller, or `"OTG Playlist"` when no name is supplied.
 
 ## Completed Slices
 
@@ -382,3 +416,66 @@ Out of scope for the current slices:
     caller-side sync code marks them. FFI exposes
     `rpodlib_itunesdb_nontransferred_track_count` and
     `rpodlib_track_transferred`.
+
+16. ~~Parse `mhsd` type-5 smart/system playlists~~ — **done**
+    (`src/itunesdb.rs`, `tests/itunesdb_golden.rs`).
+    Adds `ItunesDb::mhsd5_playlists`, `mhsd5_playlists_number`,
+    `mhsd5_playlist_by_index`, and `Playlist::mhsd5_type`.  The normal
+    playlist list and `playlists_number()` remain unchanged, preserving
+    libgpod's split between public playlists and private type-5 playlists.
+    Golden coverage builds a synthetic type-5 section with an extended `mhyp`
+    header, title MHOD, and SPL pref MHOD.
+
+17. ~~Parse On-The-Go playlist files~~ — **done**
+    (`src/itunesdb.rs`, `tests/itunesdb_golden.rs`).
+    Adds `ItunesDb::add_otg_playlist`, which parses one `OTGPlaylistInfo*`
+    `mhpo` file, resolves entries by track index, appends a normal playlist for
+    non-empty files, and rejects dangling references. Golden tests cover normal
+    little-endian files, reversed-endian files, empty files, dangling track
+    indexes, and short header/entry validation.
+
+18. ~~Playlist lifecycle helpers~~ — **done** (`src/itunesdb.rs`).
+    Adds `Playlist::new`, `Playlist::duplicate_for_add`,
+    `ItunesDb::add_playlist`, `add_mhsd5_playlist`, `move_playlist`,
+    `remove_playlist`, and `playlist_exists`.  New smart playlists receive
+    libgpod's defaults (`live_update=true`, `check_rules=true`,
+    `limit_type=Hours`, `limit_sort=Random`, `limit_value=2`, and one
+    `Artist contains ""` rule). Adding a playlist assigns a unique ID when
+    the incoming ID is zero and fills missing manual-sort/timestamp defaults.
+    Type-5 playlists stay in the private `mhsd5_playlists` list and are not
+    counted by `playlists_number()`.
+
+19. ~~Smart playlist rule lifecycle helpers~~ — **done** (`src/itunesdb.rs`).
+    Adds `Playlist::add_spl_rule`, `add_default_spl_rule`,
+    `remove_spl_rule`, and `copy_spl_rules_from`, mirroring
+    `itdb_splr_add`, `itdb_splr_add_new`, `itdb_splr_remove`, and
+    `itdb_spl_copy_rules`. Rust removes rules by vector index rather than raw
+    pointer identity; insertion uses `None` for libgpod's append-at-end
+    sentinel. Rule-copying deep-clones the source SPL preferences and rules
+    while leaving playlist identity, members, and title untouched.
+
+20. ~~C ABI accessors for private `mhsd` type-5 playlists~~ — **done**
+    (`src/ffi.rs`, `include/rpodlib.h`). Adds
+    `rpodlib_itunesdb_mhsd5_playlist_count`,
+    `rpodlib_itunesdb_mhsd5_playlist_at`, and
+    `rpodlib_playlist_mhsd5_type`, preserving libgpod's separation between
+    normal playlists and the private `mhsd5_playlists` list. The subtype
+    getter returns `-1` for `NULL` or normal playlists so C callers can
+    distinguish absent type-5 metadata from a concrete subtype.
+
+21. ~~Smart playlist action recognition~~ — **done** (`src/itunesdb.rs`,
+    `src/ffi.rs`, `include/rpodlib.h`, `tests/spl_playcounts_golden.rs`).
+    Adds `SplAction::is_known` and `rpodlib_spl_action_known`, matching
+    `itdb_spl_action_known()` for every libgpod-recognised action code,
+    including `BINARY_UNKNOWN1` and `BINARY_UNKNOWN2`. Unknown action values
+    return false; field/action compatibility remains the job of
+    `SplRule::action_type()`.
+
+22. ~~Track filename conversion and on-device path resolution~~ — **done**
+    (`src/paths.rs`, `src/itunesdb.rs`, `src/ffi.rs`, `include/rpodlib.h`).
+    Adds `filename_fs_to_ipod`, `filename_ipod_to_fs`, and
+    `Track::filename_on_ipod`, plus C ABI wrappers
+    `rpodlib_filename_fs_to_ipod`, `rpodlib_filename_ipod_to_fs`, and
+    `rpodlib_track_filename_on_ipod`. Tests cover colon/slash conversion,
+    direct path lookup, case-repair fallback, missing paths, and C ABI null
+    handling.

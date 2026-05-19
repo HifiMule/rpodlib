@@ -35,10 +35,10 @@ pub use itunesdb::{
     SplFieldType, SplMatch, SplPref, SplRule, SplRuleValue, SplRules, Track, MEDIA_TYPE_AUDIOBOOK,
 };
 pub use paths::{
-    get_artwork_dir, get_artworkdb_path, get_control_dir, get_device_dir, get_itunes_dir,
-    get_itunescdb_path, get_itunesdb_path, get_itunessd_path, get_music_dir, get_path,
-    get_photodb_path, get_photos_dir, get_photos_thumb_dir, musicdirs_number_by_mountpoint,
-    resolve_path,
+    filename_fs_to_ipod, filename_ipod_to_fs, get_artwork_dir, get_artworkdb_path, get_control_dir,
+    get_device_dir, get_itunes_dir, get_itunescdb_path, get_itunesdb_path, get_itunessd_path,
+    get_music_dir, get_path, get_photodb_path, get_photos_dir, get_photos_thumb_dir,
+    musicdirs_number_by_mountpoint, resolve_path,
 };
 pub use playcounts::{merge_playcounts, merge_playcounts_by_dbid, PlayCount};
 pub use sysinfo::{ArtworkFormat, SysInfoProperties, ThumbFormat};

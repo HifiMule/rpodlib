@@ -3,14 +3,17 @@
 //! Ports the read path from `gtkpod-libgpod/src/itdb_itunesdb.c`.
 //! Handles the `mhbd` → `mhsd` → `mhlt`/`mhlp` → `mhit`/`mhyp`/`mhip` chain.
 //!
-//! Out of scope: write path, smart playlist rules, artwork thumbnails,
-//! OTG playlists, Play Counts file, hash72.
+//! Out of scope: write path, artwork thumbnails, hash72.
 
+use crate::paths::{filename_ipod_to_fs, resolve_path};
 use crate::{chapterdata::ChapterData, Error, ErrorKind, Result};
-use std::path::Path;
+use std::cmp::Reverse;
+use std::path::{Path, PathBuf};
 
 /// Seconds between the Mac OS classic epoch (1904-01-01) and Unix epoch.
 const MAC_EPOCH_DIFF: i64 = 2_082_844_800;
+/// Manual playlist order. Matches `ITDB_PSO_MANUAL` in `itdb.h`.
+const PLAYLIST_SORT_MANUAL: u32 = 1;
 
 fn mac_to_unix(t: u32) -> i64 {
     t as i64 - MAC_EPOCH_DIFF
@@ -74,15 +77,20 @@ impl<'a> Reader<'a> {
     /// Auto-detect endianness from the first four bytes and construct a reader.
     /// Returns `None` if the magic is not recognized as an iTunesDB.
     fn from_bytes(data: &'a [u8]) -> Option<Self> {
+        Self::from_magic(data, b"mhbd")
+    }
+
+    fn from_magic(data: &'a [u8], magic: &[u8; 4]) -> Option<Self> {
         if data.len() < 4 {
             return None;
         }
-        if &data[..4] == b"mhbd" {
+        let reversed_magic = [magic[3], magic[2], magic[1], magic[0]];
+        if &data[..4] == magic {
             Some(Self {
                 data,
                 reversed: false,
             })
-        } else if &data[..4] == b"dbhm" {
+        } else if data[..4] == reversed_magic {
             Some(Self {
                 data,
                 reversed: true,
@@ -171,7 +179,7 @@ impl<'a> Reader<'a> {
 
     // Check a QuickTime-style four-byte atom type stored in raw (non-endian) byte order.
     fn raw_magic_at(&self, off: usize, magic: &[u8; 4]) -> bool {
-        self.data.get(off..off + 4).map_or(false, |s| s == magic)
+        self.data.get(off..off + 4).is_some_and(|s| s == magic)
     }
 }
 
@@ -332,6 +340,12 @@ pub struct Playlist {
     pub spl_pref: Option<SplPref>,
     /// Smart-playlist rules block, present when MHOD type 51 is in the mhyp.
     pub spl_rules: Option<SplRules>,
+    /// `mhsd` type-5 playlist subtype from the extended `mhyp` header.
+    ///
+    /// Libgpod stores these playlists separately from the normal playlist
+    /// list. `None` means the playlist came from the normal type-2/type-3
+    /// playlist section.
+    pub mhsd5_type: Option<u16>,
 }
 
 // ---------------------------------------------------------------------------
@@ -430,6 +444,42 @@ pub struct SplField(pub u32);
 /// Action code for a smart-playlist rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SplAction(pub u32);
+
+impl SplAction {
+    /// Return `true` when this action code is known to libgpod.
+    ///
+    /// Mirrors `itdb_spl_action_known()` in `itdb_playlist.c`.  "Known" here
+    /// only means libgpod recognises the action code; a known action may still
+    /// be invalid for a particular field type.  Use [`SplRule::action_type`]
+    /// for field/action compatibility.
+    pub fn is_known(self) -> bool {
+        matches!(
+            self.0,
+            ACTION_IS_INT
+                | ACTION_IS_GREATER_THAN
+                | ACTION_IS_LESS_THAN
+                | ACTION_IS_IN_THE_RANGE
+                | ACTION_IS_IN_THE_LAST
+                | ACTION_BINARY_AND
+                | ACTION_BINARY_UNKNOWN1
+                | ACTION_IS_STRING
+                | ACTION_CONTAINS
+                | ACTION_STARTS_WITH
+                | ACTION_ENDS_WITH
+                | ACTION_IS_NOT_INT
+                | ACTION_IS_NOT_GREATER_THAN
+                | ACTION_IS_NOT_LESS_THAN
+                | ACTION_IS_NOT_IN_THE_RANGE
+                | ACTION_IS_NOT_IN_THE_LAST
+                | ACTION_NOT_BINARY_AND
+                | ACTION_BINARY_UNKNOWN2
+                | ACTION_IS_NOT
+                | ACTION_DOES_NOT_CONTAIN
+                | ACTION_DOES_NOT_START_WITH
+                | ACTION_DOES_NOT_END_WITH
+        )
+    }
+}
 
 /// Logical category of a smart-playlist field, derived from its field identifier.
 ///
@@ -553,6 +603,7 @@ const ACTION_IS_LESS_THAN: u32 = 0x00000040;
 const ACTION_IS_IN_THE_RANGE: u32 = 0x00000100;
 const ACTION_IS_IN_THE_LAST: u32 = 0x00000200;
 const ACTION_BINARY_AND: u32 = 0x00000400;
+const ACTION_BINARY_UNKNOWN1: u32 = 0x00000800;
 const ACTION_IS_STRING: u32 = 0x01000001;
 const ACTION_CONTAINS: u32 = 0x01000002;
 const ACTION_STARTS_WITH: u32 = 0x01000004;
@@ -563,6 +614,7 @@ const ACTION_IS_NOT_LESS_THAN: u32 = 0x02000040;
 const ACTION_IS_NOT_IN_THE_RANGE: u32 = 0x02000100;
 const ACTION_IS_NOT_IN_THE_LAST: u32 = 0x02000200;
 const ACTION_NOT_BINARY_AND: u32 = 0x02000400;
+const ACTION_BINARY_UNKNOWN2: u32 = 0x02000800;
 const ACTION_IS_NOT: u32 = 0x03000001;
 const ACTION_DOES_NOT_CONTAIN: u32 = 0x03000002;
 const ACTION_DOES_NOT_START_WITH: u32 = 0x03000004;
@@ -609,6 +661,18 @@ const DATE_IDENTIFIER: u64 = 0x2dae_2dae_2dae_2dae;
 pub const MEDIA_TYPE_AUDIOBOOK: u32 = 1 << 3;
 
 impl SplRule {
+    /// Create libgpod's default new smart-playlist rule:
+    /// Artist contains `<empty string>`.
+    ///
+    /// Mirrors `itdb_splr_new()` in `itdb_playlist.c`.
+    pub fn new_default() -> Self {
+        Self {
+            field: SplField(FIELD_ARTIST),
+            action: SplAction(ACTION_CONTAINS),
+            value: SplRuleValue::String(String::new()),
+        }
+    }
+
     /// Derive the resolved action-type category for this rule.
     ///
     /// Mirrors `itdb_splr_get_action_type()` in `itdb_playlist.c`.
@@ -954,7 +1018,7 @@ impl SplRule {
                     return false;
                 }
                 let playlist_id = match &self.value {
-                    SplRuleValue::Numeric { fromvalue, .. } => *fromvalue as u64,
+                    SplRuleValue::Numeric { fromvalue, .. } => *fromvalue,
                     _ => return false,
                 };
                 let target = match playlists.iter().find(|p| p.id == playlist_id) {
@@ -1047,6 +1111,11 @@ pub struct ItunesDb {
     pub tz_offset: i32,
     pub tracks: Vec<Track>,
     pub playlists: Vec<Playlist>,
+    /// Smart/system playlists from `mhsd` type 5.
+    ///
+    /// Mirrors libgpod's private `mhsd5_playlists` list and is intentionally
+    /// not counted by [`ItunesDb::playlists_number`].
+    pub mhsd5_playlists: Vec<Playlist>,
 }
 
 impl ItunesDb {
@@ -1069,6 +1138,14 @@ impl ItunesDb {
     /// Mirrors `itdb_playlists_number()` in `itdb_itunesdb.c`.
     pub fn playlists_number(&self) -> usize {
         self.playlists.len()
+    }
+
+    /// Count playlists in the `mhsd` type-5 section.
+    ///
+    /// Mirrors libgpod's private `mhsd5_playlists` list. These playlists are
+    /// not included in [`ItunesDb::playlists_number`].
+    pub fn mhsd5_playlists_number(&self) -> usize {
+        self.mhsd5_playlists.len()
     }
 
     /// Parse an iTunesDB (or compressed iTunesCDB) from raw bytes.
@@ -1161,6 +1238,70 @@ impl ItunesDb {
         Some(self.tracks.remove(pos))
     }
 
+    fn prepare_playlist_for_insert(playlists: &[Playlist], playlist: &mut Playlist) {
+        if playlist.id == 0 {
+            let existing_ids: std::collections::HashSet<u64> =
+                playlists.iter().map(|p| p.id).collect();
+            playlist.id = unique_id(&existing_ids);
+        }
+        if playlist.sort_order == 0 {
+            playlist.sort_order = PLAYLIST_SORT_MANUAL;
+        }
+        if playlist.timestamp == 0 {
+            playlist.timestamp = unix_now();
+        }
+    }
+
+    fn insert_playlist(playlists: &mut Vec<Playlist>, mut playlist: Playlist, pos: Option<usize>) {
+        Self::prepare_playlist_for_insert(playlists, &mut playlist);
+        match pos {
+            Some(i) => playlists.insert(i.min(playlists.len()), playlist),
+            None => playlists.push(playlist),
+        }
+    }
+
+    /// Add `playlist` to the normal playlist list at `pos`, or append when
+    /// `pos` is `None`.
+    ///
+    /// Mirrors `itdb_playlist_add()` in `itdb_playlist.c`: a unique playlist ID
+    /// is generated when the incoming ID is zero, and missing sort/timestamp
+    /// fields are defaulted.
+    pub fn add_playlist(&mut self, playlist: Playlist, pos: Option<usize>) {
+        Self::insert_playlist(&mut self.playlists, playlist, pos);
+    }
+
+    /// Add `playlist` to the private `mhsd` type-5 playlist list.
+    ///
+    /// Mirrors `itdb_playlist_add_mhsd5_playlist()` in `itdb_playlist.c`.
+    pub fn add_mhsd5_playlist(&mut self, playlist: Playlist, pos: Option<usize>) {
+        Self::insert_playlist(&mut self.mhsd5_playlists, playlist, pos);
+    }
+
+    /// Move the normal playlist with `id` to `pos`, or append when `pos` is
+    /// `None`. Returns `false` when no playlist has that ID.
+    ///
+    /// Mirrors `itdb_playlist_move()` in `itdb_playlist.c`.
+    pub fn move_playlist(&mut self, id: u64, pos: Option<usize>) -> bool {
+        let Some(old_pos) = self.playlists.iter().position(|p| p.id == id) else {
+            return false;
+        };
+        let playlist = self.playlists.remove(old_pos);
+        match pos {
+            Some(i) => self.playlists.insert(i.min(self.playlists.len()), playlist),
+            None => self.playlists.push(playlist),
+        }
+        true
+    }
+
+    /// Remove and return the normal playlist with `id`.
+    ///
+    /// Mirrors `itdb_playlist_remove()` in `itdb_playlist.c`. Rust returns the
+    /// removed playlist instead of freeing it.
+    pub fn remove_playlist(&mut self, id: u64) -> Option<Playlist> {
+        let pos = self.playlists.iter().position(|p| p.id == id)?;
+        Some(self.playlists.remove(pos))
+    }
+
     /// Return the first playlist whose `id` matches, or `None`.
     ///
     /// Mirrors `itdb_playlist_by_id()` in `itdb_playlist.c`.
@@ -1175,11 +1316,24 @@ impl ItunesDb {
         self.playlists.get(idx)
     }
 
+    /// Return the `mhsd` type-5 playlist at `idx`, or `None` if out of bounds.
+    pub fn mhsd5_playlist_by_index(&self, idx: usize) -> Option<&Playlist> {
+        self.mhsd5_playlists.get(idx)
+    }
+
     /// Return the first playlist whose name exactly matches `name`.
     ///
     /// Mirrors `itdb_playlist_by_name()` in `itdb_playlist.c`.
     pub fn playlist_by_name(&self, name: &str) -> Option<&Playlist> {
         self.playlists.iter().find(|p| p.name == name)
+    }
+
+    /// Return `true` when the normal playlist with `id` is present.
+    ///
+    /// Mirrors `itdb_playlist_exists()` in `itdb_playlist.c`, using playlist ID
+    /// as Rust's stable identity.
+    pub fn playlist_exists(&self, id: u64) -> bool {
+        self.playlists.iter().any(|p| p.id == id)
     }
 
     /// Return the master playlist if the first playlist is marked as master.
@@ -1235,7 +1389,7 @@ impl ItunesDb {
         }
         playlist.track_ids.iter().all(|id| {
             self.track_by_id(*id)
-                .map_or(false, |track| track.media_type & MEDIA_TYPE_AUDIOBOOK != 0)
+                .is_some_and(|track| track.media_type & MEDIA_TYPE_AUDIOBOOK != 0)
         })
     }
 
@@ -1329,14 +1483,14 @@ impl ItunesDb {
                     .unwrap_or("")
                     .cmp(b.genre.as_deref().unwrap_or(""))
             }),
-            LimitSort::MostRecentlyAdded => sel.sort_by(|a, b| b.time_added.cmp(&a.time_added)),
-            LimitSort::LeastRecentlyAdded => sel.sort_by(|a, b| a.time_added.cmp(&b.time_added)),
-            LimitSort::MostOftenPlayed => sel.sort_by(|a, b| b.play_count.cmp(&a.play_count)),
-            LimitSort::LeastOftenPlayed => sel.sort_by(|a, b| a.play_count.cmp(&b.play_count)),
-            LimitSort::MostRecentlyPlayed => sel.sort_by(|a, b| b.time_played.cmp(&a.time_played)),
-            LimitSort::LeastRecentlyPlayed => sel.sort_by(|a, b| a.time_played.cmp(&b.time_played)),
-            LimitSort::HighestRating => sel.sort_by(|a, b| b.rating.cmp(&a.rating)),
-            LimitSort::LowestRating => sel.sort_by(|a, b| a.rating.cmp(&b.rating)),
+            LimitSort::MostRecentlyAdded => sel.sort_by_key(|t| Reverse(t.time_added)),
+            LimitSort::LeastRecentlyAdded => sel.sort_by_key(|t| t.time_added),
+            LimitSort::MostOftenPlayed => sel.sort_by_key(|t| Reverse(t.play_count)),
+            LimitSort::LeastOftenPlayed => sel.sort_by_key(|t| t.play_count),
+            LimitSort::MostRecentlyPlayed => sel.sort_by_key(|t| Reverse(t.time_played)),
+            LimitSort::LeastRecentlyPlayed => sel.sort_by_key(|t| t.time_played),
+            LimitSort::HighestRating => sel.sort_by_key(|t| Reverse(t.rating)),
+            LimitSort::LowestRating => sel.sort_by_key(|t| t.rating),
             LimitSort::Unknown(_) => {}
         }
 
@@ -1379,9 +1533,41 @@ impl ItunesDb {
     pub fn spl_update_live(&self) -> std::collections::HashMap<u64, Vec<&Track>> {
         self.playlists
             .iter()
-            .filter(|p| p.is_spl && p.spl_pref.as_ref().map_or(false, |pref| pref.live_update))
+            .filter(|p| p.is_spl && p.spl_pref.as_ref().is_some_and(|pref| pref.live_update))
             .map(|p| (p.id, self.spl_update(p)))
             .collect()
+    }
+
+    /// Parse an On-The-Go `OTGPlaylistInfo*` file and append it as a normal
+    /// playlist.
+    ///
+    /// Mirrors `process_OTG_file()` in `itdb_itunesdb.c`.  OTG entries refer
+    /// to tracks by zero-based position in `self.tracks`; dangling indexes are
+    /// rejected.  Empty OTG files return `Ok(false)` and do not add a playlist.
+    /// `None` for `name` uses libgpod's fallback name, `"OTG Playlist"`.
+    pub fn add_otg_playlist(&mut self, data: &[u8], name: Option<&str>) -> Result<bool> {
+        let track_ids = parse_otg_track_ids(data, &self.tracks)?;
+        if track_ids.is_empty() {
+            return Ok(false);
+        }
+
+        let existing_ids: std::collections::HashSet<u64> =
+            self.playlists.iter().map(|p| p.id).collect();
+        let playlist = Playlist {
+            id: unique_id(&existing_ids),
+            name: name.unwrap_or("OTG Playlist").to_owned(),
+            is_master: false,
+            is_podcast: false,
+            sort_order: 1,
+            timestamp: unix_now(),
+            track_ids,
+            is_spl: false,
+            spl_pref: None,
+            spl_rules: None,
+            mhsd5_type: None,
+        };
+        self.playlists.push(playlist);
+        Ok(true)
     }
 }
 
@@ -1390,6 +1576,115 @@ impl ItunesDb {
 // ---------------------------------------------------------------------------
 
 impl Playlist {
+    /// Create a new normal or smart playlist.
+    ///
+    /// Mirrors `itdb_playlist_new()` in `itdb_playlist.c`. New smart playlists
+    /// get libgpod's default live-update/check-rules preferences and a single
+    /// default rule (`Artist contains ""`). The playlist ID remains zero until
+    /// it is inserted into an [`ItunesDb`].
+    pub fn new(title: impl Into<String>, smart: bool) -> Self {
+        let (spl_pref, spl_rules) = if smart {
+            (
+                Some(SplPref {
+                    live_update: true,
+                    check_rules: true,
+                    check_limits: false,
+                    limit_type: LimitType::Hours,
+                    limit_sort: LimitSort::Random,
+                    limit_value: 2,
+                    match_checked_only: false,
+                }),
+                Some(SplRules {
+                    unk004: 0,
+                    match_operator: SplMatch::And,
+                    rules: vec![SplRule::new_default()],
+                }),
+            )
+        } else {
+            (None, None)
+        };
+
+        Self {
+            id: 0,
+            name: title.into(),
+            is_master: false,
+            is_podcast: false,
+            sort_order: PLAYLIST_SORT_MANUAL,
+            timestamp: unix_now(),
+            track_ids: Vec::new(),
+            is_spl: smart,
+            spl_pref,
+            spl_rules,
+            mhsd5_type: None,
+        }
+    }
+
+    /// Duplicate this playlist for later insertion into a database.
+    ///
+    /// Mirrors `itdb_playlist_duplicate()` by deep-cloning the playlist content
+    /// but resetting the playlist ID so [`ItunesDb::add_playlist`] can assign a
+    /// fresh unique value.
+    pub fn duplicate_for_add(&self) -> Self {
+        let mut playlist = self.clone();
+        playlist.id = 0;
+        playlist
+    }
+
+    /// Copy smart-playlist preferences and rules from `src`.
+    ///
+    /// Mirrors `itdb_spl_copy_rules()` in `itdb_playlist.c`. Returns `false`
+    /// when either playlist is not marked as a smart playlist; otherwise the
+    /// destination's existing smart-playlist data is replaced with deep clones
+    /// of the source data.
+    pub fn copy_spl_rules_from(&mut self, src: &Playlist) -> bool {
+        if !self.is_spl || !src.is_spl {
+            return false;
+        }
+        self.spl_pref = src.spl_pref.clone();
+        self.spl_rules = src.spl_rules.clone();
+        true
+    }
+
+    /// Add a smart-playlist rule at `pos`, or append when `pos` is `None`.
+    ///
+    /// Mirrors `itdb_splr_add()` in `itdb_playlist.c`. If this playlist does
+    /// not yet have a rule block, a default empty `SplRules` block is created.
+    pub fn add_spl_rule(&mut self, rule: SplRule, pos: Option<usize>) {
+        let rules = self.spl_rules.get_or_insert_with(|| SplRules {
+            unk004: 0,
+            match_operator: SplMatch::And,
+            rules: Vec::new(),
+        });
+        match pos {
+            Some(i) => rules.rules.insert(i.min(rules.rules.len()), rule),
+            None => rules.rules.push(rule),
+        }
+    }
+
+    /// Create and add libgpod's default smart-playlist rule.
+    ///
+    /// Mirrors `itdb_splr_add_new()` in `itdb_playlist.c`. Returns the inserted
+    /// rule's index in the playlist's rule list.
+    pub fn add_default_spl_rule(&mut self, pos: Option<usize>) -> usize {
+        let len = self.spl_rules.as_ref().map_or(0, |rules| rules.rules.len());
+        let idx = pos.map_or(len, |i| i.min(len));
+        self.add_spl_rule(SplRule::new_default(), pos);
+        idx
+    }
+
+    /// Remove and return the smart-playlist rule at `idx`.
+    ///
+    /// Mirrors `itdb_splr_remove()` in `itdb_playlist.c`, using Rust's stable
+    /// vector index instead of a raw rule pointer. Returns `None` when the rule
+    /// block is absent or `idx` is out of range.
+    pub fn remove_spl_rule(&mut self, idx: usize) -> Option<SplRule> {
+        let rules = self.spl_rules.as_mut()?;
+        if idx >= rules.rules.len() {
+            return None;
+        }
+        Some(rules.rules.remove(idx))
+    }
+
     /// Return `true` when this playlist contains `track_id`.
     ///
     /// Mirrors the membership test inside `itdb_playlist_contains_track()`.
@@ -1453,7 +1748,7 @@ fn filetype_contains(filetype: &str, needles: &[&str]) -> bool {
 /// Generate a `u64` that is not already in `existing`, using XorShift64 seeded
 /// from the current system time.  Mirrors the `do { id = random } while
 /// (not_unique)` loop in `itdb_track_set_defaults()`.
-fn unique_dbid(existing: &std::collections::HashSet<u64>) -> u64 {
+fn unique_id(existing: &std::collections::HashSet<u64>) -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1469,6 +1764,14 @@ fn unique_dbid(existing: &std::collections::HashSet<u64>) -> u64 {
             return state;
         }
     }
+}
+
+fn unix_now() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 impl Track {
@@ -1535,7 +1838,7 @@ impl Track {
         self.sample_rate2 = f32::from(self.sample_rate);
 
         if self.dbid == 0 {
-            self.dbid = unique_dbid(existing_dbids);
+            self.dbid = unique_id(existing_dbids);
         }
         if self.dbid2 == 0 {
             self.dbid2 = self.dbid;
@@ -1551,6 +1854,72 @@ impl Track {
         self.mhii_link = 0;
         self.has_artwork = 0x02; // 0x02 = "no artwork present"
     }
+
+    /// Return this track's full filename below `mountpoint`, if it exists.
+    ///
+    /// Mirrors `itdb_filename_on_ipod()` in `itdb_itunesdb.c`: first try the
+    /// direct `ipod_path` after converting `:` to path separators, then retry
+    /// with libgpod's component-by-component case repair.
+    pub fn filename_on_ipod(&self, mountpoint: impl AsRef<Path>) -> Option<PathBuf> {
+        let ipod_path = self.ipod_path.as_deref().filter(|p| !p.is_empty())?;
+        let mountpoint = mountpoint.as_ref();
+
+        let fs_path = filename_ipod_to_fs(ipod_path);
+        let relative = fs_path.trim_start_matches(std::path::MAIN_SEPARATOR);
+        let direct = mountpoint.join(relative);
+        if direct.exists() {
+            return Some(direct);
+        }
+
+        let components = ipod_path.split(':').take(10);
+        resolve_path(mountpoint, components)
+    }
+}
+
+fn parse_otg_track_ids(data: &[u8], tracks: &[Track]) -> Result<Vec<u32>> {
+    let r = Reader::from_magic(data, b"mhpo")
+        .ok_or_else(|| itunes_err("not an OTG playlist file: missing mhpo header"))?;
+    let header_length =
+        r.u32_at(4)
+            .ok_or_else(|| itunes_err("truncated OTG playlist header"))? as usize;
+    if header_length < 0x14 {
+        return Err(itunes_err(format!(
+            "OTG playlist header too short: {header_length:#x} < 0x14"
+        )));
+    }
+
+    let entry_length =
+        r.u32_at(8)
+            .ok_or_else(|| itunes_err("truncated OTG playlist entry length"))? as usize;
+    if entry_length < 0x04 {
+        return Err(itunes_err(format!(
+            "OTG playlist entry too short: {entry_length:#x} < 0x04"
+        )));
+    }
+
+    let entry_count =
+        r.u32_at(12)
+            .ok_or_else(|| itunes_err("truncated OTG playlist entry count"))? as usize;
+    let mut track_ids = Vec::with_capacity(entry_count);
+    for i in 0..entry_count {
+        let off = header_length
+            .checked_add(
+                entry_length
+                    .checked_mul(i)
+                    .ok_or_else(|| itunes_err("OTG playlist entry offset overflow"))?,
+            )
+            .ok_or_else(|| itunes_err("OTG playlist entry offset overflow"))?;
+        let idx = r
+            .u32_at(off)
+            .ok_or_else(|| itunes_err("truncated OTG playlist entry"))? as usize;
+        let track = tracks.get(idx).ok_or_else(|| {
+            itunes_err(format!(
+                "OTG playlist reference to non-existent track ({idx})"
+            ))
+        })?;
+        track_ids.push(track.id);
+    }
+    Ok(track_ids)
 }
 
 // ---------------------------------------------------------------------------
@@ -1583,6 +1952,7 @@ fn parse_mhbd(r: &Reader<'_>) -> Result<ItunesDb> {
         .ok_or_else(|| itunes_err("mhsd type 1 (track list) not found"))?;
     let mhsd_3 = find_mhsd(r, 3, mhbd_hlen, mhsd_count);
     let mhsd_2 = find_mhsd(r, 2, mhbd_hlen, mhsd_count);
+    let mhsd_5 = find_mhsd(r, 5, mhbd_hlen, mhsd_count);
 
     let tracks = parse_tracks(r, mhsd_1)?;
 
@@ -1590,7 +1960,11 @@ fn parse_mhbd(r: &Reader<'_>) -> Result<ItunesDb> {
     let pl_mhsd = mhsd_3
         .or(mhsd_2)
         .ok_or_else(|| itunes_err("no playlist mhsd (type 2 or 3) found"))?;
-    let playlists = parse_playlists(r, pl_mhsd)?;
+    let playlists = parse_playlists(r, pl_mhsd, false)?;
+    let mhsd5_playlists = match mhsd_5 {
+        Some(mhsd) => parse_playlists(r, mhsd, true)?,
+        None => Vec::new(),
+    };
 
     Ok(ItunesDb {
         version,
@@ -1598,6 +1972,7 @@ fn parse_mhbd(r: &Reader<'_>) -> Result<ItunesDb> {
         tz_offset,
         tracks,
         playlists,
+        mhsd5_playlists,
     })
 }
 
@@ -2201,7 +2576,7 @@ fn parse_splrules(r: &Reader<'_>, base: usize) -> Option<SplRules> {
 // Playlist parsing — mirrors parse_playlists() / get_playlist() / get_mhip()
 // ---------------------------------------------------------------------------
 
-fn parse_playlists(r: &Reader<'_>, mhsd_seek: usize) -> Result<Vec<Playlist>> {
+fn parse_playlists(r: &Reader<'_>, mhsd_seek: usize, is_mhsd5: bool) -> Result<Vec<Playlist>> {
     let mhsd_hlen = r
         .u32_at(mhsd_seek + 4)
         .ok_or_else(|| itunes_err("truncated mhsd (playlists)"))? as usize;
@@ -2224,7 +2599,7 @@ fn parse_playlists(r: &Reader<'_>, mhsd_seek: usize) -> Result<Vec<Playlist>> {
         if !r.check_magic(seek, b"mhyp") {
             break;
         }
-        match parse_mhyp(r, seek) {
+        match parse_mhyp(r, seek, is_mhsd5) {
             Ok((pl, next)) => {
                 playlists.push(pl);
                 seek = next;
@@ -2238,7 +2613,7 @@ fn parse_playlists(r: &Reader<'_>, mhsd_seek: usize) -> Result<Vec<Playlist>> {
 /// Parse one `mhyp` (playlist). Returns the playlist and the offset past it.
 ///
 /// Mirrors `get_playlist()`.
-fn parse_mhyp(r: &Reader<'_>, seek: usize) -> Result<(Playlist, usize)> {
+fn parse_mhyp(r: &Reader<'_>, seek: usize, is_mhsd5: bool) -> Result<(Playlist, usize)> {
     let header_len = r
         .u32_at(seek + 4)
         .ok_or_else(|| itunes_err("truncated mhyp"))? as usize;
@@ -2261,6 +2636,11 @@ fn parse_mhyp(r: &Reader<'_>, seek: usize) -> Result<(Playlist, usize)> {
     // offset 42: podcast flag — 1 = Podcasts playlist (ITDB_PL_FLAG_PODCASTS)
     let podcast_flag = r.u16_at(seek + 42).unwrap_or(0);
     let sort_order = r.u32_at(seek + 44).unwrap_or(0);
+    let mhsd5_type = if is_mhsd5 && header_len >= 0x6c {
+        Some(r.u16_at(seek + 0x50).unwrap_or(0))
+    } else {
+        None
+    };
 
     // Walk mhod entries to extract the playlist name and optional SPL data.
     let mut mhod_seek = seek + header_len;
@@ -2337,6 +2717,7 @@ fn parse_mhyp(r: &Reader<'_>, seek: usize) -> Result<(Playlist, usize)> {
         is_spl,
         spl_pref,
         spl_rules,
+        mhsd5_type,
     };
 
     let next = seek
@@ -2717,6 +3098,7 @@ mod tests {
             tz_offset: 0,
             tracks: vec![],
             playlists: vec![],
+            mhsd5_playlists: vec![],
         };
         let t = Track {
             id: 42,
@@ -2747,6 +3129,7 @@ mod tests {
                 ..Default::default()
             }],
             playlists: vec![],
+            mhsd5_playlists: vec![],
         };
         let t = Track {
             id: 2,
@@ -2774,6 +3157,58 @@ mod tests {
     }
 
     #[test]
+    fn filename_on_ipod_uses_direct_path_then_case_repair() {
+        let root = std::env::temp_dir().join(format!(
+            "rpodlib-itunesdb-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let actual_dir = root.join("iPod_Control").join("Music").join("F00");
+        std::fs::create_dir_all(&actual_dir).unwrap();
+        let exact_file = actual_dir.join("exact.mp3");
+        let repaired_file = actual_dir.join("Song.MP3");
+        std::fs::write(&exact_file, b"").unwrap();
+        std::fs::write(&repaired_file, b"").unwrap();
+
+        let exact_track = Track {
+            ipod_path: Some(":iPod_Control:Music:F00:exact.mp3".into()),
+            ..Default::default()
+        };
+        assert_eq!(exact_track.filename_on_ipod(&root).unwrap(), exact_file);
+
+        let repaired_track = Track {
+            ipod_path: Some(":ipod_control:music:f00:song.mp3".into()),
+            ..Default::default()
+        };
+        let requested_file = root
+            .join("ipod_control")
+            .join("music")
+            .join("f00")
+            .join("song.mp3");
+        let expected_file = if requested_file.exists() {
+            requested_file
+        } else {
+            repaired_file
+        };
+        assert_eq!(
+            repaired_track.filename_on_ipod(&root).unwrap(),
+            expected_file
+        );
+
+        let missing_track = Track {
+            ipod_path: Some(":iPod_Control:Music:F00:missing.mp3".into()),
+            ..Default::default()
+        };
+        assert!(missing_track.filename_on_ipod(&root).is_none());
+        assert!(Track::default().filename_on_ipod(&root).is_none());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn database_count_helpers_match_libgpod_contracts() {
         let db = ItunesDb {
             version: 1,
@@ -2797,6 +3232,7 @@ mod tests {
                 },
             ],
             playlists: vec![playlist(1, "Master", vec![1, 2, 3])],
+            mhsd5_playlists: vec![],
         };
 
         assert_eq!(db.tracks_number(), 3);
@@ -2816,6 +3252,7 @@ mod tests {
             is_spl: false,
             spl_pref: None,
             spl_rules: None,
+            mhsd5_type: None,
         }
     }
 
@@ -2851,7 +3288,204 @@ mod tests {
                 podcasts,
                 playlist(5, "Mixed", vec![10, 30]),
             ],
+            mhsd5_playlists: vec![],
         }
+    }
+
+    #[test]
+    fn playlist_new_matches_libgpod_defaults() {
+        let normal = Playlist::new("Road", false);
+        assert_eq!(normal.id, 0);
+        assert_eq!(normal.name, "Road");
+        assert_eq!(normal.sort_order, PLAYLIST_SORT_MANUAL);
+        assert!(normal.timestamp > 0);
+        assert!(!normal.is_spl);
+        assert!(normal.spl_pref.is_none());
+        assert!(normal.spl_rules.is_none());
+
+        let smart = Playlist::new("Smart", true);
+        assert_eq!(smart.id, 0);
+        assert!(smart.is_spl);
+        let pref = smart.spl_pref.as_ref().unwrap();
+        assert!(pref.live_update);
+        assert!(pref.check_rules);
+        assert!(!pref.check_limits);
+        assert_eq!(pref.limit_type, LimitType::Hours);
+        assert_eq!(pref.limit_sort, LimitSort::Random);
+        assert_eq!(pref.limit_value, 2);
+        assert!(!pref.match_checked_only);
+
+        let rules = smart.spl_rules.as_ref().unwrap();
+        assert_eq!(rules.match_operator, SplMatch::And);
+        assert_eq!(rules.rules.len(), 1);
+        let rule = &rules.rules[0];
+        assert_eq!(rule.field, SplField(FIELD_ARTIST));
+        assert_eq!(rule.action, SplAction(ACTION_CONTAINS));
+        assert!(matches!(&rule.value, SplRuleValue::String(s) if s.is_empty()));
+    }
+
+    #[test]
+    fn add_playlist_assigns_id_and_inserts_at_position() {
+        let mut db = playlist_helper_db();
+        let mut pl = Playlist::new("Inserted", false);
+        pl.sort_order = 0;
+        pl.timestamp = 0;
+
+        db.add_playlist(pl, Some(1));
+
+        assert_eq!(db.playlists[1].name, "Inserted");
+        assert_ne!(db.playlists[1].id, 0);
+        assert_eq!(db.playlists[1].sort_order, PLAYLIST_SORT_MANUAL);
+        assert!(db.playlists[1].timestamp > 0);
+        assert!(db.playlist_exists(db.playlists[1].id));
+    }
+
+    #[test]
+    fn add_playlist_preserves_existing_nonzero_id() {
+        let mut db = playlist_helper_db();
+        let mut pl = Playlist::new("Stable", false);
+        pl.id = 0xabc;
+
+        db.add_playlist(pl, None);
+
+        assert_eq!(db.playlists.last().map(|p| p.id), Some(0xabc));
+    }
+
+    #[test]
+    fn add_mhsd5_playlist_keeps_private_list_separate() {
+        let mut db = playlist_helper_db();
+        let mut pl = Playlist::new("Private", true);
+        pl.mhsd5_type = Some(7);
+
+        db.add_mhsd5_playlist(pl, None);
+
+        assert_eq!(db.playlists_number(), 4);
+        assert_eq!(db.mhsd5_playlists_number(), 1);
+        assert_eq!(db.mhsd5_playlist_by_index(0).unwrap().name, "Private");
+        assert_eq!(db.mhsd5_playlist_by_index(0).unwrap().mhsd5_type, Some(7));
+    }
+
+    #[test]
+    fn move_and_remove_playlist_operate_on_normal_playlists() {
+        let mut db = playlist_helper_db();
+
+        assert!(db.move_playlist(5, Some(1)));
+        assert_eq!(
+            db.playlists.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![1, 5, 4, 2]
+        );
+
+        assert!(db.move_playlist(5, None));
+        assert_eq!(
+            db.playlists.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![1, 4, 2, 5]
+        );
+
+        let removed = db.remove_playlist(4).unwrap();
+        assert_eq!(removed.name, "Books");
+        assert!(!db.playlist_exists(4));
+        assert!(!db.move_playlist(99, Some(0)));
+        assert!(db.remove_playlist(99).is_none());
+    }
+
+    #[test]
+    fn duplicate_for_add_deep_clones_and_resets_id() {
+        let mut smart = Playlist::new("Original", true);
+        smart.id = 22;
+        smart.track_ids = vec![1, 2];
+
+        let dup = smart.duplicate_for_add();
+
+        assert_eq!(dup.id, 0);
+        assert_eq!(dup.name, "Original");
+        assert_eq!(dup.track_ids, vec![1, 2]);
+        assert_eq!(dup.spl_rules.as_ref().unwrap().rules.len(), 1);
+        assert_eq!(smart.id, 22);
+    }
+
+    #[test]
+    fn add_default_spl_rule_inserts_at_position() {
+        let mut smart = Playlist::new("Smart", true);
+        let rule = SplRule {
+            field: SplField(FIELD_ALBUM),
+            action: SplAction(ACTION_CONTAINS),
+            value: SplRuleValue::String("live".into()),
+        };
+        smart.add_spl_rule(rule, Some(0));
+
+        let idx = smart.add_default_spl_rule(Some(1));
+
+        let rules = &smart.spl_rules.as_ref().unwrap().rules;
+        assert_eq!(idx, 1);
+        assert_eq!(rules.len(), 3);
+        assert_eq!(rules[0].field, SplField(FIELD_ALBUM));
+        assert_eq!(rules[1].field, SplField(FIELD_ARTIST));
+        assert_eq!(rules[1].action, SplAction(ACTION_CONTAINS));
+        assert!(matches!(&rules[1].value, SplRuleValue::String(s) if s.is_empty()));
+    }
+
+    #[test]
+    fn add_spl_rule_creates_rule_block_when_absent() {
+        let mut playlist = Playlist::new("Manual", false);
+        assert!(playlist.spl_rules.is_none());
+
+        playlist.add_spl_rule(SplRule::new_default(), None);
+
+        let rules = playlist.spl_rules.as_ref().unwrap();
+        assert_eq!(rules.match_operator, SplMatch::And);
+        assert_eq!(rules.rules.len(), 1);
+        assert!(!playlist.is_spl);
+    }
+
+    #[test]
+    fn remove_spl_rule_removes_by_index() {
+        let mut smart = Playlist::new("Smart", true);
+        smart.add_spl_rule(
+            SplRule {
+                field: SplField(FIELD_ALBUM),
+                action: SplAction(ACTION_CONTAINS),
+                value: SplRuleValue::String("studio".into()),
+            },
+            None,
+        );
+
+        let removed = smart.remove_spl_rule(0).unwrap();
+
+        assert_eq!(removed.field, SplField(FIELD_ARTIST));
+        assert_eq!(smart.spl_rules.as_ref().unwrap().rules.len(), 1);
+        assert!(smart.remove_spl_rule(99).is_none());
+    }
+
+    #[test]
+    fn copy_spl_rules_from_replaces_destination_rules() {
+        let mut src = Playlist::new("Source", true);
+        src.spl_pref.as_mut().unwrap().limit_value = 99;
+        src.add_spl_rule(
+            SplRule {
+                field: SplField(FIELD_ALBUM),
+                action: SplAction(ACTION_CONTAINS),
+                value: SplRuleValue::String("live".into()),
+            },
+            None,
+        );
+
+        let mut dest = Playlist::new("Dest", true);
+        dest.spl_pref.as_mut().unwrap().limit_value = 1;
+        assert!(dest.copy_spl_rules_from(&src));
+
+        assert_eq!(dest.spl_pref.as_ref().unwrap().limit_value, 99);
+        assert_eq!(dest.spl_rules.as_ref().unwrap().rules.len(), 2);
+
+        src.remove_spl_rule(1).unwrap();
+        assert_eq!(src.spl_rules.as_ref().unwrap().rules.len(), 1);
+        assert_eq!(
+            dest.spl_rules.as_ref().unwrap().rules.len(),
+            2,
+            "copy_spl_rules_from deep-clones the source rules"
+        );
+
+        let normal = Playlist::new("Normal", false);
+        assert!(!dest.copy_spl_rules_from(&normal));
     }
 
     #[test]
@@ -2881,6 +3515,7 @@ mod tests {
             tz_offset: 0,
             tracks: vec![],
             playlists: vec![playlist(9, "Regular", vec![])],
+            mhsd5_playlists: vec![],
         };
         assert!(db.master_playlist().is_none());
     }

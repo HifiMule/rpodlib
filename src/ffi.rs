@@ -10,7 +10,7 @@
 //!   NULL / 0 / a sentinel rather than panicking.
 //! - All exported functions catch panics and return a safe sentinel on unwind.
 
-#![allow(unsafe_code)]
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, CStr, CString};
 use std::panic;
@@ -18,11 +18,12 @@ use std::path::PathBuf;
 
 use crate::device::{DeviceCapabilities, IpodGeneration};
 use crate::ipod_info::{IpodInfo, INVALID_IPOD_INFO, UNKNOWN_IPOD_INFO};
-use crate::itunesdb::{ItunesDb, Playlist, SortOrder, Track};
+use crate::itunesdb::{ItunesDb, Playlist, SortOrder, SplAction, Track};
 use crate::paths::{
-    get_artwork_dir, get_artworkdb_path, get_control_dir, get_itunes_dir, get_itunescdb_path,
-    get_itunesdb_path, get_itunessd_path, get_music_dir, get_path, get_photodb_path,
-    get_photos_dir, get_photos_thumb_dir, musicdirs_number_by_mountpoint,
+    filename_fs_to_ipod, filename_ipod_to_fs, get_artwork_dir, get_artworkdb_path, get_control_dir,
+    get_itunes_dir, get_itunescdb_path, get_itunesdb_path, get_itunessd_path, get_music_dir,
+    get_path, get_photodb_path, get_photos_dir, get_photos_thumb_dir,
+    musicdirs_number_by_mountpoint,
 };
 use crate::sysinfo::SysInfoProperties;
 use crate::tzinfo::read_prefs_timezone;
@@ -116,7 +117,7 @@ pub struct RpodlibSysInfo {
 }
 
 fn sysinfo_into_ptr(sysinfo: SysInfoProperties) -> *mut RpodlibSysInfo {
-    (Box::into_raw(Box::new(sysinfo)) as *mut SysInfoProperties).cast()
+    Box::into_raw(Box::new(sysinfo)).cast()
 }
 
 /// # Safety
@@ -150,7 +151,7 @@ pub struct RpodlibItunesDb {
 }
 
 fn itunesdb_into_ptr(db: ItunesDb) -> *mut RpodlibItunesDb {
-    (Box::into_raw(Box::new(db)) as *mut ItunesDb).cast()
+    Box::into_raw(Box::new(db)).cast()
 }
 
 /// # Safety
@@ -225,7 +226,7 @@ pub struct RpodlibTrackList {
 }
 
 fn track_list_into_ptr(list: Vec<*const Track>) -> *mut RpodlibTrackList {
-    (Box::into_raw(Box::new(list)) as *mut Vec<*const Track>).cast()
+    Box::into_raw(Box::new(list)).cast()
 }
 
 /// # Safety
@@ -510,6 +511,28 @@ pub extern "C" fn rpodlib_generation_shadow_db_version(generation: i32) -> i32 {
 // ---------------------------------------------------------------------------
 // Path helpers
 // ---------------------------------------------------------------------------
+
+/// Convert a filesystem-style path to libgpod's colon-separated iPod path.
+/// Returns NULL when `filename` is NULL or contains invalid UTF-8.
+#[no_mangle]
+pub extern "C" fn rpodlib_filename_fs_to_ipod(filename: *const c_char) -> *mut c_char {
+    catching_opt(std::ptr::null_mut(), || {
+        // SAFETY: `filename` is a caller-supplied NUL-terminated C string.
+        let filename = unsafe { cstr_to_str(filename) }?;
+        Some(opt_str_to_ptr(Some(&filename_fs_to_ipod(filename))))
+    })
+}
+
+/// Convert libgpod's colon-separated iPod path to a filesystem-style path.
+/// Returns NULL when `ipod_file` is NULL or contains invalid UTF-8.
+#[no_mangle]
+pub extern "C" fn rpodlib_filename_ipod_to_fs(ipod_file: *const c_char) -> *mut c_char {
+    catching_opt(std::ptr::null_mut(), || {
+        // SAFETY: `ipod_file` is a caller-supplied NUL-terminated C string.
+        let ipod_file = unsafe { cstr_to_str(ipod_file) }?;
+        Some(opt_str_to_ptr(Some(&filename_ipod_to_fs(ipod_file))))
+    })
+}
 
 /// Return the control directory path for the mountpoint.
 ///
@@ -946,6 +969,19 @@ pub extern "C" fn rpodlib_device_caps_shadow_db_version(
 }
 
 // ---------------------------------------------------------------------------
+// Smart playlist helpers
+// ---------------------------------------------------------------------------
+
+/// Return 1 when `action` is one of libgpod's recognised smart-playlist
+/// action codes, 0 otherwise.
+///
+/// Mirrors `itdb_spl_action_known()` in `itdb_playlist.c`.
+#[no_mangle]
+pub extern "C" fn rpodlib_spl_action_known(action: u32) -> i32 {
+    catching(0, || SplAction(action).is_known() as i32)
+}
+
+// ---------------------------------------------------------------------------
 // ItunesDb lifecycle
 // ---------------------------------------------------------------------------
 
@@ -1070,6 +1106,35 @@ pub extern "C" fn rpodlib_itunesdb_playlist_at(
         // SAFETY: `db` is null or from rpodlib_itunesdb_parse and not yet freed.
         let db = unsafe { ptr_to_itunesdb(db) }?;
         Some(playlist_to_ptr(db.playlists.get(idx)?))
+    })
+}
+
+/// Return the number of private `mhsd` type-5 playlists in the database.
+///
+/// These mirror libgpod's private `mhsd5_playlists` list and are not included
+/// in [`rpodlib_itunesdb_playlist_count`].
+#[no_mangle]
+pub extern "C" fn rpodlib_itunesdb_mhsd5_playlist_count(db: *const RpodlibItunesDb) -> usize {
+    catching(0, || {
+        // SAFETY: `db` is null or from rpodlib_itunesdb_parse and not yet freed.
+        unsafe { ptr_to_itunesdb(db) }.map_or(0, ItunesDb::mhsd5_playlists_number)
+    })
+}
+
+/// Return a borrowed pointer to the private `mhsd` type-5 playlist at `idx`,
+/// or NULL if out of bounds or `db` is NULL.
+///
+/// The returned pointer is valid until `rpodlib_itunesdb_free` is called.
+/// Do **not** free it.
+#[no_mangle]
+pub extern "C" fn rpodlib_itunesdb_mhsd5_playlist_at(
+    db: *const RpodlibItunesDb,
+    idx: usize,
+) -> *const RpodlibPlaylist {
+    catching_opt(std::ptr::null(), || {
+        // SAFETY: `db` is null or from rpodlib_itunesdb_parse and not yet freed.
+        let db = unsafe { ptr_to_itunesdb(db) }?;
+        db.mhsd5_playlist_by_index(idx).map(playlist_to_ptr)
     })
 }
 
@@ -1329,6 +1394,24 @@ pub extern "C" fn rpodlib_track_ipod_path(track: *const RpodlibTrack) -> *mut c_
     })
 }
 
+/// Return the resolved filesystem path for this track below `mountpoint`.
+///
+/// Mirrors `itdb_filename_on_ipod`. The returned path must already exist.
+/// Free with `rpodlib_string_free`.
+#[no_mangle]
+pub extern "C" fn rpodlib_track_filename_on_ipod(
+    track: *const RpodlibTrack,
+    mountpoint: *const c_char,
+) -> *mut c_char {
+    catching_opt(std::ptr::null_mut(), || {
+        // SAFETY: `track` is null or borrowed from a live ItunesDb.
+        let track = unsafe { ptr_to_track(track) }?;
+        // SAFETY: `mountpoint` is a caller-supplied NUL-terminated C string.
+        let mountpoint = unsafe { cstr_to_str(mountpoint) }?;
+        Some(pathbuf_to_ptr(track.filename_on_ipod(mountpoint)))
+    })
+}
+
 /// Return the track duration in milliseconds.  Returns 0 on NULL `track`.
 #[no_mangle]
 pub extern "C" fn rpodlib_track_duration_ms(track: *const RpodlibTrack) -> u32 {
@@ -1457,6 +1540,18 @@ pub extern "C" fn rpodlib_playlist_is_podcast(playlist: *const RpodlibPlaylist) 
     })
 }
 
+/// Return the `mhsd` type-5 playlist subtype, or -1 when the playlist is NULL
+/// or does not come from the private type-5 list.
+#[no_mangle]
+pub extern "C" fn rpodlib_playlist_mhsd5_type(playlist: *const RpodlibPlaylist) -> i32 {
+    catching(-1, || {
+        // SAFETY: `playlist` is null or borrowed from a live ItunesDb.
+        unsafe { ptr_to_playlist(playlist) }
+            .and_then(|p| p.mhsd5_type)
+            .map_or(-1, i32::from)
+    })
+}
+
 /// Return the number of track IDs in the playlist.  Returns 0 on NULL.
 #[no_mangle]
 pub extern "C" fn rpodlib_playlist_track_count(playlist: *const RpodlibPlaylist) -> usize {
@@ -1494,6 +1589,78 @@ mod tests {
 
     fn cstr(s: &str) -> CString {
         CString::new(s).unwrap()
+    }
+
+    fn take_c_string(ptr: *mut c_char) -> String {
+        assert!(!ptr.is_null());
+        // SAFETY: ptr is a valid string returned by an rpodlib function.
+        let value = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+        // SAFETY: ptr is owned by the caller and was allocated by rpodlib.
+        unsafe { rpodlib_string_free(ptr) };
+        value
+    }
+
+    #[test]
+    fn filename_conversion_ffi_uses_colon_format() {
+        let fs_path = cstr("/iPod_Control/Music/F00/Test.MP3");
+        let ipod = take_c_string(rpodlib_filename_fs_to_ipod(fs_path.as_ptr()));
+        assert_eq!(ipod, ":iPod_Control:Music:F00:Test.MP3");
+
+        let ipod_path = cstr(":iPod_Control:Music:F00:Test.MP3");
+        let fs = take_c_string(rpodlib_filename_ipod_to_fs(ipod_path.as_ptr()));
+        assert_eq!(fs, "/iPod_Control/Music/F00/Test.MP3");
+
+        assert!(rpodlib_filename_fs_to_ipod(std::ptr::null()).is_null());
+        assert!(rpodlib_filename_ipod_to_fs(std::ptr::null()).is_null());
+    }
+
+    #[test]
+    fn track_filename_on_ipod_ffi_resolves_existing_path() {
+        let root = std::env::temp_dir().join(format!(
+            "rpodlib-ffi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let actual_dir = root.join("iPod_Control").join("Music").join("F00");
+        std::fs::create_dir_all(&actual_dir).unwrap();
+        let actual_file = actual_dir.join("Song.MP3");
+        std::fs::write(&actual_file, b"").unwrap();
+
+        let track = Track {
+            ipod_path: Some(":ipod_control:music:f00:song.mp3".into()),
+            ..Default::default()
+        };
+        let mountpoint = cstr(root.to_str().unwrap());
+        let resolved = take_c_string(rpodlib_track_filename_on_ipod(
+            track_to_ptr(&track),
+            mountpoint.as_ptr(),
+        ));
+        let requested_file = root
+            .join("ipod_control")
+            .join("music")
+            .join("f00")
+            .join("song.mp3");
+        let expected_file = if requested_file.exists() {
+            requested_file
+        } else {
+            actual_file
+        };
+        assert_eq!(resolved, expected_file.to_str().unwrap());
+
+        assert!(rpodlib_track_filename_on_ipod(std::ptr::null(), mountpoint.as_ptr()).is_null());
+        assert!(rpodlib_track_filename_on_ipod(track_to_ptr(&track), std::ptr::null()).is_null());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn spl_action_known_matches_libgpod_recognised_codes() {
+        assert_eq!(rpodlib_spl_action_known(0x0100_0002), 1); // CONTAINS
+        assert_eq!(rpodlib_spl_action_known(0x0200_0800), 1); // BINARY_UNKNOWN2
+        assert_eq!(rpodlib_spl_action_known(0), 0);
     }
 
     #[test]
@@ -1783,5 +1950,59 @@ mod tests {
         assert_eq!(rpodlib_device_caps_supports_sparse_artwork(12, sysinfo), 1);
         // SAFETY: sysinfo was just parsed.
         unsafe { rpodlib_sysinfo_free(sysinfo) };
+    }
+
+    #[test]
+    fn mhsd5_playlist_accessors_use_private_list() {
+        let db = ItunesDb {
+            version: 1,
+            id: 0,
+            tz_offset: 0,
+            tracks: vec![],
+            playlists: vec![Playlist {
+                id: 1,
+                name: "Normal".into(),
+                is_master: false,
+                is_podcast: false,
+                sort_order: 0,
+                timestamp: 0,
+                track_ids: vec![],
+                is_spl: false,
+                spl_pref: None,
+                spl_rules: None,
+                mhsd5_type: None,
+            }],
+            mhsd5_playlists: vec![Playlist {
+                id: 2,
+                name: "Private".into(),
+                is_master: false,
+                is_podcast: false,
+                sort_order: 0,
+                timestamp: 0,
+                track_ids: vec![42],
+                is_spl: true,
+                spl_pref: None,
+                spl_rules: None,
+                mhsd5_type: Some(7),
+            }],
+        };
+        let db = itunesdb_into_ptr(db);
+
+        assert_eq!(rpodlib_itunesdb_playlist_count(db), 1);
+        assert_eq!(rpodlib_itunesdb_mhsd5_playlist_count(db), 1);
+        assert!(rpodlib_itunesdb_mhsd5_playlist_at(db, 1).is_null());
+
+        let normal = rpodlib_itunesdb_playlist_at(db, 0);
+        assert_eq!(rpodlib_playlist_mhsd5_type(normal), -1);
+
+        let private = rpodlib_itunesdb_mhsd5_playlist_at(db, 0);
+        assert!(!private.is_null());
+        assert_eq!(rpodlib_playlist_id(private), 2);
+        assert_eq!(rpodlib_playlist_mhsd5_type(private), 7);
+        assert_eq!(rpodlib_playlist_track_count(private), 1);
+        assert_eq!(rpodlib_playlist_track_id_at(private, 0), 42);
+
+        // SAFETY: db was produced by itunesdb_into_ptr above.
+        unsafe { rpodlib_itunesdb_free(db) };
     }
 }

@@ -332,7 +332,7 @@ pub fn parse_playcounts_plist(data: &[u8]) -> Result<HashMap<u64, PlayCount>> {
 /// - `skip_count` and `recent_skipcount` are updated similarly.
 /// - `mark_unplayed` is cleared to `true` when `playcount` is non-zero.
 pub fn merge_playcounts(tracks: &mut [Track], playcounts: Vec<PlayCount>) {
-    for (track, pc) in tracks.iter_mut().zip(playcounts.into_iter()) {
+    for (track, pc) in tracks.iter_mut().zip(playcounts) {
         apply_playcount(track, &pc);
     }
 }

@@ -18,9 +18,20 @@ typed API plus parity tests before more of the C implementation is replaced.
 - `Itdb_IpodInfo` model-number lookup and serial suffix mapping.
 - Device path discovery helpers for control, iTunes, artwork, photo, and music
   directories, including libgpod's case-insensitive path repair.
+- iTunesDB path conversion helpers for colon-separated `ipod_path` values and
+  resolved on-device track filenames.
 - Read-only iTunesDB playlist helpers for lookup by index, ID, or name; master
   and Podcasts playlist discovery; membership checks; non-master membership
   counts; and audiobook playlist detection.
+- Playlist lifecycle helpers for normal and smart playlists, including
+  libgpod-compatible smart playlist defaults, add/move/remove operations, and
+  duplicate-for-insertion ID reset behavior.
+- Smart playlist action recognition, field/action classification, validation,
+  evaluation, batch/live update, and playlist shuffle helpers.
+- `mhsd` type-5 smart/system playlist parsing into a separate collection,
+  preserving libgpod's split from normal playlists, with C ABI accessors for
+  the private list and subtype.
+- On-The-Go `OTGPlaylistInfo*` playlist parsing into normal playlists.
 - iTunesDB track transferred-state parity for parsed tracks and pending-track
   counting.
 
