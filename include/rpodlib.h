@@ -1,0 +1,650 @@
+/**
+ * rpodlib.h — C API for the rpodlib Rust library.
+ *
+ * This header covers the ported surface area:
+ *   - iPod model/identity lookup (mirrors itdb_device_get_ipod_info and friends)
+ *   - Generation-based device capability queries (mirrors itdb_device_supports_*)
+ *   - iPod filesystem path helpers (mirrors itdb_get_*)
+ *   - Timezone offset reading from the iPod Preferences binary file
+ *
+ * ## Ownership
+ *
+ * Functions returning `char *` transfer ownership to the caller.  Free the
+ * string with `rpodlib_string_free`.  Passing NULL to `rpodlib_string_free` is
+ * a no-op.
+ *
+ * Functions returning `const RpodlibIpodInfo *` return a borrowed pointer into
+ * a static table.  Do NOT pass these pointers to `rpodlib_string_free` or
+ * `free`.
+ *
+ * ## Error handling
+ *
+ * Functions return NULL / 0 / INT32_MIN on failure (see individual docs).
+ * NULL arguments for string parameters are always accepted and treated as
+ * "absent".
+ */
+
+#pragma once
+
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* -------------------------------------------------------------------------
+ * Opaque types
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Opaque handle for a static iPod model-info entry.
+ *
+ * Pointers of this type point into an internal static table managed by
+ * rpodlib.  Their lifetime is the lifetime of the process; do not free them.
+ */
+typedef struct RpodlibIpodInfo RpodlibIpodInfo;
+
+/**
+ * Opaque handle for a parsed SysInfoExtended property set.
+ *
+ * Created by rpodlib_sysinfo_parse; freed by rpodlib_sysinfo_free.
+ * The caller owns the allocation between those two calls.
+ */
+typedef struct RpodlibSysInfo RpodlibSysInfo;
+
+/**
+ * Opaque handle for a parsed iTunesDB.
+ *
+ * Created by rpodlib_itunesdb_parse; freed by rpodlib_itunesdb_free.
+ * The caller owns the allocation.  All RpodlibTrack and RpodlibPlaylist
+ * pointers obtained from this database are borrowed — they are valid only
+ * while the owning RpodlibItunesDb is alive.
+ */
+typedef struct RpodlibItunesDb RpodlibItunesDb;
+
+/**
+ * Opaque handle for a single track record borrowed from an RpodlibItunesDb.
+ *
+ * Do NOT free these pointers.  Their lifetime is the lifetime of the owning
+ * RpodlibItunesDb handle.
+ */
+typedef struct RpodlibTrack RpodlibTrack;
+
+/**
+ * Opaque handle for a single playlist record borrowed from an RpodlibItunesDb.
+ *
+ * Do NOT free these pointers.  Their lifetime is the lifetime of the owning
+ * RpodlibItunesDb handle.
+ */
+typedef struct RpodlibPlaylist RpodlibPlaylist;
+
+/**
+ * Opaque handle for an owned sorted list of track pointers.
+ *
+ * Created by rpodlib_itunesdb_sorted_playlist_tracks; freed by
+ * rpodlib_track_list_free.  Track pointers inside the list are borrowed from
+ * the originating RpodlibItunesDb; the database must outlive this list.
+ */
+typedef struct RpodlibTrackList RpodlibTrackList;
+
+/* -------------------------------------------------------------------------
+ * SortOrder constants
+ *
+ * Pass one of these to rpodlib_itunesdb_sorted_playlist_tracks.
+ * Mirrors the comp* comparators in itdb_playlist.c.
+ * ------------------------------------------------------------------------- */
+
+/** Sort tracks by title (ascending). */
+#define RPODLIB_SORT_TITLE                0
+/** Sort tracks by album (ascending). */
+#define RPODLIB_SORT_ALBUM                1
+/** Sort tracks by artist (ascending). */
+#define RPODLIB_SORT_ARTIST               2
+/** Sort tracks by genre (ascending). */
+#define RPODLIB_SORT_GENRE                3
+/** Most-recently-added first (highest time_added first). */
+#define RPODLIB_SORT_MOST_RECENTLY_ADDED  4
+/** Least-recently-added first (lowest time_added first). */
+#define RPODLIB_SORT_LEAST_RECENTLY_ADDED 5
+/** Most-often-played first (highest play_count first). */
+#define RPODLIB_SORT_MOST_OFTEN_PLAYED    6
+/** Least-often-played first (lowest play_count first). */
+#define RPODLIB_SORT_LEAST_OFTEN_PLAYED   7
+/** Most-recently-played first (highest time_played first). */
+#define RPODLIB_SORT_MOST_RECENTLY_PLAYED 8
+/** Least-recently-played first (lowest time_played first). */
+#define RPODLIB_SORT_LEAST_RECENTLY_PLAYED 9
+/** Highest-rated first. */
+#define RPODLIB_SORT_HIGHEST_RATING       10
+/** Lowest-rated first. */
+#define RPODLIB_SORT_LOWEST_RATING        11
+
+/* -------------------------------------------------------------------------
+ * String memory management
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Free a string returned by any rpodlib function.
+ *
+ * Passing NULL is a no-op.  Do not call this on a pointer more than once.
+ */
+void rpodlib_string_free(char *s);
+
+/* -------------------------------------------------------------------------
+ * IpodInfo lookup
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Look up model info by abbreviated model number.
+ *
+ * @param model_number  Abbreviated model number, e.g. "A350" or "MA350"
+ *                      (leading alphabetic character is stripped, matching
+ *                      libgpod's `get_ipod_info_from_model_number`).
+ * @return              Pointer into the static info table, or NULL if not
+ *                      found.  Do not free.
+ */
+const RpodlibIpodInfo *rpodlib_ipod_info_from_model_number(const char *model_number);
+
+/**
+ * Look up model info from the last three bytes of a serial number string.
+ *
+ * @param serial  Full iPod serial number string.
+ * @return        Pointer into the static info table, or NULL if not found.
+ *                Do not free.
+ */
+const RpodlibIpodInfo *rpodlib_ipod_info_from_serial(const char *serial);
+
+/**
+ * Resolve device identity as libgpod's `itdb_device_get_ipod_info` does.
+ *
+ * Prefers the serial-based lookup (SysInfoExtended serial), then falls back
+ * to model-number lookup.  Returns the INVALID_IPOD_INFO sentinel rather than
+ * NULL when no identification is possible.
+ *
+ * @param sysinfo_serial  Serial number from SysInfoExtended, or NULL.
+ * @param model_num_str   ModelNumStr from SysInfoExtended, or NULL.
+ * @return                Pointer into the static info table.  Never NULL.
+ *                        Do not free.
+ */
+const RpodlibIpodInfo *rpodlib_resolve_ipod_info(const char *sysinfo_serial,
+                                                  const char *model_num_str);
+
+/**
+ * Return the INVALID_IPOD_INFO sentinel (model == 0, generation == 0).
+ * Do not free.
+ */
+const RpodlibIpodInfo *rpodlib_invalid_ipod_info(void);
+
+/**
+ * Return the UNKNOWN_IPOD_INFO sentinel (model == 1, generation == 0).
+ * Do not free.
+ */
+const RpodlibIpodInfo *rpodlib_unknown_ipod_info(void);
+
+/* -------------------------------------------------------------------------
+ * IpodInfo field getters
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Return the abbreviated model number string (e.g. "A350").
+ *
+ * @param info  Handle from a lookup function, or NULL.
+ * @return      Heap-allocated NUL-terminated string.  Free with
+ *              rpodlib_string_free.  Returns NULL on NULL input.
+ */
+char *rpodlib_ipod_info_model_number(const RpodlibIpodInfo *info);
+
+/**
+ * Return the device storage capacity in gigabytes.
+ *
+ * @param info  Handle from a lookup function, or NULL.
+ * @return      Capacity, or 0.0 on NULL input.
+ */
+double rpodlib_ipod_info_capacity_gb(const RpodlibIpodInfo *info);
+
+/**
+ * Return the IpodModel discriminant as an int32_t.
+ *
+ * The value matches libgpod's Itdb_IpodModel enum (ITDB_IPOD_MODEL_*).
+ *
+ * @param info  Handle from a lookup function, or NULL.
+ * @return      Model value, or 0 (ITDB_IPOD_MODEL_INVALID) on NULL input.
+ */
+int32_t rpodlib_ipod_info_model(const RpodlibIpodInfo *info);
+
+/**
+ * Return the IpodGeneration discriminant as an int32_t.
+ *
+ * The value matches libgpod's Itdb_IpodGeneration enum
+ * (ITDB_IPOD_GENERATION_*).
+ *
+ * @param info  Handle from a lookup function, or NULL.
+ * @return      Generation value, or 0 (ITDB_IPOD_GENERATION_UNKNOWN) on NULL.
+ */
+int32_t rpodlib_ipod_info_generation(const RpodlibIpodInfo *info);
+
+/**
+ * Return the number of Fnn music subdirectories for this model.
+ *
+ * @param info  Handle from a lookup function, or NULL.
+ * @return      Directory count, or 0 on NULL input.
+ */
+uint16_t rpodlib_ipod_info_musicdirs(const RpodlibIpodInfo *info);
+
+/* -------------------------------------------------------------------------
+ * SysInfoExtended handle lifecycle
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Parse a SysInfoExtended XML plist and return an opaque handle.
+ *
+ * xml must point to len bytes of valid UTF-8 XML; no NUL terminator is
+ * required.  Passing NULL for xml or len == 0 returns NULL.  Returns NULL on
+ * any parse error.
+ *
+ * Free the returned handle with rpodlib_sysinfo_free.
+ *
+ * @param xml  Pointer to XML bytes (need not be NUL-terminated).
+ * @param len  Number of bytes in xml.
+ * @return     Opaque handle, or NULL on error.
+ */
+RpodlibSysInfo *rpodlib_sysinfo_parse(const char *xml, size_t len);
+
+/**
+ * Free a RpodlibSysInfo handle created by rpodlib_sysinfo_parse.
+ *
+ * Passing NULL is a no-op.  Do not call this more than once on the same
+ * pointer.
+ */
+void rpodlib_sysinfo_free(RpodlibSysInfo *sysinfo);
+
+/* -------------------------------------------------------------------------
+ * SysInfo-aware device capability queries
+ *
+ * These mirror the rpodlib_generation_* family but accept an optional parsed
+ * SysInfoExtended handle.  When sysinfo is non-NULL its data takes precedence
+ * over generation-based fallbacks, matching itdb_device_supports_* in
+ * libgpod.  Pass NULL for sysinfo to get generation-only answers identical to
+ * the rpodlib_generation_* functions.  Unknown generation values return 0.
+ * ------------------------------------------------------------------------- */
+
+/** Returns 1 if device supports cover-art, 0 otherwise. */
+int rpodlib_device_caps_supports_artwork(int32_t generation,
+                                         const RpodlibSysInfo *sysinfo);
+
+/** Returns 1 if device supports photo sync, 0 otherwise. */
+int rpodlib_device_caps_supports_photo(int32_t generation,
+                                       const RpodlibSysInfo *sysinfo);
+
+/** Returns 1 if device supports chapter images, 0 otherwise. */
+int rpodlib_device_caps_supports_chapter_image(int32_t generation,
+                                               const RpodlibSysInfo *sysinfo);
+
+/** Returns 1 if device supports video playback, 0 otherwise. */
+int rpodlib_device_caps_supports_video(int32_t generation,
+                                       const RpodlibSysInfo *sysinfo);
+
+/**
+ * Returns 1 if device supports podcasts, 0 otherwise.
+ *
+ * When sysinfo is non-NULL its PodcastsSupported field takes precedence.
+ */
+int rpodlib_device_caps_supports_podcast(int32_t generation,
+                                         const RpodlibSysInfo *sysinfo);
+
+/**
+ * Returns 1 if device supports the SQLite database format, 0 otherwise.
+ *
+ * When sysinfo is non-NULL its SQLiteDB field takes precedence over the
+ * generation fallback.
+ */
+int rpodlib_device_caps_supports_sqlite(int32_t generation,
+                                        const RpodlibSysInfo *sysinfo);
+
+/**
+ * Returns 1 if device supports sparse artwork, 0 otherwise.
+ *
+ * A true SupportsSparseArtwork in sysinfo wins; otherwise the generation
+ * fallback may still report support.
+ */
+int rpodlib_device_caps_supports_sparse_artwork(int32_t generation,
+                                                const RpodlibSysInfo *sysinfo);
+
+/** Returns 1 if device is a Shuffle model, 0 otherwise. */
+int rpodlib_device_caps_is_shuffle(int32_t generation,
+                                   const RpodlibSysInfo *sysinfo);
+
+/**
+ * Returns 1 if device belongs to the iPhone/iPod touch/iPad family,
+ * 0 otherwise.
+ *
+ * When sysinfo is non-NULL a FamilyID >= 10000 indicates iPhone-family.
+ */
+int rpodlib_device_caps_is_iphone_family(int32_t generation,
+                                         const RpodlibSysInfo *sysinfo);
+
+/**
+ * Return the shadow-DB version as an int32_t libgpod value.
+ *
+ * 0 = unknown, 1 = v1, 2 = v2.  A non-zero ShadowDBVersion in sysinfo takes
+ * precedence; zero falls back by generation.
+ */
+int32_t rpodlib_device_caps_shadow_db_version(int32_t generation,
+                                              const RpodlibSysInfo *sysinfo);
+
+/* -------------------------------------------------------------------------
+ * Generation-based device capability queries
+ *
+ * These functions mirror itdb_device_supports_* but derive the answer from
+ * the generation value alone (no SysInfoExtended data).  Pass one of the
+ * Itdb_IpodGeneration integer values.  Unknown generation values return 0.
+ * ------------------------------------------------------------------------- */
+
+/** Returns 1 if generation supports cover-art, 0 otherwise. */
+int rpodlib_generation_supports_artwork(int32_t generation);
+
+/** Returns 1 if generation supports photo sync, 0 otherwise. */
+int rpodlib_generation_supports_photo(int32_t generation);
+
+/** Returns 1 if generation supports chapter images, 0 otherwise. */
+int rpodlib_generation_supports_chapter_image(int32_t generation);
+
+/** Returns 1 if generation supports video playback, 0 otherwise. */
+int rpodlib_generation_supports_video(int32_t generation);
+
+/** Returns 1 if generation supports podcasts, 0 otherwise. */
+int rpodlib_generation_supports_podcast(int32_t generation);
+
+/** Returns 1 if generation supports the SQLite database format, 0 otherwise. */
+int rpodlib_generation_supports_sqlite(int32_t generation);
+
+/** Returns 1 if generation supports sparse artwork, 0 otherwise. */
+int rpodlib_generation_supports_sparse_artwork(int32_t generation);
+
+/** Returns 1 if generation is a Shuffle model, 0 otherwise. */
+int rpodlib_generation_is_shuffle(int32_t generation);
+
+/** Returns 1 if generation belongs to the iPhone/iPod touch/iPad family. */
+int rpodlib_generation_is_iphone_family(int32_t generation);
+
+/**
+ * Return the shadow-DB version for a generation as an int32_t libgpod value.
+ *
+ * 0 = unknown, 1 = v1, 2 = v2.  Returns 0 for unknown generation values.
+ */
+int32_t rpodlib_generation_shadow_db_version(int32_t generation);
+
+/* -------------------------------------------------------------------------
+ * Path helpers
+ *
+ * All path functions return heap-allocated NUL-terminated strings or NULL on
+ * failure (directory not found, interior NUL in path, or NULL mountpoint).
+ * Free return values with rpodlib_string_free.
+ * ------------------------------------------------------------------------- */
+
+/** Return the iTunes/iPod control directory path under mountpoint. */
+char *rpodlib_get_control_dir(const char *mountpoint);
+
+/** Return the iTunes subdirectory under the control directory. */
+char *rpodlib_get_itunes_dir(const char *mountpoint);
+
+/** Return the Music subdirectory under the control directory. */
+char *rpodlib_get_music_dir(const char *mountpoint);
+
+/** Return the Artwork subdirectory under the control directory. */
+char *rpodlib_get_artwork_dir(const char *mountpoint);
+
+/** Return the Photos directory under the mountpoint. */
+char *rpodlib_get_photos_dir(const char *mountpoint);
+
+/** Return the Photos/Thumbs directory under the mountpoint. */
+char *rpodlib_get_photos_thumb_dir(const char *mountpoint);
+
+/** Return the path to iTunesCDB (preferred) or iTunesDB. */
+char *rpodlib_get_itunesdb_path(const char *mountpoint);
+
+/** Return the path to iTunesCDB if it exists. */
+char *rpodlib_get_itunescdb_path(const char *mountpoint);
+
+/** Return the path to iTunesSD if it exists. */
+char *rpodlib_get_itunessd_path(const char *mountpoint);
+
+/** Return the path to ArtworkDB if it exists. */
+char *rpodlib_get_artworkdb_path(const char *mountpoint);
+
+/** Return the path to the Photo Database if it exists. */
+char *rpodlib_get_photodb_path(const char *mountpoint);
+
+/**
+ * Resolve a filename inside dir using libgpod's case-repair rules.
+ *
+ * @param dir   Directory path (NUL-terminated).
+ * @param file  Filename to look up (NUL-terminated).
+ * @return      Resolved path or NULL.  Free with rpodlib_string_free.
+ */
+char *rpodlib_get_path(const char *dir, const char *file);
+
+/**
+ * Count consecutive Fnn entries under the mountpoint's Music directory.
+ *
+ * Stops at the first missing Fnn entry, matching libgpod's behaviour.
+ *
+ * @param mountpoint  Path to the iPod mountpoint (NUL-terminated).
+ * @return            Number of Fnn directories, or 0 on failure.
+ */
+uint32_t rpodlib_musicdirs_number_by_mountpoint(const char *mountpoint);
+
+/* -------------------------------------------------------------------------
+ * Timezone
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Read the UTC timezone offset in seconds from an iPod Preferences file.
+ *
+ * Mirrors itdb_device_set_timezone_info / raw_timezone_to_utc_shift_*g.
+ *
+ * @param prefs_path  Path to the iPod binary Preferences file.
+ * @return            UTC offset in seconds (e.g. +3600 for UTC+1), or
+ *                    INT32_MIN when:
+ *                    - prefs_path is NULL
+ *                    - the file cannot be opened or read
+ *                    - the file size is not recognised (not a 4G/5G/6G device)
+ *                    - the computed offset is outside the ±12-hour guard range
+ *                    The caller is responsible for any host-timezone fallback.
+ */
+int32_t rpodlib_read_prefs_timezone(const char *prefs_path);
+
+/* -------------------------------------------------------------------------
+ * iTunesDB lifecycle
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Parse an iTunesDB (or compressed iTunesCDB) binary.
+ *
+ * data must point to len bytes of valid iTunesDB content; no NUL terminator
+ * is required.  Returns NULL on any parse error or when data is NULL or
+ * len is 0.
+ *
+ * Free the returned handle with rpodlib_itunesdb_free.
+ *
+ * @param data  Pointer to raw iTunesDB bytes.
+ * @param len   Number of bytes in data.
+ * @return      Opaque handle, or NULL on error.
+ */
+RpodlibItunesDb *rpodlib_itunesdb_parse(const uint8_t *data, size_t len);
+
+/**
+ * Free an RpodlibItunesDb handle created by rpodlib_itunesdb_parse.
+ *
+ * Passing NULL is a no-op.  Do not call this more than once on the same
+ * pointer.  All RpodlibTrack and RpodlibPlaylist pointers obtained from
+ * this database become invalid after this call.
+ */
+void rpodlib_itunesdb_free(RpodlibItunesDb *db);
+
+/* -------------------------------------------------------------------------
+ * ItunesDb accessors
+ * ------------------------------------------------------------------------- */
+
+/** Return the number of tracks in the database.  Returns 0 on NULL db. */
+size_t rpodlib_itunesdb_track_count(const RpodlibItunesDb *db);
+
+/**
+ * Return a borrowed pointer to the track at idx, or NULL if out of bounds.
+ *
+ * The returned pointer is valid until rpodlib_itunesdb_free is called.
+ * Do NOT free it.
+ */
+const RpodlibTrack *rpodlib_itunesdb_track_at(const RpodlibItunesDb *db, size_t idx);
+
+/**
+ * Return a borrowed pointer to the first track with the given id, or NULL.
+ *
+ * Mirrors itdb_track_by_id (O(n) linear scan).  Do NOT free the pointer.
+ */
+const RpodlibTrack *rpodlib_itunesdb_track_by_id(const RpodlibItunesDb *db, uint32_t id);
+
+/** Return the number of playlists in the database.  Returns 0 on NULL db. */
+size_t rpodlib_itunesdb_playlist_count(const RpodlibItunesDb *db);
+
+/**
+ * Return a borrowed pointer to the playlist at idx, or NULL if out of bounds.
+ *
+ * The returned pointer is valid until rpodlib_itunesdb_free is called.
+ * Do NOT free it.
+ */
+const RpodlibPlaylist *rpodlib_itunesdb_playlist_at(const RpodlibItunesDb *db, size_t idx);
+
+/* -------------------------------------------------------------------------
+ * Sorted playlist tracks
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Return an owned sorted list of tracks from a playlist.
+ *
+ * playlist_idx is the index of the target playlist within db.
+ * sort_order is one of the RPODLIB_SORT_* constants.
+ *
+ * Returns NULL if db is NULL, playlist_idx is out of bounds, or sort_order
+ * is unrecognised.
+ *
+ * Track pointers inside the returned list are borrowed from db.  The
+ * database must remain alive until rpodlib_track_list_free is called.
+ * Free the list with rpodlib_track_list_free.
+ *
+ * Mirrors the comp* comparators and itdb_spl_update ordering in
+ * itdb_playlist.c.
+ */
+RpodlibTrackList *rpodlib_itunesdb_sorted_playlist_tracks(
+    const RpodlibItunesDb *db,
+    size_t playlist_idx,
+    int sort_order);
+
+/** Return the number of tracks in the sorted list.  Returns 0 on NULL. */
+size_t rpodlib_track_list_count(const RpodlibTrackList *list);
+
+/**
+ * Return the track pointer at idx within the sorted list, or NULL if out of
+ * bounds.  Do NOT free the returned pointer.
+ */
+const RpodlibTrack *rpodlib_track_list_at(const RpodlibTrackList *list, size_t idx);
+
+/**
+ * Free a track list created by rpodlib_itunesdb_sorted_playlist_tracks.
+ * Passing NULL is a no-op.
+ */
+void rpodlib_track_list_free(RpodlibTrackList *list);
+
+/* -------------------------------------------------------------------------
+ * Track field accessors
+ *
+ * All functions return 0 / NULL when track is NULL.
+ * Functions returning char * transfer ownership; free with rpodlib_string_free.
+ * ------------------------------------------------------------------------- */
+
+/** Return the iPod-internal track ID. */
+uint32_t rpodlib_track_id(const RpodlibTrack *track);
+
+/** Return the title, or NULL if absent.  Free with rpodlib_string_free. */
+char *rpodlib_track_title(const RpodlibTrack *track);
+
+/** Return the artist, or NULL if absent.  Free with rpodlib_string_free. */
+char *rpodlib_track_artist(const RpodlibTrack *track);
+
+/** Return the album, or NULL if absent.  Free with rpodlib_string_free. */
+char *rpodlib_track_album(const RpodlibTrack *track);
+
+/** Return the album artist, or NULL if absent.  Free with rpodlib_string_free. */
+char *rpodlib_track_album_artist(const RpodlibTrack *track);
+
+/** Return the composer, or NULL if absent.  Free with rpodlib_string_free. */
+char *rpodlib_track_composer(const RpodlibTrack *track);
+
+/** Return the genre, or NULL if absent.  Free with rpodlib_string_free. */
+char *rpodlib_track_genre(const RpodlibTrack *track);
+
+/**
+ * Return the iPod filesystem path (colon-separated), or NULL if absent.
+ * Free with rpodlib_string_free.
+ */
+char *rpodlib_track_ipod_path(const RpodlibTrack *track);
+
+/** Return the track duration in milliseconds. */
+uint32_t rpodlib_track_duration_ms(const RpodlibTrack *track);
+
+/** Return the cumulative play count. */
+uint32_t rpodlib_track_play_count(const RpodlibTrack *track);
+
+/** Return the Unix timestamp (seconds) when the track was added. */
+int64_t rpodlib_track_time_added(const RpodlibTrack *track);
+
+/** Return the Unix timestamp (seconds) of the most recent play. */
+int64_t rpodlib_track_time_played(const RpodlibTrack *track);
+
+/** Return the user rating (0–100). */
+uint8_t rpodlib_track_rating(const RpodlibTrack *track);
+
+/** Return the release year. */
+uint32_t rpodlib_track_year(const RpodlibTrack *track);
+
+/** Return the bitrate in kbps. */
+uint32_t rpodlib_track_bitrate(const RpodlibTrack *track);
+
+/** Return the track number within its album. */
+uint32_t rpodlib_track_track_number(const RpodlibTrack *track);
+
+/* -------------------------------------------------------------------------
+ * Playlist field accessors
+ *
+ * All functions return 0 / NULL when playlist is NULL.
+ * Functions returning char * transfer ownership; free with rpodlib_string_free.
+ * ------------------------------------------------------------------------- */
+
+/** Return the playlist ID. */
+uint64_t rpodlib_playlist_id(const RpodlibPlaylist *playlist);
+
+/** Return the playlist name.  Free with rpodlib_string_free. */
+char *rpodlib_playlist_name(const RpodlibPlaylist *playlist);
+
+/** Return 1 if this is the master playlist (contains all tracks), 0 otherwise. */
+int rpodlib_playlist_is_master(const RpodlibPlaylist *playlist);
+
+/** Return 1 if this is the special Podcasts playlist, 0 otherwise. */
+int rpodlib_playlist_is_podcast(const RpodlibPlaylist *playlist);
+
+/** Return the number of track IDs in the playlist. */
+size_t rpodlib_playlist_track_count(const RpodlibPlaylist *playlist);
+
+/**
+ * Return the track ID at idx within the playlist's track-ID list.
+ *
+ * Returns 0 when playlist is NULL or idx is out of bounds.
+ * Note: 0 is not a valid track ID in libgpod, so this unambiguously signals
+ * an absent entry.
+ */
+uint32_t rpodlib_playlist_track_id_at(const RpodlibPlaylist *playlist, size_t idx);
+
+#ifdef __cplusplus
+}
+#endif

@@ -1,0 +1,12 @@
+# Rust build output
+/target/
+
+# Rustfmt backup files
+**/*.rs.bk
+
+# Coverage/profiling artifacts
+*.profraw
+/coverage/
+
+# OS/editor noise
+.DS_Store

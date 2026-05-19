@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>SerialNumber</key><string>9C818ABCDEF</string>
+  <key>FireWireGUID</key><string>0x0001234567890123</string>
+  <key>VisibleBuildID</key><string>1.1.2</string>
+  <key>FamilyID</key><integer>10077</integer>
+  <key>DBVersion</key><integer>6</integer>
+  <key>ShadowDBVersion</key><integer>2</integer>
+  <key>PodcastsSupported</key><true/>
+  <key>SupportsSparseArtwork</key><true/>
+  <key>SQLiteDB</key><true/>
+  <key>MaxTracks</key><integer>40000</integer>
+  <key>AlbumArt</key>
+  <array>
+    <dict>
+      <key>FormatId</key><integer>1054</integer>
+      <key>RenderWidth</key><integer>128</integer>
+      <key>RenderHeight</key><integer>128</integer>
+      <key>PixelFormat</key><string>4C353635</string>
+      <key>AlignRowBytes</key><true/>
+      <key>Crop</key><true/>
+    </dict>
+    <dict>
+      <key>FormatId</key><integer>1029</integer>
+      <key>RenderWidth</key><integer>55</integer>
+      <key>RenderHeight</key><integer>55</integer>
+      <key>PixelFormat</key><string>4C353635</string>
+    </dict>
+  </array>
+  <key>ImageSpecifications</key>
+  <array>
+    <dict>
+      <key>FormatId</key><integer>1022</integer>
+      <key>RenderWidth</key><integer>75</integer>
+      <key>RenderHeight</key><integer>75</integer>
+      <key>PixelFormat</key><string>4C353635</string>
+    </dict>
+  </array>
+</dict>
+</plist>

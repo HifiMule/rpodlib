@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>SerialNumber</key><string>3N7380ABCDE</string>
+  <key>VisibleBuildID</key><string>1.2.1</string>
+  <key>FamilyID</key><integer>10011</integer>
+  <key>DBVersion</key><integer>2</integer>
+  <key>PodcastsSupported</key><true/>
+  <key>AlbumArt</key>
+  <array>
+    <dict>
+      <key>FormatId</key><integer>1061</integer>
+      <key>RenderWidth</key><integer>56</integer>
+      <key>RenderHeight</key><integer>56</integer>
+      <key>PixelFormat</key><string>4C353635</string>
+    </dict>
+    <dict>
+      <key>FormatId</key><integer>1055</integer>
+      <key>RenderWidth</key><integer>100</integer>
+      <key>RenderHeight</key><integer>100</integer>
+      <key>PixelFormat</key><string>4C353635</string>
+    </dict>
+  </array>
+</dict>
+</plist>
