@@ -4,7 +4,7 @@
 //! a useful, bounded vertical slice: plist parsing, typed capability data, and
 //! artwork format interpretation.
 //!
-//! The `itunesdb` module adds read-only parsing of the iTunesDB binary format.
+//! The `itunesdb` module adds parsing and serialization of the iTunesDB binary format.
 
 #![deny(unsafe_code)]
 
@@ -24,15 +24,16 @@ mod error;
 mod zlib;
 
 pub use chapterdata::{Chapter, ChapterData};
-pub use device::{DeviceCapabilities, IpodGeneration, ShadowDbVersion};
+pub use device::{ChecksumType, DeviceCapabilities, IpodGeneration, ShadowDbVersion};
 pub use error::{Error, ErrorKind, Result};
 pub use ipod_info::{
     ipod_info_from_model_number, ipod_info_from_serial, ipod_info_table, model_number_from_serial,
     resolve_ipod_info, IpodInfo, IpodModel, INVALID_IPOD_INFO, UNKNOWN_IPOD_INFO,
 };
 pub use itunesdb::{
-    ItunesDb, LimitSort, LimitType, Playlist, SortOrder, SplAction, SplActionType, SplField,
-    SplFieldType, SplMatch, SplPref, SplRule, SplRuleValue, SplRules, Track, MEDIA_TYPE_AUDIOBOOK,
+    cp_file, time_get_mac_time, time_host_to_mac, time_mac_to_host, ItunesDb, LimitSort,
+    LimitType, Playlist, SortOrder, SplAction, SplActionType, SplField, SplFieldType, SplMatch,
+    SplPref, SplRule, SplRuleValue, SplRules, Track, MEDIA_TYPE_AUDIOBOOK, MEDIA_TYPE_PODCAST,
 };
 pub use paths::{
     filename_fs_to_ipod, filename_ipod_to_fs, get_artwork_dir, get_artworkdb_path, get_control_dir,
@@ -40,6 +41,9 @@ pub use paths::{
     get_music_dir, get_path, get_photodb_path, get_photos_dir, get_photos_thumb_dir,
     musicdirs_number_by_mountpoint, resolve_path,
 };
-pub use playcounts::{merge_playcounts, merge_playcounts_by_dbid, PlayCount};
+pub use playcounts::{
+    merge_playcounts, merge_playcounts_by_dbid, merge_playcounts_from_dir, PlayCount,
+    PlayCountsSource,
+};
 pub use sysinfo::{ArtworkFormat, SysInfoProperties, ThumbFormat};
 pub use tzinfo::read_prefs_timezone;

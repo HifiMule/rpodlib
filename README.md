@@ -34,6 +34,10 @@ typed API plus parity tests before more of the C implementation is replaced.
 - On-The-Go `OTGPlaylistInfo*` playlist parsing into normal playlists.
 - iTunesDB track transferred-state parity for parsed tracks and pending-track
   counting.
+- Play Counts, iTunesStats, and PlayCounts.plist discovery/merge helpers with
+  libgpod-compatible priority and case-repair lookup.
+- C ABI support for merging Play Counts data into an existing `RpodlibItunesDb`
+  and inspecting recent play/skip deltas.
 
 ## Example
 

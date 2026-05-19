@@ -211,6 +211,39 @@ impl IpodGeneration {
             | Self::Ipad1 => ShadowDbVersion::Unknown,
         }
     }
+
+    pub fn checksum_type_without_sysinfo(self) -> ChecksumType {
+        match self {
+            Self::Classic1 | Self::Classic2 | Self::Classic3 | Self::Nano3 | Self::Nano4 => {
+                ChecksumType::Hash58
+            }
+            Self::Nano5
+            | Self::Touch1
+            | Self::Touch2
+            | Self::Touch3
+            | Self::Iphone1
+            | Self::Iphone2
+            | Self::Iphone3 => ChecksumType::Hash72,
+            Self::Ipad1 | Self::Iphone4 | Self::Touch4 | Self::Nano6 => ChecksumType::HashAb,
+            Self::Unknown
+            | Self::First
+            | Self::Second
+            | Self::Third
+            | Self::Fourth
+            | Self::Photo
+            | Self::Mobile
+            | Self::Mini1
+            | Self::Mini2
+            | Self::Shuffle1
+            | Self::Shuffle2
+            | Self::Shuffle3
+            | Self::Shuffle4
+            | Self::Nano1
+            | Self::Nano2
+            | Self::Video1
+            | Self::Video2 => ChecksumType::None,
+        }
+    }
 }
 
 /// libgpod's private `ItdbShadowDBVersion` values.
@@ -238,6 +271,38 @@ impl ShadowDbVersion {
             Self::V1 => 1,
             Self::V2 => 2,
             Self::Other(value) => value,
+        }
+    }
+}
+
+/// libgpod's private `ItdbChecksumType` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChecksumType {
+    Unknown,
+    None,
+    Hash58,
+    Hash72,
+    HashAb,
+}
+
+impl ChecksumType {
+    pub fn from_sysinfo_db_version(db_version: i32) -> Self {
+        match db_version {
+            0..=2 => Self::None,
+            3 => Self::Hash58,
+            4 => Self::Hash72,
+            5 => Self::HashAb,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn as_libgpod_value(self) -> i32 {
+        match self {
+            Self::Unknown => -1,
+            Self::None => 0,
+            Self::Hash58 => 1,
+            Self::Hash72 => 2,
+            Self::HashAb => 3,
         }
     }
 }
@@ -368,6 +433,13 @@ impl<'a> DeviceCapabilities<'a> {
         } else {
             self.generation.shadow_db_version_without_sysinfo()
         }
+    }
+
+    pub fn checksum_type(&self) -> ChecksumType {
+        self.sysinfo.map_or_else(
+            || self.generation.checksum_type_without_sysinfo(),
+            |sysinfo| ChecksumType::from_sysinfo_db_version(sysinfo.db_version),
+        )
     }
 }
 
@@ -610,8 +682,8 @@ const IPOD_CLASSIC_1_CHAPTER_IMAGE_INFO: &[ArtworkFormat] = &[
 #[cfg(test)]
 mod tests {
     use super::{
-        fallback_chapter_image_formats, fallback_cover_art_formats, DeviceCapabilities,
-        IpodGeneration, ShadowDbVersion,
+        fallback_chapter_image_formats, fallback_cover_art_formats, ChecksumType,
+        DeviceCapabilities, IpodGeneration, ShadowDbVersion,
     };
     use crate::{ArtworkFormat, SysInfoProperties, ThumbFormat};
 
@@ -652,23 +724,25 @@ mod tests {
 
     #[test]
     fn sysinfo_formats_take_precedence_over_generation_fallbacks() {
-        let mut sysinfo = SysInfoProperties::default();
-        sysinfo.artwork_formats = vec![ArtworkFormat {
-            format_id: 42,
-            width: 1,
-            height: 1,
-            format: ThumbFormat::Rgb565Le,
-            padding: 0,
-            crop: false,
-            rotation: 0,
-            back_color: [0; 4],
-            display_width: 0,
-            interlaced: false,
-            color_adjustment: 0,
-            gamma: 0.0,
-            associated_format: 0,
-            row_bytes_alignment: 0,
-        }];
+        let sysinfo = SysInfoProperties {
+            artwork_formats: vec![ArtworkFormat {
+                format_id: 42,
+                width: 1,
+                height: 1,
+                format: ThumbFormat::Rgb565Le,
+                padding: 0,
+                crop: false,
+                rotation: 0,
+                back_color: [0; 4],
+                display_width: 0,
+                interlaced: false,
+                color_adjustment: 0,
+                gamma: 0.0,
+                associated_format: 0,
+                row_bytes_alignment: 0,
+            }],
+            ..SysInfoProperties::default()
+        };
 
         let capabilities = DeviceCapabilities::with_sysinfo(IpodGeneration::Photo, &sysinfo);
         let cover = capabilities.cover_art_formats();
@@ -785,5 +859,42 @@ mod tests {
         let capabilities = DeviceCapabilities::with_sysinfo(IpodGeneration::Shuffle2, &sysinfo);
         assert_eq!(capabilities.shadow_db_version(), ShadowDbVersion::Other(7));
         assert_eq!(capabilities.shadow_db_version().as_libgpod_value(), 7);
+    }
+
+    #[test]
+    fn checksum_type_matches_generation_fallback_rules() {
+        assert_eq!(
+            DeviceCapabilities::new(IpodGeneration::Nano3).checksum_type(),
+            ChecksumType::Hash58
+        );
+        assert_eq!(
+            DeviceCapabilities::new(IpodGeneration::Nano5).checksum_type(),
+            ChecksumType::Hash72
+        );
+        assert_eq!(
+            DeviceCapabilities::new(IpodGeneration::Nano6).checksum_type(),
+            ChecksumType::HashAb
+        );
+        assert_eq!(
+            DeviceCapabilities::new(IpodGeneration::Video1).checksum_type(),
+            ChecksumType::None
+        );
+    }
+
+    #[test]
+    fn checksum_type_uses_sysinfo_db_version_when_present() {
+        let sysinfo = SysInfoProperties {
+            db_version: 4,
+            ..SysInfoProperties::default()
+        };
+        let capabilities = DeviceCapabilities::with_sysinfo(IpodGeneration::Nano3, &sysinfo);
+        assert_eq!(capabilities.checksum_type(), ChecksumType::Hash72);
+
+        let sysinfo = SysInfoProperties {
+            db_version: 6,
+            ..SysInfoProperties::default()
+        };
+        let capabilities = DeviceCapabilities::with_sysinfo(IpodGeneration::Nano3, &sysinfo);
+        assert_eq!(capabilities.checksum_type(), ChecksumType::Unknown);
     }
 }

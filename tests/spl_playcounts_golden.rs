@@ -56,7 +56,7 @@ impl Builder {
         self.push_bytes(&v.to_le_bytes());
     }
     fn push_zeros(&mut self, n: usize) {
-        self.0.extend(std::iter::repeat(0u8).take(n));
+        self.0.extend(std::iter::repeat_n(0u8, n));
     }
     fn patch_u32_le(&mut self, pos: usize, v: u32) {
         self.0[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
@@ -83,6 +83,7 @@ const MAC_EPOCH_DIFF: u32 = 2_082_844_800;
 //   +13  limitsort_opposite u8  (if non-zero → set high bit of limitsort)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn push_mhod_splpref(
     b: &mut Builder,
     live_update: bool,
@@ -1060,11 +1061,10 @@ fn make_db_with_spl(tracks: Vec<Track>, pref: SplPref, rules: SplRules) -> Itune
     };
     ItunesDb {
         version: 1,
-        id: 0,
-        tz_offset: 0,
         tracks,
         playlists: vec![spl],
         mhsd5_playlists: vec![],
+        ..Default::default()
     }
 }
 
@@ -1324,8 +1324,6 @@ fn spl_update_limit_minutes() {
 fn spl_update_not_spl_returns_empty() {
     let db = ItunesDb {
         version: 1,
-        id: 0,
-        tz_offset: 0,
         tracks: vec![Track {
             id: 1,
             ..Default::default()
@@ -1344,6 +1342,7 @@ fn spl_update_not_spl_returns_empty() {
             mhsd5_type: None,
         }],
         mhsd5_playlists: vec![],
+        ..Default::default()
     };
     let spl = &db.playlists[0];
     assert!(db.spl_update(spl).is_empty());
@@ -1640,8 +1639,6 @@ fn make_two_spl_db() -> ItunesDb {
 
     ItunesDb {
         version: 1,
-        id: 0,
-        tz_offset: 0,
         tracks: vec![
             Track {
                 id: 1,
@@ -1661,6 +1658,7 @@ fn make_two_spl_db() -> ItunesDb {
         ],
         playlists: vec![spl_a, spl_b],
         mhsd5_playlists: vec![],
+        ..Default::default()
     }
 }
 
@@ -1713,8 +1711,6 @@ fn spl_update_live_covers_only_live_update_playlists() {
 fn spl_update_all_excludes_regular_playlists() {
     let db = ItunesDb {
         version: 1,
-        id: 0,
-        tz_offset: 0,
         tracks: vec![Track {
             id: 1,
             ..Default::default()
@@ -1733,6 +1729,7 @@ fn spl_update_all_excludes_regular_playlists() {
             mhsd5_type: None,
         }],
         mhsd5_playlists: vec![],
+        ..Default::default()
     };
     assert!(db.spl_update_all().is_empty());
 }

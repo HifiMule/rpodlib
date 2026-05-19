@@ -121,6 +121,23 @@ typedef struct RpodlibTrackList RpodlibTrackList;
 #define RPODLIB_SORT_LOWEST_RATING        11
 
 /* -------------------------------------------------------------------------
+ * Play Counts merge source constants
+ *
+ * Return values from rpodlib_itunesdb_merge_playcounts_from_dir.
+ * ------------------------------------------------------------------------- */
+
+/** No Play Counts source was present, or the winning source was empty. */
+#define RPODLIB_PLAYCOUNTS_SOURCE_NONE          0
+/** Merged the binary "Play Counts" file. */
+#define RPODLIB_PLAYCOUNTS_SOURCE_PLAY_COUNTS   1
+/** Merged the Shuffle-specific "iTunesStats" file. */
+#define RPODLIB_PLAYCOUNTS_SOURCE_ITUNES_STATS  2
+/** Merged the XML "PlayCounts.plist" file. */
+#define RPODLIB_PLAYCOUNTS_SOURCE_PLIST         3
+/** NULL input, invalid path, I/O error, or parse error. */
+#define RPODLIB_PLAYCOUNTS_SOURCE_ERROR        -1
+
+/* -------------------------------------------------------------------------
  * Smart playlist helpers
  * ------------------------------------------------------------------------- */
 
@@ -346,6 +363,15 @@ int rpodlib_device_caps_is_iphone_family(int32_t generation,
 int32_t rpodlib_device_caps_shadow_db_version(int32_t generation,
                                               const RpodlibSysInfo *sysinfo);
 
+/**
+ * Return the checksum type as a libgpod ItdbChecksumType value.
+ *
+ * -1 = unknown, 0 = none, 1 = hash58, 2 = hash72, 3 = hashAB.  When sysinfo
+ * is non-NULL its DBVersion field takes precedence over generation fallback.
+ */
+int32_t rpodlib_device_caps_checksum_type(int32_t generation,
+                                          const RpodlibSysInfo *sysinfo);
+
 /* -------------------------------------------------------------------------
  * Generation-based device capability queries
  *
@@ -387,6 +413,15 @@ int rpodlib_generation_is_iphone_family(int32_t generation);
  * 0 = unknown, 1 = v1, 2 = v2.  Returns 0 for unknown generation values.
  */
 int32_t rpodlib_generation_shadow_db_version(int32_t generation);
+
+/**
+ * Return the generation fallback checksum type as a libgpod ItdbChecksumType
+ * value.
+ *
+ * -1 = unknown, 0 = none, 1 = hash58, 2 = hash72, 3 = hashAB.  Unknown
+ * generation values return 0, matching libgpod's no-device fallback.
+ */
+int32_t rpodlib_generation_checksum_type(int32_t generation);
 
 /* -------------------------------------------------------------------------
  * Path helpers
@@ -494,13 +529,90 @@ int32_t rpodlib_read_prefs_timezone(const char *prefs_path);
 RpodlibItunesDb *rpodlib_itunesdb_parse(const uint8_t *data, size_t len);
 
 /**
- * Free an RpodlibItunesDb handle created by rpodlib_itunesdb_parse.
+ * Create a new empty RpodlibItunesDb with sensible defaults.
+ *
+ * Mirrors itdb_new(): version 0x13, random id and pid, language 'en'
+ * (0x656e), platform 1 (macOS).  No tracks or playlists are added.
+ *
+ * Free the returned handle with rpodlib_itunesdb_free.
+ *
+ * @return  Opaque handle for the new database.
+ */
+RpodlibItunesDb *rpodlib_itunesdb_new(void);
+
+/**
+ * Free an RpodlibItunesDb handle created by rpodlib_itunesdb_parse or
+ * rpodlib_itunesdb_new.
  *
  * Passing NULL is a no-op.  Do not call this more than once on the same
  * pointer.  All RpodlibTrack and RpodlibPlaylist pointers obtained from
  * this database become invalid after this call.
  */
 void rpodlib_itunesdb_free(RpodlibItunesDb *db);
+
+/**
+ * Serialize db and write it to path (NUL-terminated).
+ *
+ * Mirrors itdb_write_file() from itdb_itunesdb.c.
+ *
+ * @param db    Handle produced by rpodlib_itunesdb_parse or rpodlib_itunesdb_new.
+ * @param path  Destination file path (NUL-terminated UTF-8).
+ * @return      1 on success, 0 on error (NULL db, NULL path, or I/O failure).
+ */
+int rpodlib_itunesdb_write_file(const RpodlibItunesDb *db, const char *path);
+
+/**
+ * Rename and remove post-write ancillary files under mountpoint.
+ *
+ * Mirrors itdb_rename_files() from itdb_itunesdb.c:
+ * - Renames "Play Counts" -> "Play Counts.bak"
+ * - Removes "OTGPlaylistInfo", "iTunesShuffle", "iTunesStats" if present.
+ *
+ * @param mountpoint  iPod mount point (NUL-terminated UTF-8).
+ * @return            1 on success, 0 on error.
+ */
+int rpodlib_rename_post_write_files(const char *mountpoint);
+
+/**
+ * Write an iPod Shuffle (iTunesSD) database file.
+ *
+ * Mirrors itdb_shuffle_write_file() from itdb_itunesdb.c.
+ *
+ * @param db            Database handle (read-only).
+ * @param path          Destination file path (NUL-terminated UTF-8).
+ * @param is_2g_shuffle Non-zero to use the old 24-bit Shuffle 2G format;
+ *                      zero for the newer bdhs/hths/hphs format.
+ * @return              1 on success, 0 on error.
+ */
+int rpodlib_itunesdb_write_itunessd_file(const RpodlibItunesDb *db,
+                                          const char *path,
+                                          int is_2g_shuffle);
+
+/**
+ * Write an iPod Shuffle (iTunesSD) database to the mountpoint stored in db.
+ *
+ * Mirrors itdb_shuffle_write() from itdb_itunesdb.c.
+ *
+ * @param db            Database handle (read-only); must have mountpoint set.
+ * @param is_2g_shuffle Non-zero for old 2G format, zero for new format.
+ * @return              1 on success, 0 on error.
+ */
+int rpodlib_itunesdb_write_shuffle_to_mountpoint(const RpodlibItunesDb *db,
+                                                  int is_2g_shuffle);
+
+/**
+ * Discover and merge an on-device Play Counts file into db.
+ *
+ * Mirrors playcounts_init() from itdb_itunesdb.c over an already-resolved
+ * iTunes directory.  Search priority is "Play Counts", then "iTunesStats",
+ * then "PlayCounts.plist"; path lookup uses libgpod-style case repair.
+ *
+ * @param db          Mutable database handle.
+ * @param itunes_dir  Directory containing iTunesDB ancillary files.
+ * @return            One of RPODLIB_PLAYCOUNTS_SOURCE_*.
+ */
+int32_t rpodlib_itunesdb_merge_playcounts_from_dir(RpodlibItunesDb *db,
+                                                   const char *itunes_dir);
 
 /* -------------------------------------------------------------------------
  * ItunesDb accessors
@@ -517,6 +629,33 @@ size_t rpodlib_itunesdb_track_count(const RpodlibItunesDb *db);
 size_t rpodlib_itunesdb_nontransferred_track_count(const RpodlibItunesDb *db);
 
 /**
+ * Remove the track with the given id from the database's track list.
+ *
+ * Mirrors itdb_track_unlink(): the track is removed from itdb->tracks but
+ * playlist membership is NOT updated — any playlists that referenced this
+ * track ID will contain dangling references after this call.  The caller is
+ * responsible for cleaning them up if needed.
+ *
+ * Returns 1 if the track was found and removed, 0 otherwise (including when
+ * db is NULL).
+ */
+int rpodlib_itunesdb_unlink_track(RpodlibItunesDb *db, uint32_t id);
+
+/**
+ * Finalize a copied media file and update the track with track_id.
+ *
+ * Mirrors itdb_cp_finalize() for an existing track.  The copied destination
+ * must exist below mountpoint.  On success the track's transferred flag,
+ * byte size, filetype marker, and iPod path are updated.
+ *
+ * Returns 1 on success, 0 on NULL input, missing track, or I/O failure.
+ */
+int rpodlib_itunesdb_track_finalize_copy(RpodlibItunesDb *db,
+                                         uint32_t track_id,
+                                         const char *mountpoint,
+                                         const char *dest_filename);
+
+/**
  * Return a borrowed pointer to the track at idx, or NULL if out of bounds.
  *
  * The returned pointer is valid until rpodlib_itunesdb_free is called.
@@ -530,6 +669,36 @@ const RpodlibTrack *rpodlib_itunesdb_track_at(const RpodlibItunesDb *db, size_t 
  * Mirrors itdb_track_by_id (O(n) linear scan).  Do NOT free the pointer.
  */
 const RpodlibTrack *rpodlib_itunesdb_track_by_id(const RpodlibItunesDb *db, uint32_t id);
+
+/**
+ * Choose a destination filename for copying a media file to an iPod mount.
+ *
+ * Mirrors itdb_cp_get_dest_filename(), except mountpoint is required because
+ * rpodlib does not currently store a mutable device mountpoint on ItunesDb.
+ * When track is non-NULL and its ipod_path already resolves below mountpoint,
+ * that existing path is returned.
+ *
+ * @param track       Optional borrowed track pointer, or NULL.
+ * @param mountpoint  iPod mount point (NUL-terminated UTF-8).
+ * @param filename    Source filename (NUL-terminated UTF-8).
+ * @return            Heap-allocated destination path, or NULL on error.
+ *                    Free with rpodlib_string_free.
+ */
+char *rpodlib_itunesdb_cp_get_dest_filename(const RpodlibTrack *track,
+                                            const char *mountpoint,
+                                            const char *filename);
+
+/**
+ * Copy a media file to its chosen iPod destination.
+ *
+ * Mirrors itdb_cp(): creates or truncates to_file, streams bytes from
+ * from_file, and removes to_file on any copy failure.
+ *
+ * @param from_file  Source file path (NUL-terminated UTF-8).
+ * @param to_file    Destination file path (NUL-terminated UTF-8).
+ * @return           1 on success, 0 on NULL input or I/O failure.
+ */
+int rpodlib_cp(const char *from_file, const char *to_file);
 
 /** Return the number of playlists in the database.  Returns 0 on NULL db. */
 size_t rpodlib_itunesdb_playlist_count(const RpodlibItunesDb *db);
@@ -606,6 +775,41 @@ size_t rpodlib_itunesdb_track_playlist_count(const RpodlibItunesDb *db, uint32_t
 int rpodlib_itunesdb_playlist_is_audiobooks(
     const RpodlibItunesDb *db,
     const RpodlibPlaylist *playlist);
+
+/**
+ * Set the master-playlist flag on the playlist with id.
+ *
+ * Returns 1 on success, 0 when no playlist with that ID exists or db is NULL.
+ * Mirrors itdb_playlist_set_mpl() applied via DB lookup.
+ */
+int rpodlib_itunesdb_set_playlist_mpl(RpodlibItunesDb *db, uint64_t id);
+
+/**
+ * Set the Podcasts-playlist flag on the playlist with id.
+ *
+ * Returns 1 on success, 0 when no playlist with that ID exists or db is NULL.
+ * Mirrors itdb_playlist_set_podcasts() applied via DB lookup.
+ */
+int rpodlib_itunesdb_set_playlist_podcasts(RpodlibItunesDb *db, uint64_t id);
+
+/**
+ * Remove the playlist with id from the database.
+ *
+ * Returns 1 when a playlist was removed, 0 when no playlist with that ID
+ * exists or db is NULL.  Mirrors both itdb_playlist_remove() and
+ * itdb_playlist_unlink() — in Rust ownership transfer unifies both C
+ * functions; the playlist is dropped after this call.
+ */
+int rpodlib_itunesdb_remove_playlist(RpodlibItunesDb *db, uint64_t id);
+
+/**
+ * Move the playlist with id to new_pos in the normal playlist list.
+ *
+ * Returns 1 on success, 0 when no playlist with that ID exists or db is NULL.
+ * Pass SIZE_MAX for new_pos to move to the end.
+ * Mirrors itdb_playlist_move() in itdb_playlist.c.
+ */
+int rpodlib_itunesdb_move_playlist(RpodlibItunesDb *db, uint64_t id, size_t new_pos);
 
 /* -------------------------------------------------------------------------
  * Sorted playlist tracks
@@ -695,6 +899,12 @@ uint32_t rpodlib_track_duration_ms(const RpodlibTrack *track);
 /** Return the cumulative play count. */
 uint32_t rpodlib_track_play_count(const RpodlibTrack *track);
 
+/** Return plays added by the most recent Play Counts merge. */
+uint32_t rpodlib_track_recent_play_count(const RpodlibTrack *track);
+
+/** Return skips added by the most recent Play Counts merge. */
+uint32_t rpodlib_track_recent_skip_count(const RpodlibTrack *track);
+
 /** Return the Unix timestamp (seconds) when the track was added. */
 int64_t rpodlib_track_time_added(const RpodlibTrack *track);
 
@@ -736,6 +946,20 @@ int rpodlib_playlist_is_master(const RpodlibPlaylist *playlist);
 int rpodlib_playlist_is_podcast(const RpodlibPlaylist *playlist);
 
 /**
+ * Return 1 if this is the master playlist (contains all tracks), 0 otherwise.
+ *
+ * Mirrors itdb_playlist_is_mpl().  Alias for rpodlib_playlist_is_master.
+ */
+int rpodlib_playlist_is_mpl(const RpodlibPlaylist *playlist);
+
+/**
+ * Return 1 if this is the special Podcasts playlist, 0 otherwise.
+ *
+ * Mirrors itdb_playlist_is_podcasts().  Alias for rpodlib_playlist_is_podcast.
+ */
+int rpodlib_playlist_is_podcasts(const RpodlibPlaylist *playlist);
+
+/**
  * Return the mhsd type-5 playlist subtype.
  *
  * Returns -1 when playlist is NULL or is not from the private type-5 list.
@@ -753,6 +977,82 @@ size_t rpodlib_playlist_track_count(const RpodlibPlaylist *playlist);
  * an absent entry.
  */
 uint32_t rpodlib_playlist_track_id_at(const RpodlibPlaylist *playlist, size_t idx);
+
+/* -------------------------------------------------------------------------
+ * Time conversion helpers
+ *
+ * Mirrors itdb_time_get_mac_time / itdb_time_mac_to_host / itdb_time_host_to_mac.
+ * Since libgpod 0.6 the "mac time" and "host time" representations are both
+ * plain Unix timestamps (seconds since 1970-01-01), so mac_to_host and
+ * host_to_mac are identity no-ops kept for API compatibility.
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Return the current time as a Unix timestamp (seconds since 1970-01-01).
+ *
+ * Mirrors itdb_time_get_mac_time().  Equivalent to time(NULL).
+ */
+int64_t rpodlib_time_get_mac_time(void);
+
+/**
+ * Convert a libgpod timestamp to a host timestamp.  Identity no-op.
+ *
+ * Mirrors itdb_time_mac_to_host() (deprecated in libgpod).
+ */
+int64_t rpodlib_time_mac_to_host(int64_t t);
+
+/**
+ * Convert a host timestamp to a libgpod timestamp.  Identity no-op.
+ *
+ * Mirrors itdb_time_host_to_mac() (deprecated in libgpod).
+ */
+int64_t rpodlib_time_host_to_mac(int64_t t);
+
+/* -------------------------------------------------------------------------
+ * ItunesDb mountpoint, music-directory count, and database duplication
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Set the host-filesystem mountpoint on db and reset the cached music-dir count.
+ *
+ * Mirrors itdb_set_mountpoint().  Passing NULL for mountpoint clears the path.
+ *
+ * @param db         Handle produced by rpodlib_itunesdb_parse or
+ *                   rpodlib_itunesdb_new.  NULL is a no-op.
+ * @param mountpoint NUL-terminated UTF-8 path, or NULL to clear.
+ */
+void rpodlib_itunesdb_set_mountpoint(RpodlibItunesDb *db, const char *mountpoint);
+
+/**
+ * Return the current mountpoint of db, or NULL when none is set.
+ *
+ * The returned string is a fresh copy; free with rpodlib_string_free.
+ * Mirrors itdb_get_mountpoint().
+ *
+ * @param db  Handle produced by rpodlib_itunesdb_parse or rpodlib_itunesdb_new.
+ * @return    Owned UTF-8 string (free with rpodlib_string_free), or NULL.
+ */
+char *rpodlib_itunesdb_get_mountpoint(const RpodlibItunesDb *db);
+
+/**
+ * Return the number of Fnn music directories under the iPod mountpoint.
+ *
+ * Mirrors itdb_musicdirs_number().  Returns 0 when db is NULL or no
+ * mountpoint is set.
+ */
+int32_t rpodlib_itunesdb_musicdirs_number(const RpodlibItunesDb *db);
+
+/**
+ * Return a deep clone of db as a new heap-allocated handle.
+ *
+ * Mirrors itdb_duplicate() (which is a stub returning NULL in the C library).
+ * Free the returned handle with rpodlib_itunesdb_free.  Returns NULL on NULL
+ * input.
+ *
+ * @param db  Handle to clone.  NULL returns NULL.
+ * @return    New independent handle, or NULL on failure.
+ */
+RpodlibItunesDb *rpodlib_itunesdb_duplicate(const RpodlibItunesDb *db);
 
 #ifdef __cplusplus
 }

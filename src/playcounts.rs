@@ -10,6 +10,7 @@
 
 use crate::{itunesdb::Track, plist::Value, Error, ErrorKind, Result};
 use std::collections::HashMap;
+use std::path::Path;
 
 /// Seconds between the Mac OS classic epoch (1904-01-01) and Unix epoch.
 const MAC_EPOCH_DIFF: i64 = 2_082_844_800;
@@ -37,6 +38,17 @@ pub struct PlayCount {
     pub rating: Option<u8>,
     pub skip_count: u32,
     pub last_skipped: i64,
+}
+
+/// Which on-device play-count file supplied the merged data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayCountsSource {
+    /// Binary `"Play Counts"` file (`mhdp`/`pdhm`).
+    PlayCounts,
+    /// Shuffle-specific binary `"iTunesStats"` file.
+    ItunesStats,
+    /// XML `"PlayCounts.plist"` file keyed by track DBID.
+    PlayCountsPlist,
 }
 
 // ---------------------------------------------------------------------------
@@ -348,6 +360,54 @@ pub fn merge_playcounts_by_dbid(tracks: &mut [Track], pmap: HashMap<u64, PlayCou
     }
 }
 
+/// Discover and merge the first usable play-count file in an iTunes directory.
+///
+/// Mirrors libgpod's `playcounts_init()` priority order:
+/// `"Play Counts"`, then `"iTunesStats"`, then `"PlayCounts.plist"`.  Path
+/// lookup uses libgpod-style case repair through [`crate::paths::resolve_path`].
+///
+/// If a higher-priority file exists but is too small to be meaningful, it is
+/// treated as an empty file and lower-priority fallbacks are not consulted,
+/// matching the C `if/else if` chain.
+pub fn merge_playcounts_from_dir(
+    tracks: &mut [Track],
+    itunes_dir: impl AsRef<Path>,
+) -> Result<Option<PlayCountsSource>> {
+    let itunes_dir = itunes_dir.as_ref();
+
+    if let Some(path) = crate::paths::resolve_path(itunes_dir, ["Play Counts"]) {
+        if std::fs::metadata(&path)?.len() < 0x60 {
+            return Ok(None);
+        }
+        let data = std::fs::read(path)?;
+        let playcounts = parse_play_counts(&data)?;
+        merge_playcounts(tracks, playcounts);
+        return Ok(Some(PlayCountsSource::PlayCounts));
+    }
+
+    if let Some(path) = crate::paths::resolve_path(itunes_dir, ["iTunesStats"]) {
+        if std::fs::metadata(&path)?.len() < 0x06 {
+            return Ok(None);
+        }
+        let data = std::fs::read(path)?;
+        let playcounts = parse_itunesstats(&data)?;
+        merge_playcounts(tracks, playcounts);
+        return Ok(Some(PlayCountsSource::ItunesStats));
+    }
+
+    if let Some(path) = crate::paths::resolve_path(itunes_dir, ["PlayCounts.plist"]) {
+        if std::fs::metadata(&path)?.len() == 0 {
+            return Ok(None);
+        }
+        let data = std::fs::read(path)?;
+        let playcounts = parse_playcounts_plist(&data)?;
+        merge_playcounts_by_dbid(tracks, playcounts);
+        return Ok(Some(PlayCountsSource::PlayCountsPlist));
+    }
+
+    Ok(None)
+}
+
 fn apply_playcount(track: &mut Track, pc: &PlayCount) {
     if let Some(r) = pc.rating {
         if track.rating != r {
@@ -380,6 +440,72 @@ fn apply_playcount(track: &mut Track, pc: &PlayCount) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new() -> Self {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "rpodlib-playcounts-{}-{unique}-{counter}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn build_play_counts(playcount: u32) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"mhdp");
+        data.extend_from_slice(&0x60u32.to_le_bytes());
+        data.extend_from_slice(&0x1cu32.to_le_bytes());
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.resize(0x60, 0);
+        data.extend_from_slice(&playcount.to_le_bytes());
+        data.extend_from_slice(&(MAC_EPOCH_DIFF as u32).to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data
+    }
+
+    fn build_itunesstats(playcount: u32) -> Vec<u8> {
+        let mut data = Vec::new();
+        data.extend_from_slice(&1u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&32u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&playcount.to_le_bytes());
+        data.extend_from_slice(&(MAC_EPOCH_DIFF as u32).to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&[0; 8]);
+        data
+    }
 
     #[test]
     fn parse_play_counts_rejects_bad_magic() {
@@ -467,6 +593,84 @@ mod tests {
         ];
         merge_playcounts_by_dbid(&mut tracks, map);
         assert_eq!(tracks[0].recent_playcount, 7);
+        assert_eq!(tracks[1].recent_playcount, 0);
+    }
+
+    #[test]
+    fn merge_playcounts_from_dir_prefers_play_counts_with_case_repair() {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join("play counts"), build_play_counts(2)).unwrap();
+        std::fs::write(dir.path().join("iTunesStats"), build_itunesstats(9)).unwrap();
+
+        let mut tracks = vec![Track {
+            id: 1,
+            play_count: 10,
+            ..Default::default()
+        }];
+
+        let source = merge_playcounts_from_dir(&mut tracks, dir.path()).unwrap();
+
+        assert_eq!(source, Some(PlayCountsSource::PlayCounts));
+        assert_eq!(tracks[0].play_count, 12);
+        assert_eq!(tracks[0].recent_playcount, 2);
+    }
+
+    #[test]
+    fn merge_playcounts_from_dir_tiny_play_counts_blocks_fallback() {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join("Play Counts"), b"tiny").unwrap();
+        std::fs::write(dir.path().join("iTunesStats"), build_itunesstats(9)).unwrap();
+
+        let mut tracks = vec![Track {
+            id: 1,
+            play_count: 10,
+            ..Default::default()
+        }];
+
+        let source = merge_playcounts_from_dir(&mut tracks, dir.path()).unwrap();
+
+        assert_eq!(source, None);
+        assert_eq!(tracks[0].play_count, 10);
+        assert_eq!(tracks[0].recent_playcount, 0);
+    }
+
+    #[test]
+    fn merge_playcounts_from_dir_uses_plist_by_dbid() {
+        let dir = TempDir::new();
+        let plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>tracks</key>
+  <array>
+    <dict>
+      <key>persistentID</key><integer>85</integer>
+      <key>playCount</key><integer>4</integer>
+      <key>bookmarkTimeInMS</key><integer>1234</integer>
+    </dict>
+  </array>
+</dict>
+</plist>
+"#;
+        std::fs::write(dir.path().join("PlayCounts.plist"), plist).unwrap();
+
+        let mut tracks = vec![
+            Track {
+                id: 1,
+                dbid: 85,
+                ..Default::default()
+            },
+            Track {
+                id: 2,
+                dbid: 99,
+                ..Default::default()
+            },
+        ];
+
+        let source = merge_playcounts_from_dir(&mut tracks, dir.path()).unwrap();
+
+        assert_eq!(source, Some(PlayCountsSource::PlayCountsPlist));
+        assert_eq!(tracks[0].recent_playcount, 4);
+        assert_eq!(tracks[0].bookmark_time_ms, 1234);
         assert_eq!(tracks[1].recent_playcount, 0);
     }
 }

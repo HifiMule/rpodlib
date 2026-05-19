@@ -1,13 +1,17 @@
-//! Read-only iTunesDB binary parser.
+//! iTunesDB binary parser and serializer.
 //!
 //! Ports the read path from `gtkpod-libgpod/src/itdb_itunesdb.c`.
 //! Handles the `mhbd` → `mhsd` → `mhlt`/`mhlp` → `mhit`/`mhyp`/`mhip` chain.
 //!
-//! Out of scope: write path, artwork thumbnails, hash72.
+//! Out of scope: artwork thumbnails, hash58/hash72/hashAB checksum generation.
 
-use crate::paths::{filename_ipod_to_fs, resolve_path};
+use crate::paths::{
+    filename_fs_to_ipod, filename_ipod_to_fs, get_itunes_dir, get_itunesdb_path, get_music_dir,
+    musicdirs_number_by_mountpoint, resolve_path,
+};
 use crate::{chapterdata::ChapterData, Error, ErrorKind, Result};
 use std::cmp::Reverse;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Seconds between the Mac OS classic epoch (1904-01-01) and Unix epoch.
@@ -19,8 +23,30 @@ fn mac_to_unix(t: u32) -> i64 {
     t as i64 - MAC_EPOCH_DIFF
 }
 
+fn unix_to_mac(t: i64) -> u32 {
+    (t + MAC_EPOCH_DIFF) as u32
+}
+
 fn itunes_err(msg: impl Into<String>) -> Error {
     Error::parse(ErrorKind::ItunesDb, msg)
+}
+
+/// Convert an iTunesDB filetype string to the iTunesSD filetype code.
+///
+/// Mirrors `convert_filetype()` in `itdb_itunesdb.c`.
+/// Returns `0x01` (MP3/default), `0x02` (AAC/MP4/M4A), or `0x04` (WAV).
+fn itunessd_filetype_code(filetype: Option<&str>) -> u32 {
+    let ft = filetype.unwrap_or("");
+    if ["AAC", "MP4", "M4A", "aac", "mp4", "m4a"]
+        .iter()
+        .any(|s| ft.contains(s))
+    {
+        0x02
+    } else if ft.contains("WAV") || ft.contains("wav") {
+        0x04
+    } else {
+        0x01
+    }
 }
 
 // MHOD type IDs — matches the `MHOD_ID` enum in itdb_itunesdb.c.
@@ -184,6 +210,74 @@ impl<'a> Reader<'a> {
 }
 
 // ---------------------------------------------------------------------------
+// Binary writer
+// ---------------------------------------------------------------------------
+
+struct Writer {
+    buf: Vec<u8>,
+}
+
+impl Writer {
+    fn new() -> Self {
+        Writer { buf: Vec::new() }
+    }
+    fn pos(&self) -> usize {
+        self.buf.len()
+    }
+    fn put_u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+    fn put_u16_le(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn put_u32_le(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn put_u32_be(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+    fn put_i32_le(&mut self, v: i32) {
+        self.put_u32_le(v as u32);
+    }
+    fn put_u64_le(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn put_u64_be(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+    fn put_i64_be(&mut self, v: i64) {
+        self.put_u64_be(v as u64);
+    }
+    fn put_f32_le(&mut self, v: f32) {
+        self.put_u32_le(v.to_bits());
+    }
+    fn put_zeros(&mut self, n: usize) {
+        self.buf.extend(std::iter::repeat_n(0u8, n));
+    }
+    fn put_bytes(&mut self, b: &[u8]) {
+        self.buf.extend_from_slice(b);
+    }
+    fn put_header(&mut self, tag: &[u8; 4]) {
+        self.buf.extend_from_slice(tag);
+    }
+    fn put_u16_be(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_be_bytes());
+    }
+    fn put_u24_be(&mut self, v: u32) {
+        self.buf.push(((v >> 16) & 0xff) as u8);
+        self.buf.push(((v >> 8) & 0xff) as u8);
+        self.buf.push((v & 0xff) as u8);
+    }
+    /// Seek-back fill: write v at a previously-reserved position.
+    fn fill_u32_le_at(&mut self, pos: usize, v: u32) {
+        self.buf[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    fn fill_u32_be_at(&mut self, pos: usize, v: u32) {
+        self.buf[pos..pos + 4].copy_from_slice(&v.to_be_bytes());
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Public types
 // ---------------------------------------------------------------------------
 
@@ -224,6 +318,14 @@ pub struct Track {
     pub sort_album_artist: Option<String>,
     pub sort_composer: Option<String>,
     pub sort_tvshow: Option<String>,
+
+    // Format type fields (from mhit fixed header bytes 28-29).
+    /// VBR flag for MP3: 0x01 = VBR, 0x00 = CBR. Stored at mhit offset 0x1C.
+    pub type1: u8,
+    /// Format flag: 0x01 = MP3, 0x00 = AAC. Stored at mhit offset 0x1D.
+    pub type2: u8,
+    /// Low 16 bits of packed sample rate field (mhit offset 0x3C bits [15:0]).
+    pub sample_rate_low: u16,
 
     // Numeric fields (from the fixed-size mhit header).
     /// File size in bytes.
@@ -367,6 +469,13 @@ impl SplMatch {
             SplMatch::Or
         }
     }
+
+    fn as_u32(self) -> u32 {
+        match self {
+            SplMatch::And => 0,
+            SplMatch::Or => 1,
+        }
+    }
 }
 
 /// Unit used when a smart playlist limits the number of tracks.
@@ -389,6 +498,17 @@ impl LimitType {
             0x04 => Self::Hours,
             0x05 => Self::Gb,
             _ => Self::Unknown(v),
+        }
+    }
+
+    fn as_u8(self) -> u8 {
+        match self {
+            Self::Minutes => 0x01,
+            Self::Mb => 0x02,
+            Self::Songs => 0x03,
+            Self::Hours => 0x04,
+            Self::Gb => 0x05,
+            Self::Unknown(v) => v,
         }
     }
 }
@@ -433,6 +553,25 @@ impl LimitSort {
             0x17 => Self::HighestRating,
             0x80000017 => Self::LowestRating,
             _ => Self::Unknown(v),
+        }
+    }
+
+    fn as_u32(self) -> u32 {
+        match self {
+            Self::Random => 0x02,
+            Self::SongName => 0x03,
+            Self::Album => 0x04,
+            Self::Artist => 0x05,
+            Self::Genre => 0x07,
+            Self::MostRecentlyAdded => 0x10,
+            Self::LeastRecentlyAdded => 0x80000010,
+            Self::MostOftenPlayed => 0x14,
+            Self::LeastOftenPlayed => 0x80000014,
+            Self::MostRecentlyPlayed => 0x15,
+            Self::LeastRecentlyPlayed => 0x80000015,
+            Self::HighestRating => 0x17,
+            Self::LowestRating => 0x80000017,
+            Self::Unknown(v) => v,
         }
     }
 }
@@ -659,6 +798,11 @@ const DATE_IDENTIFIER: u64 = 0x2dae_2dae_2dae_2dae;
 ///
 /// Matches `ITDB_MEDIATYPE_AUDIOBOOK` in `itdb.h`.
 pub const MEDIA_TYPE_AUDIOBOOK: u32 = 1 << 3;
+
+/// Track media-type bit for podcast tracks.
+///
+/// Matches `ITDB_MEDIATYPE_PODCAST` in `itdb.h`.
+pub const MEDIA_TYPE_PODCAST: u32 = 1 << 2;
 
 impl SplRule {
     /// Create libgpod's default new smart-playlist rule:
@@ -1103,12 +1247,32 @@ impl SortOrder {
 }
 
 /// Parsed contents of one iTunesDB binary file.
-#[derive(Debug)]
+#[derive(Debug, Default, Clone)]
 pub struct ItunesDb {
     pub version: u32,
     pub id: u64,
     /// Timezone offset in seconds from UTC.
     pub tz_offset: i32,
+    /// Library persistent ID (from mhbd offset `0x48`).
+    ///
+    /// Mirrors `Itdb_iTunesDB_Private::pid`.  Set to a random value by
+    /// [`ItunesDb::new`] and written back by the (future) write path.
+    pub pid: u64,
+    /// Language code (from mhbd offset `0x46`), e.g. `0x656e` = `en`.
+    ///
+    /// Mirrors `Itdb_iTunesDB_Private::lang`.
+    pub lang: u16,
+    /// OS type (from mhbd offset `0x20`): `1` = macOS, `2` = Windows.
+    ///
+    /// Mirrors `Itdb_iTunesDB_Private::platform`.
+    pub platform: u16,
+    /// Genius CUID string parsed from `mhsd` type 9, if present.
+    ///
+    /// Mirrors `Itdb_iTunesDB_Private::genius_cuid`.
+    pub genius_cuid: Option<String>,
+    /// Unknown 64-bit ID at mhbd offset 0x24. Written into both the mhbd header
+    /// and each mhit record at offset 0x128. Mirrors `Itdb_iTunesDB_Private::id_0x24`.
+    pub id_0x24: u64,
     pub tracks: Vec<Track>,
     pub playlists: Vec<Playlist>,
     /// Smart/system playlists from `mhsd` type 5.
@@ -1116,9 +1280,45 @@ pub struct ItunesDb {
     /// Mirrors libgpod's private `mhsd5_playlists` list and is intentionally
     /// not counted by [`ItunesDb::playlists_number`].
     pub mhsd5_playlists: Vec<Playlist>,
+    /// Host filesystem path of the mounted iPod.
+    ///
+    /// Mirrors `Itdb_Device::mountpoint` (accessed via `itdb_get_mountpoint` /
+    /// `itdb_set_mountpoint` in libgpod).  Setting this via
+    /// [`set_mountpoint`][Self::set_mountpoint] also resets the cached music
+    /// directory count.
+    pub mountpoint: Option<PathBuf>,
 }
 
 impl ItunesDb {
+    /// Create a new empty database with sensible defaults.
+    ///
+    /// Mirrors `itdb_new()` in `itdb_itunesdb.c`: version `0x13`, random `id`
+    /// and `pid`, language `0x656e` (`en`), platform `1` (macOS).  No tracks,
+    /// playlists, or mhsd5 playlists are added; callers must build those via
+    /// [`add_track`][Self::add_track] and [`add_playlist`][Self::add_playlist].
+    pub fn new() -> Self {
+        let empty = std::collections::HashSet::new();
+        let id = unique_id(&empty);
+        // Ensure pid != id by seeding the exclusion set with id.
+        let mut taken = std::collections::HashSet::new();
+        taken.insert(id);
+        let pid = unique_id(&taken);
+        ItunesDb {
+            version: 0x13,
+            id,
+            tz_offset: 0,
+            pid,
+            lang: 0x656e,
+            platform: 1,
+            genius_cuid: None,
+            id_0x24: 0,
+            tracks: Vec::new(),
+            playlists: Vec::new(),
+            mhsd5_playlists: Vec::new(),
+            mountpoint: None,
+        }
+    }
+
     /// Count tracks in the database.
     ///
     /// Mirrors `itdb_tracks_number()` in `itdb_itunesdb.c`.
@@ -1170,6 +1370,1071 @@ impl ItunesDb {
     pub fn parse_file(path: &Path) -> Result<Self> {
         let data = std::fs::read(path)?;
         Self::parse(&data)
+    }
+
+    /// Parse an iTunesDB (or iTunesCDB) from a mounted iPod filesystem.
+    ///
+    /// Mirrors `itdb_parse()` from `itdb_itunesdb.c`.  Searches the mountpoint
+    /// for `iTunesCDB` first (compressed database), then `iTunesDB`.  The
+    /// `mountpoint` field of the returned database is set to `mountpoint`.
+    ///
+    /// Artwork parsing (`ipod_parse_artwork_db`) is out of scope.
+    pub fn parse_from_mountpoint(mountpoint: impl AsRef<Path>) -> Result<Self> {
+        let mountpoint = mountpoint.as_ref();
+        let db_path = get_itunesdb_path(mountpoint).ok_or_else(|| {
+            itunes_err(format!(
+                "Couldn't find an iPod database on '{}'",
+                mountpoint.display()
+            ))
+        })?;
+        let mut itdb = Self::parse_file(&db_path)?;
+        itdb.mountpoint = Some(mountpoint.to_owned());
+        Ok(itdb)
+    }
+
+    /// Serialize this database to a valid little-endian iTunesDB binary.
+    ///
+    /// The output is suitable for round-tripping through [`ItunesDb::parse`].
+    /// Mirrors `itdb_write_file_internal` from `itdb_itunesdb.c`.
+    ///
+    /// Hash72/hashAB checksums and zlib compression are NOT written; callers
+    /// that need those must layer them on top of the returned bytes.
+    pub fn serialize(&self) -> crate::Result<Vec<u8>> {
+        use std::collections::HashMap;
+
+        // ----------------------------------------------------------------
+        // Media-type constants for EPUB/PDF detection.
+        // ----------------------------------------------------------------
+        const ITDB_MEDIATYPE_EPUB_BOOK: u32 = 0x0000_4000;
+        const ITDB_MEDIATYPE_PDF_BOOK: u32 = 0x0000_8000;
+
+        // ----------------------------------------------------------------
+        // Step 1: Compute write-time state (mirrors prepare_itdb_for_write).
+        // ----------------------------------------------------------------
+
+        // Reassign sequential track IDs (1-based) without mutating self.
+        // new_ids[i] = new ID for self.tracks[i].
+        let new_ids: Vec<u32> = (0..self.tracks.len()).map(|i| (i + 1) as u32).collect();
+
+        // Build a map from old track ID → new track ID for playlist lookup.
+        let old_to_new: HashMap<u32, u32> = self
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.id, new_ids[i]))
+            .collect();
+
+        // Album grouping: key = (tvshow, album, album_artist_key, artist_key)
+        // where album_artist_key = album_artist if both tracks have it, else artist.
+        #[derive(PartialEq, Eq, Hash, Clone)]
+        struct AlbumKey {
+            tvshow: String,
+            album: String,
+            album_artist: String,
+        }
+        fn make_album_key(t: &Track) -> AlbumKey {
+            AlbumKey {
+                tvshow: t.tvshow.clone().unwrap_or_default(),
+                album: t.album.clone().unwrap_or_default(),
+                album_artist: t
+                    .album_artist
+                    .clone()
+                    .unwrap_or_else(|| t.artist.clone().unwrap_or_default()),
+            }
+        }
+        fn make_artist_key(t: &Track) -> String {
+            t.artist.clone().unwrap_or_default()
+        }
+        fn make_composer_key(t: &Track) -> String {
+            t.composer.clone().unwrap_or_default()
+        }
+
+        // Assign album_id per track.
+        let mut album_map: HashMap<AlbumKey, u32> = HashMap::new();
+        let mut next_album_id: u32 = 1;
+        let album_ids: Vec<u32> = self
+            .tracks
+            .iter()
+            .map(|t| {
+                let key = make_album_key(t);
+                *album_map.entry(key).or_insert_with(|| {
+                    let id = next_album_id;
+                    next_album_id += 1;
+                    id
+                })
+            })
+            .collect();
+
+        // Assign artist_id per track.
+        let mut artist_map: HashMap<String, u32> = HashMap::new();
+        let mut next_artist_id: u32 = 1;
+        let artist_ids: Vec<u32> = self
+            .tracks
+            .iter()
+            .map(|t| {
+                let key = make_artist_key(t);
+                *artist_map.entry(key).or_insert_with(|| {
+                    let id = next_artist_id;
+                    next_artist_id += 1;
+                    id
+                })
+            })
+            .collect();
+
+        // Assign composer_id per track.
+        let mut composer_map: HashMap<String, u32> = HashMap::new();
+        let mut next_composer_id: u32 = 1;
+        let composer_ids: Vec<u32> = self
+            .tracks
+            .iter()
+            .map(|t| {
+                let key = make_composer_key(t);
+                *composer_map.entry(key).or_insert_with(|| {
+                    let id = next_composer_id;
+                    next_composer_id += 1;
+                    id
+                })
+            })
+            .collect();
+
+        // How many unique albums and artists?
+        let num_albums = next_album_id - 1;
+        let num_artists = next_artist_id - 1;
+
+        // ----------------------------------------------------------------
+        // Step 2: Determine mhsd count.
+        // ----------------------------------------------------------------
+        let mhsd_count: u32 = if self.genius_cuid.is_some() { 9 } else { 8 };
+
+        // ----------------------------------------------------------------
+        // Step 3: Write.
+        // ----------------------------------------------------------------
+        let mut w = Writer::new();
+
+        // ---- mhbd header (244 bytes = 0xF4) ----
+        let mhbd_start = w.pos(); // = 0
+        w.put_header(b"mhbd"); // +0x00
+        w.put_u32_le(244); // +0x04 header_size
+        let mhbd_total_pos = w.pos();
+        w.put_u32_le(0xFFFF_FFFF); // +0x08 total_size (fill later)
+        w.put_u32_le(1); // +0x0C children_type
+        w.put_u32_le(0x30); // +0x10 version (hardcoded)
+        w.put_u32_le(mhsd_count); // +0x14 mhsd count
+        w.put_u64_le(self.id); // +0x18 id
+        w.put_u16_le(self.platform); // +0x20 platform
+        w.put_zeros(2); // +0x22
+        w.put_u64_le(self.id_0x24); // +0x24 id_0x24
+        w.put_zeros(4); // +0x2C
+                        // hashing scheme (u16) + 10 zero u16s at 0x30-0x44
+        w.put_zeros(2 + 10 * 2); // +0x30: 22 bytes = 0x16
+        w.put_u16_le(self.lang); // +0x46 lang
+        w.put_u64_le(self.pid); // +0x48 pid
+        w.put_zeros(8); // +0x50 8 zero bytes
+        w.put_zeros(20); // +0x58 hash58 area (20 bytes)
+                         // Now at 0x6C
+        w.put_i32_le(self.tz_offset); // +0x6C tz_offset
+        w.put_zeros(4); // +0x70 checksum type=0 (4 bytes)
+        w.put_zeros(46); // +0x74 46 more bytes
+                         // Now at 0x70 + 4 + 46 = 0xA0? Let's count:
+                         // After mhbd magic (4) + hdr_size(4) + total(4) + children_type(4) = 16 (0x10)
+                         // version(4) + mhsd_count(4) = 8 → at 0x18
+                         // id(8) → at 0x20
+                         // platform(2) → at 0x22
+                         // zeros(2) → at 0x24
+                         // id_0x24(8) → at 0x2C
+                         // zeros(4) → at 0x30
+                         // hashing(2) + 10*u16(20) = 22 → at 0x46
+                         // lang(2) → at 0x48
+                         // pid(8) → at 0x50
+                         // zeros(8) → at 0x58
+                         // zeros(20) → at 0x6C
+                         // tz_offset(4) → at 0x70
+                         // zeros(4) → at 0x74
+                         // zeros(46) → at 0xA2
+                         // We need to reach exactly 244 = 0xF4 bytes total.
+                         // Currently at 0xA2. Need 0xF4 - 0xA2 = 0x52 = 82 more zeros.
+        w.put_zeros(82); // padding to reach 0xF4
+        debug_assert_eq!(w.pos(), mhbd_start + 244);
+
+        // ---- mhsd type 1 (track list) ----
+        let mhsd1_start = w.pos();
+        w.put_header(b"mhsd");
+        w.put_u32_le(40); // hdr_size = 0x28
+        let mhsd1_total_pos = w.pos();
+        w.put_u32_le(0xFFFF_FFFF); // total (fill later)
+        w.put_u32_le(1); // type = 1
+        w.put_zeros(24); // padding to 40 bytes total mhsd header
+                         // mhlt header (92 bytes = 0x5C total)
+                         // Layout: "mhlt"(4) + hdr_size(4) + track_count(4) + zeros(80) = 92 bytes
+                         // NOTE: mhlt has NO total_size field — the count is directly at offset 8.
+        w.put_header(b"mhlt");
+        w.put_u32_le(92); // hdr_size = 0x5C
+        w.put_u32_le(self.tracks.len() as u32); // track_count at offset +8
+        w.put_zeros(80); // padding: 4+4+4+80 = 92 bytes
+
+        // Write each mhit + string MHODs.
+        for (track_idx, track) in self.tracks.iter().enumerate() {
+            let mhit_start = w.pos();
+            let new_id = new_ids[track_idx];
+            let album_id = album_ids[track_idx];
+            let artist_id = artist_ids[track_idx];
+            let composer_id = composer_ids[track_idx];
+
+            // mhit fixed header (0x248 = 584 bytes).
+            w.put_header(b"mhit"); // +0x00
+            w.put_u32_le(0x248); // +0x04 header_size
+            let mhit_total_pos = w.pos();
+            w.put_u32_le(0xFFFF_FFFF); // +0x08 total_size (fill later)
+            let mhit_mhod_count_pos = w.pos();
+            w.put_u32_le(0xFFFF_FFFF); // +0x0C mhod_count (fill later)
+            w.put_u32_le(new_id); // +0x10 new id
+            w.put_u32_le(track.visible as u32); // +0x14 visible
+            w.put_u32_le(track.filetype_marker); // +0x18 filetype_marker
+            w.put_u8(track.type1); // +0x1C type1
+            w.put_u8(track.type2); // +0x1D type2
+            w.put_u8(track.compilation as u8); // +0x1E compilation
+            w.put_u8(track.rating); // +0x1F rating
+            w.put_u32_le(unix_to_mac(track.time_modified)); // +0x20
+            w.put_u32_le(track.size); // +0x24
+            w.put_u32_le(track.duration_ms); // +0x28
+            w.put_u32_le(track.track_number); // +0x2C
+            w.put_u32_le(track.track_count); // +0x30
+            w.put_u32_le(track.year); // +0x34
+            w.put_u32_le(track.bitrate); // +0x38
+                                         // +0x3C: sample_rate packed: (sample_rate << 16) | sample_rate_low
+            let sr_packed = ((track.sample_rate as u32) << 16) | (track.sample_rate_low as u32);
+            w.put_u32_le(sr_packed); // +0x3C
+            w.put_i32_le(track.volume); // +0x40
+            w.put_u32_le(track.start_time_ms); // +0x44
+            w.put_u32_le(track.stop_time_ms); // +0x48
+            w.put_u32_le(track.sound_check); // +0x4C
+            w.put_u32_le(track.play_count); // +0x50
+            w.put_u32_le(track.play_count2); // +0x54
+            w.put_u32_le(unix_to_mac(track.time_played)); // +0x58
+            w.put_u32_le(track.disc_number); // +0x5C
+            w.put_u32_le(track.disc_count); // +0x60
+            w.put_u32_le(track.drm_user_id); // +0x64
+            w.put_u32_le(unix_to_mac(track.time_added)); // +0x68
+            w.put_u32_le(track.bookmark_time_ms); // +0x6C
+            w.put_u64_le(track.dbid); // +0x70
+                                      // +0x78: checked: 0=checked, 1=unchecked (inverted)
+            w.put_u8(if track.checked { 0 } else { 1 }); // +0x78
+            w.put_u8(track.app_rating); // +0x79
+            w.put_u16_le(track.bpm); // +0x7A
+            w.put_u16_le(track.artwork_count); // +0x7C
+            w.put_u16_le(track.unk126); // +0x7E
+            w.put_u32_le(track.artwork_size); // +0x80
+            w.put_u32_le(0); // +0x84 unk132
+            w.put_f32_le(track.sample_rate2); // +0x88
+            w.put_u32_le(unix_to_mac(track.time_released)); // +0x8C
+            w.put_u16_le(track.unk144); // +0x90
+            w.put_u16_le(track.explicit_flag); // +0x92
+            w.put_u32_le(0); // +0x94 unk148
+            w.put_u32_le(0); // +0x98 unk152
+            w.put_u32_le(track.skip_count); // +0x9C
+            w.put_u32_le(unix_to_mac(track.last_skipped)); // +0xA0
+            w.put_u8(track.has_artwork); // +0xA4
+            w.put_u8(track.skip_when_shuffling as u8); // +0xA5
+            w.put_u8(track.remember_playback_position as u8); // +0xA6
+            w.put_u8(0); // +0xA7 flag4
+            w.put_u64_le(track.dbid2); // +0xA8
+            w.put_u8(track.lyrics_flag as u8); // +0xB0
+            w.put_u8(track.is_movie as u8); // +0xB1
+            w.put_u8(track.mark_unplayed as u8); // +0xB2
+            w.put_u8(0); // +0xB3 unk179
+            w.put_u32_le(0); // +0xB4 unk180
+            w.put_u32_le(track.pregap); // +0xB8
+            w.put_u64_le(track.samplecount); // +0xBC
+            w.put_u32_le(0); // +0xC4 unk196
+            w.put_u32_le(track.postgap); // +0xC8
+            w.put_u32_le(0); // +0xCC unk204
+            w.put_u32_le(track.media_type); // +0xD0
+            w.put_u32_le(track.season_number); // +0xD4
+            w.put_u32_le(track.episode_number); // +0xD8
+            w.put_u32_le(0); // +0xDC unk220
+            w.put_u32_le(0); // +0xE0 unk224
+            w.put_u32_le(0); // +0xE4 unk228
+            w.put_u32_le(0); // +0xE8 unk232
+            w.put_u32_le(0); // +0xEC unk236
+            w.put_u32_le(0); // +0xF0 unk240
+            w.put_u32_le(0); // +0xF4 unk244
+            w.put_u32_le(track.gapless_data); // +0xF8
+            w.put_u32_le(0); // +0xFC unk252
+            w.put_u16_le(track.gapless_track_flag); // +0x100
+            w.put_u16_le(track.gapless_album_flag); // +0x102
+                                                    // +0x104: 7 × u32 = 28 zero bytes
+            w.put_zeros(28); // +0x104
+                             // Now at +0x120
+            w.put_u32_le(album_id); // +0x120
+            w.put_u64_le(self.id_0x24); // +0x124
+            w.put_u32_le(track.size); // +0x12C
+            w.put_u32_le(0); // +0x130
+                             // +0x134: 0x808080808080LL as LE u64 = bytes [80,80,80,80,80,80,00,00]
+            w.put_u64_le(0x0000_8080_8080_8080u64); // +0x134
+            w.put_u32_le(0); // +0x13C
+            w.put_u32_le(0); // +0x140
+            w.put_u32_le(0); // +0x144
+                             // +0x148: epub/pdf flag
+            let epub_pdf = if (track.media_type & ITDB_MEDIATYPE_EPUB_BOOK) != 0
+                || (track.media_type & ITDB_MEDIATYPE_PDF_BOOK) != 0
+            {
+                0x0001_0001u32
+            } else {
+                0u32
+            };
+            w.put_u32_le(epub_pdf); // +0x148
+                                    // +0x14C: 5 × u32 = 20 zero bytes
+            w.put_zeros(20); // +0x14C
+                             // Now at +0x160
+            w.put_u32_le(track.mhii_link); // +0x160
+            w.put_u32_le(0); // +0x164
+            w.put_u32_le(1); // +0x168
+            w.put_u32_le(0); // +0x16C
+                             // +0x170: 28 × u32 = 112 zero bytes
+            w.put_zeros(112); // +0x170
+                              // Now at +0x1E0
+            w.put_u32_le(artist_id); // +0x1E0
+                                     // +0x1E4: 4 × u32 = 16 zero bytes
+            w.put_zeros(16); // +0x1E4
+                             // Now at +0x1F4
+            w.put_u32_le(composer_id); // +0x1F4
+                                       // +0x1F8: 20 × u32 = 80 zero bytes, padding to 0x248
+            w.put_zeros(80); // +0x1F8
+            debug_assert_eq!(w.pos() - mhit_start, 0x248);
+
+            // Write string MHODs.
+            let mhod_fields: &[(u32, Option<&str>)] = &[
+                (MHOD_TITLE, track.title.as_deref()),
+                (MHOD_PATH, track.ipod_path.as_deref()),
+                (MHOD_ALBUM, track.album.as_deref()),
+                (MHOD_ARTIST, track.artist.as_deref()),
+                (MHOD_GENRE, track.genre.as_deref()),
+                (MHOD_FILETYPE, track.filetype.as_deref()),
+                (MHOD_COMMENT, track.comment.as_deref()),
+                (MHOD_CATEGORY, track.category.as_deref()),
+                (MHOD_COMPOSER, track.composer.as_deref()),
+                (MHOD_GROUPING, track.grouping.as_deref()),
+                (MHOD_DESCRIPTION, track.description.as_deref()),
+                (MHOD_PODCASTURL, track.podcasturl.as_deref()),
+                (MHOD_PODCASTRSS, track.podcastrss.as_deref()),
+                (MHOD_SUBTITLE, track.subtitle.as_deref()),
+                (MHOD_TVSHOW, track.tvshow.as_deref()),
+                (MHOD_TVEPISODE, track.tvepisode.as_deref()),
+                (MHOD_TVNETWORK, track.tvnetwork.as_deref()),
+                (MHOD_ALBUMARTIST, track.album_artist.as_deref()),
+                (MHOD_SORT_ARTIST, track.sort_artist.as_deref()),
+                (MHOD_KEYWORDS, track.keywords.as_deref()),
+                (MHOD_SORT_TITLE, track.sort_title.as_deref()),
+                (MHOD_SORT_ALBUM, track.sort_album.as_deref()),
+                (MHOD_SORT_ALBUMARTIST, track.sort_album_artist.as_deref()),
+                (MHOD_SORT_COMPOSER, track.sort_composer.as_deref()),
+                (MHOD_SORT_TVSHOW, track.sort_tvshow.as_deref()),
+            ];
+            let mut mhod_count = 0u32;
+            for &(mhod_type, opt_str) in mhod_fields {
+                if let Some(s) = opt_str {
+                    write_string_mhod(&mut w, mhod_type, s);
+                    mhod_count += 1;
+                }
+            }
+
+            // Write MHOD type 17 (chapter data) if present.
+            if let Some(cd) = track.chapterdata.as_ref().filter(|cd| !cd.is_empty()) {
+                write_mhod_chapterdata(&mut w, cd);
+                mhod_count += 1;
+            }
+
+            // Fill in mhit total_size and mhod_count.
+            let mhit_total = (w.pos() - mhit_start) as u32;
+            w.fill_u32_le_at(mhit_total_pos, mhit_total);
+            w.fill_u32_le_at(mhit_mhod_count_pos, mhod_count);
+        }
+
+        // Fill mhsd1 total.
+        let mhsd1_total = (w.pos() - mhsd1_start) as u32;
+        w.fill_u32_le_at(mhsd1_total_pos, mhsd1_total);
+
+        // ---- mhsd type 3 (all playlists — podcast-aware section that the parser prefers) ----
+        // The Rust parser uses mhsd type 3 over type 2 when both are present.
+        // To ensure round-trip fidelity, write ALL playlists here.
+        {
+            let all_playlists: Vec<&Playlist> = self.playlists.iter().collect();
+            write_playlist_mhsd(&mut w, 3, &all_playlists, &old_to_new, self.tz_offset);
+        }
+
+        // ---- mhsd type 2 (empty stub — kept for format compatibility) ----
+        {
+            let empty: Vec<&Playlist> = Vec::new();
+            write_playlist_mhsd(&mut w, 2, &empty, &old_to_new, self.tz_offset);
+        }
+
+        // ---- mhsd type 5 (mhsd5_playlists) ----
+        {
+            let pl5: Vec<&Playlist> = self.mhsd5_playlists.iter().collect();
+            write_playlist_mhsd(&mut w, 5, &pl5, &old_to_new, self.tz_offset);
+        }
+
+        // ---- mhsd type 4 (album index) ----
+        {
+            let mhsd4_start = w.pos();
+            w.put_header(b"mhsd");
+            w.put_u32_le(40);
+            let mhsd4_total_pos = w.pos();
+            w.put_u32_le(0xFFFF_FFFF);
+            w.put_u32_le(4);
+            w.put_zeros(24);
+
+            // mhla
+            let mhla_start = w.pos();
+            w.put_header(b"mhla");
+            w.put_u32_le(92);
+            let mhla_total_pos = w.pos();
+            w.put_u32_le(0xFFFF_FFFF);
+            w.put_u32_le(num_albums);
+            w.put_zeros(80);
+
+            for album_id in 1..=num_albums {
+                // mhia: 40 bytes
+                w.put_header(b"mhia");
+                w.put_u32_le(40);
+                w.put_u32_le(40); // total = hdr_size (no children)
+                w.put_u32_le(0); // unk8
+                w.put_u32_le(album_id);
+                w.put_zeros(24); // padding to 40
+            }
+
+            let mhla_total = (w.pos() - mhla_start) as u32;
+            w.fill_u32_le_at(mhla_total_pos, mhla_total);
+            let mhsd4_total = (w.pos() - mhsd4_start) as u32;
+            w.fill_u32_le_at(mhsd4_total_pos, mhsd4_total);
+        }
+
+        // ---- mhsd type 8 (artist index) ----
+        {
+            let mhsd8_start = w.pos();
+            w.put_header(b"mhsd");
+            w.put_u32_le(40);
+            let mhsd8_total_pos = w.pos();
+            w.put_u32_le(0xFFFF_FFFF);
+            w.put_u32_le(8);
+            w.put_zeros(24);
+
+            // mhli
+            let mhli_start = w.pos();
+            w.put_header(b"mhli");
+            w.put_u32_le(92);
+            let mhli_total_pos = w.pos();
+            w.put_u32_le(0xFFFF_FFFF);
+            w.put_u32_le(num_artists);
+            w.put_zeros(80);
+
+            for artist_id in 1..=num_artists {
+                // mhii: 40 bytes
+                w.put_header(b"mhii");
+                w.put_u32_le(40);
+                w.put_u32_le(40);
+                w.put_u32_le(0); // unk8
+                w.put_u32_le(artist_id);
+                w.put_zeros(24); // padding to 40
+            }
+
+            let mhli_total = (w.pos() - mhli_start) as u32;
+            w.fill_u32_le_at(mhli_total_pos, mhli_total);
+            let mhsd8_total = (w.pos() - mhsd8_start) as u32;
+            w.fill_u32_le_at(mhsd8_total_pos, mhsd8_total);
+        }
+
+        // ---- mhsd type 6 (empty stub) ----
+        {
+            w.put_header(b"mhsd");
+            w.put_u32_le(40);
+            w.put_u32_le(40); // total = hdr_size
+            w.put_u32_le(6);
+            w.put_zeros(24);
+        }
+
+        // ---- mhsd type 10 (empty stub) ----
+        {
+            w.put_header(b"mhsd");
+            w.put_u32_le(40);
+            w.put_u32_le(40);
+            w.put_u32_le(10);
+            w.put_zeros(24);
+        }
+
+        // ---- mhsd type 9 (genius cuid), if present ----
+        if let Some(cuid) = &self.genius_cuid {
+            let cuid_bytes = cuid.as_bytes();
+            let total = 40 + cuid_bytes.len() as u32;
+            w.put_header(b"mhsd");
+            w.put_u32_le(40);
+            w.put_u32_le(total);
+            w.put_u32_le(9);
+            w.put_zeros(24);
+            w.put_bytes(cuid_bytes);
+        }
+
+        // ---- fix_header: fill mhbd total_size ----
+        let total_size = w.pos() as u32;
+        w.fill_u32_le_at(mhbd_total_pos, total_size);
+
+        Ok(w.buf)
+    }
+
+    /// Serialize this database and write it to `path`.
+    ///
+    /// Mirrors `itdb_write_file()` from `itdb_itunesdb.c`.  The bytes are
+    /// produced by [`ItunesDb::serialize`] and written atomically via a
+    /// temporary sibling file that is renamed into place on success.
+    pub fn write_file(&self, path: &Path) -> crate::Result<()> {
+        let data = self.serialize()?;
+        // Write to a temp sibling then rename for atomic replace.
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, &data)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Write this database to the mountpoint stored in `self.mountpoint`.
+    ///
+    /// Mirrors `itdb_write()` from `itdb_itunesdb.c` — without artwork writing
+    /// or `libimobiledevice` sync signals (both are out of scope for rpodlib).
+    /// The database is always written as an uncompressed `iTunesDB`; callers
+    /// that need a compressed `iTunesCDB` must compress the output separately.
+    ///
+    /// Requires `self.mountpoint` to be set; returns an error otherwise.
+    /// After writing the database, calls [`Self::rename_post_write_files`] to
+    /// retire `Play Counts`, `OTGPlaylistInfo`, `iTunesShuffle`, and
+    /// `iTunesStats`, mirroring the C post-write cleanup.
+    pub fn write_to_mountpoint(&self) -> crate::Result<()> {
+        let mountpoint = self.mountpoint.as_deref().ok_or_else(|| {
+            itunes_err("ItunesDb::write_to_mountpoint requires a mountpoint to be set")
+        })?;
+        let itunes_dir = get_itunes_dir(mountpoint).ok_or_else(|| {
+            crate::Error::from(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "iTunes control directory not found under '{}'",
+                    mountpoint.display()
+                ),
+            ))
+        })?;
+        self.write_file(&itunes_dir.join("iTunesDB"))?;
+        Self::rename_post_write_files(mountpoint)
+    }
+
+    /// Rename and remove post-write ancillary files on a mounted iPod.
+    ///
+    /// Mirrors `itdb_rename_files()` from `itdb_itunesdb.c`:
+    /// - Renames `"Play Counts"` → `"Play Counts.bak"` (case-insensitive
+    ///   search via [`crate::resolve_path`]).
+    /// - Removes `"OTGPlaylistInfo"`, `"iTunesShuffle"`, and `"iTunesStats"`
+    ///   if present.
+    ///
+    /// Returns `Err` when the iTunes control directory cannot be found or
+    /// when any rename/remove fails.  The first error encountered is
+    /// returned; subsequent operations are still attempted.
+    pub fn rename_post_write_files(mountpoint: &Path) -> crate::Result<()> {
+        use crate::resolve_path;
+
+        let itunes_dir = get_itunes_dir(mountpoint).ok_or_else(|| {
+            crate::Error::from(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "iTunes control directory not found under {}",
+                    mountpoint.display()
+                ),
+            ))
+        })?;
+
+        let mut first_err: Option<crate::Error> = None;
+
+        // Rename "Play Counts" → "Play Counts.bak".
+        if let Some(plc) = resolve_path(&itunes_dir, ["Play Counts"]) {
+            let dest = itunes_dir.join("Play Counts.bak");
+            if let Err(e) = std::fs::rename(&plc, &dest) {
+                first_err.get_or_insert_with(|| e.into());
+            }
+        }
+
+        // Remove OTGPlaylistInfo, iTunesShuffle, iTunesStats.
+        for name in &["OTGPlaylistInfo", "iTunesShuffle", "iTunesStats"] {
+            if let Some(p) = resolve_path(&itunes_dir, [name]) {
+                if let Err(e) = std::fs::remove_file(&p) {
+                    first_err.get_or_insert_with(|| e.into());
+                }
+            }
+        }
+
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // iTunesSD (iPod Shuffle) write path
+    // -----------------------------------------------------------------------
+
+    /// Build the MPL-ordered track list used by the iTunesSD serializer.
+    ///
+    /// Mirrors `prepare_itdb_for_write()` track reordering: master-playlist
+    /// members appear first (in MPL order), followed by remaining tracks in
+    /// their original `self.tracks` order.
+    fn itunessd_track_order(&self) -> Vec<&Track> {
+        use std::collections::HashSet;
+        let id_to_track: std::collections::HashMap<u32, &Track> =
+            self.tracks.iter().map(|t| (t.id, t)).collect();
+        let mpl_ids: &[u32] = self
+            .playlists
+            .first()
+            .filter(|p| p.is_master)
+            .map(|p| p.track_ids.as_slice())
+            .unwrap_or(&[]);
+        let mpl_id_set: HashSet<u32> = mpl_ids.iter().copied().collect();
+        let mut ordered: Vec<&Track> = Vec::with_capacity(self.tracks.len());
+        for tid in mpl_ids {
+            if let Some(t) = id_to_track.get(tid) {
+                ordered.push(*t);
+            }
+        }
+        for track in &self.tracks {
+            if !mpl_id_set.contains(&track.id) {
+                ordered.push(track);
+            }
+        }
+        ordered
+    }
+
+    /// Serialize the database to iPod Shuffle (iTunesSD) binary format.
+    ///
+    /// `is_2g_shuffle`: write the old 24-bit Shuffle 2G format instead of the
+    /// newer bdhs/hths/hphs format.  Callers can derive `is_2g_shuffle` from
+    /// `DeviceCapabilities::shadow_db_version() == 1` (matching C's
+    /// `ITDB_SHADOW_DB_V1`).
+    ///
+    /// Mirrors `itdb_shuffle_write_file()` from `itdb_itunesdb.c`.
+    pub fn serialize_itunessd(&self, is_2g_shuffle: bool) -> crate::Result<Vec<u8>> {
+        let ordered = self.itunessd_track_order();
+        if is_2g_shuffle {
+            Self::serialize_itunessd_2g(&ordered)
+        } else {
+            self.serialize_itunessd_new(&ordered)
+        }
+    }
+
+    /// Old 2G Shuffle binary format (24-bit big-endian integers, flat record list).
+    fn serialize_itunessd_2g(ordered: &[&Track]) -> crate::Result<Vec<u8>> {
+        let mut w = Writer::new();
+        let trackcnt = ordered.len() as u32;
+        // File header (6 × 3-byte big-endian values = 18 bytes).
+        w.put_u24_be(trackcnt);
+        w.put_u24_be(0x010600);
+        w.put_u24_be(0x12); // header size
+        w.put_u24_be(0);
+        w.put_u24_be(0);
+        w.put_u24_be(0);
+        for track in ordered {
+            let path_raw = track.ipod_path.as_deref().unwrap_or("");
+            let path_str: String = path_raw
+                .chars()
+                .take(256)
+                .map(|c| if c == ':' { '/' } else { c })
+                .collect();
+            // UTF-16 LE, padded to exactly 261 code units (522 bytes).
+            let path_utf16: Vec<u16> = path_str.encode_utf16().take(261).collect();
+            let path_len = path_utf16.len();
+            let volume_adj = ((track.volume + 255) as u32 * 201) / 511;
+            w.put_u24_be(0x00022e);
+            w.put_u24_be(0x5aa501);
+            // starttime / stoptime stored in 256 ms increments.
+            w.put_u24_be(track.start_time_ms / 256);
+            w.put_u24_be(0);
+            w.put_u24_be(0);
+            w.put_u24_be(track.stop_time_ms / 256);
+            w.put_u24_be(0);
+            w.put_u24_be(0);
+            w.put_u24_be(volume_adj);
+            w.put_u24_be(itunessd_filetype_code(track.filetype.as_deref()));
+            w.put_u24_be(0x200);
+            for cu in &path_utf16 {
+                w.put_u16_le(*cu);
+            }
+            // Pad to 261 UTF-16 code units.
+            for _ in path_len..261 {
+                w.put_u16_le(0);
+            }
+            // NOTE: skip_when_shuffling is NOT inverted in the 2G format.
+            w.put_u8(track.skip_when_shuffling as u8);
+            w.put_u8(track.remember_playback_position as u8);
+            w.put_u8(0); // padding
+        }
+        Ok(w.buf)
+    }
+
+    /// Newer bdhs/hths/rths/hphs/lphs iTunesSD format.
+    fn serialize_itunessd_new(&self, ordered: &[&Track]) -> crate::Result<Vec<u8>> {
+        use std::collections::HashMap;
+
+        // Compute per-track album_id and artist_id, mirroring prepare_itdb_for_write.
+        let mut album_ids: HashMap<String, u32> = HashMap::new();
+        let mut artist_ids: HashMap<String, u32> = HashMap::new();
+        let mut next_album_id = 1u32;
+        let mut next_artist_id = 1u32;
+        let mut track_album: Vec<u32> = Vec::with_capacity(ordered.len());
+        let mut track_artist: Vec<u32> = Vec::with_capacity(ordered.len());
+        for track in ordered.iter() {
+            let aid = track.album.as_deref().map(|a| {
+                *album_ids.entry(a.to_owned()).or_insert_with(|| {
+                    let id = next_album_id;
+                    next_album_id += 1;
+                    id
+                })
+            });
+            let rid = track.artist.as_deref().map(|r| {
+                *artist_ids.entry(r.to_owned()).or_insert_with(|| {
+                    let id = next_artist_id;
+                    next_artist_id += 1;
+                    id
+                })
+            });
+            track_album.push(aid.unwrap_or(0));
+            track_artist.push(rid.unwrap_or(0));
+        }
+
+        // Build dbid → ordered-index map for playlist member lookup (dbid ≠ 0 only).
+        let dbid_to_idx: HashMap<u64, usize> = ordered
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.dbid != 0)
+            .map(|(i, t)| (t.dbid, i))
+            .collect();
+        // Fallback: track id → ordered-index (for tracks with dbid == 0).
+        let id_to_idx: HashMap<u32, usize> =
+            ordered.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
+
+        let trackcnt = ordered.len() as u32;
+        let mut w = Writer::new();
+
+        // ------------------------------------------------------------------ //
+        // bdhs header (mirrors write_bdhs)                                    //
+        // ------------------------------------------------------------------ //
+        // bdhs is always at position 0; absolute file offsets equal bdhs+offset.
+        w.put_header(b"bdhs");
+        w.put_u32_le(0x02000003); // version
+        w.put_u32_le(0); // total size — filled by fix_header at bdhs+8
+        w.put_u32_le(trackcnt); // +12
+        w.put_u32_le(0); // +16: playlistcnt — filled later by write_hphs
+        w.put_zeros(8); // +20..+28: unknown
+        w.put_u8(0); // +28: volume limit (off)
+        w.put_u8(1); // +29: voiceover (on)
+        w.put_u16_le(0); // +30: unknown
+        w.put_u32_le(0); // +32: nonstd_track_cnt — filled later by write_hths
+        w.put_u32_le(0); // +36: track_hdr_offset — filled later by write_hths
+        w.put_u32_le(0); // +40: playlist_hdr_offset — filled later by write_hphs
+        w.put_zeros(20); // +44..+64: unknown (5 × u32)
+        // fix_header: write (pos − bdhs_pos) at bdhs_pos+8; bdhs_pos = 0.
+        let bdhs_size = w.pos() as u32; // = 64
+        w.fill_u32_le_at(8, bdhs_size);
+
+        // ------------------------------------------------------------------ //
+        // hths header + rths records (mirrors write_hths + write_rths)        //
+        // ------------------------------------------------------------------ //
+        let hths_pos = w.pos();
+        w.fill_u32_le_at(36, hths_pos as u32); // bdhs[36] = track_hdr_offset
+
+        w.put_header(b"hths");
+        w.put_u32_le(0); // size — filled by fix_short_header at hths_pos+4
+        w.put_u32_le(trackcnt);
+        w.put_zeros(8); // unknown (2 × u32)
+        let track_offsets_pos = w.pos();
+        w.put_zeros(trackcnt as usize * 4); // reserved: one u32 offset per track
+        // fix_short_header for hths.
+        let hths_size = (w.pos() - hths_pos) as u32;
+        w.fill_u32_le_at(hths_pos + 4, hths_size);
+
+        let mut nonstd_track_cnt = 0u32;
+        for (i, track) in ordered.iter().enumerate() {
+            let track_pos = w.pos();
+            w.fill_u32_le_at(track_offsets_pos + i * 4, track_pos as u32);
+
+            // -- rths record --
+            let rths_pos = w.pos();
+            let path_raw = track.ipod_path.as_deref().unwrap_or("");
+            let path_conv: Vec<u8> = path_raw
+                .as_bytes()
+                .iter()
+                .take(256)
+                .map(|&b| if b == b':' { b'/' } else { b })
+                .collect();
+            let path_len = path_conv.len();
+
+            w.put_header(b"rths");
+            w.put_u32_le(0); // size — filled by fix_short_header at rths_pos+4
+            w.put_u32_le(track.start_time_ms);
+            w.put_u32_le(track.stop_time_ms);
+            w.put_i32_le(track.volume);
+            w.put_u32_le(itunessd_filetype_code(track.filetype.as_deref()));
+            w.put_bytes(&path_conv);
+            w.put_zeros(256 - path_len); // pad path field to 256 bytes
+            w.put_u32_le(track.bookmark_time_ms);
+            // skip_when_shuffling is inverted: 1 = skip (opposite of iTunesDB sense).
+            w.put_u8(!track.skip_when_shuffling as u8);
+            w.put_u8(track.remember_playback_position as u8);
+            w.put_u8(0); // gapless album
+            w.put_u8(0); // unknown
+            w.put_u32_le(track.pregap);
+            w.put_u32_le(track.postgap);
+            w.put_u32_le(track.samplecount as u32);
+            w.put_u32_le(0); // unknown
+            w.put_u32_le(track.gapless_data);
+            w.put_u32_le(0); // unknown
+            w.put_u32_le(track_album[i]);
+            w.put_u16_le(track.track_number as u16);
+            w.put_u16_le(track.disc_number as u16);
+            w.put_zeros(8); // unknown (2 × u32)
+            w.put_u64_le(track.dbid);
+            w.put_u32_le(track_artist[i]);
+            w.put_zeros(32); // unknown (8 × u32)
+            // fix_short_header for rths.
+            let rths_size = (w.pos() - rths_pos) as u32;
+            w.fill_u32_le_at(rths_pos + 4, rths_size);
+
+            if (track.media_type & MEDIA_TYPE_AUDIOBOOK) != 0
+                || (track.media_type & MEDIA_TYPE_PODCAST) != 0
+            {
+                nonstd_track_cnt += 1;
+            }
+        }
+        // bdhs[32] = count of non-podcast / non-audiobook tracks.
+        w.fill_u32_le_at(32, trackcnt - nonstd_track_cnt);
+
+        // ------------------------------------------------------------------ //
+        // hphs header + lphs records (mirrors write_hphs + write_lphs)        //
+        // ------------------------------------------------------------------ //
+        let hphs_pos = w.pos();
+        w.fill_u32_le_at(40, hphs_pos as u32); // bdhs[40] = playlist_hdr_offset
+
+        // Collect non-empty playlists and compute type counts.
+        let nonempty: Vec<&Playlist> = self
+            .playlists
+            .iter()
+            .filter(|p| !p.track_ids.is_empty())
+            .collect();
+        let playlistcnt = nonempty.len() as u16;
+        let podcastscnt = nonempty.iter().filter(|p| p.is_podcast).count() as u16;
+        let mastercnt = nonempty.iter().filter(|p| p.is_master).count() as u16;
+        let audiobookscnt = nonempty
+            .iter()
+            .filter(|p| self.playlist_is_audiobooks(p))
+            .count() as u16;
+
+        w.fill_u32_le_at(16, playlistcnt as u32); // bdhs[16] = playlistcnt
+
+        w.put_header(b"hphs");
+        w.put_u32_le(0); // size — filled by fix_short_header at hphs_pos+4
+        w.put_u16_le(playlistcnt);
+        w.put_u16_le(0); // unknown
+        w.put_u16_le(playlistcnt - podcastscnt);
+        w.put_u16_le(mastercnt);
+        w.put_u16_le(playlistcnt - audiobookscnt);
+        w.put_u16_le(0); // unknown
+        let pl_offsets_pos = w.pos();
+        w.put_zeros(playlistcnt as usize * 4); // reserved: one u32 offset per playlist
+        // fix_short_header for hphs.
+        let hphs_size = (w.pos() - hphs_pos) as u32;
+        w.fill_u32_le_at(hphs_pos + 4, hphs_size);
+
+        for (pl_idx, pl) in nonempty.iter().enumerate() {
+            let pl_pos = w.pos();
+            w.fill_u32_le_at(pl_offsets_pos + pl_idx * 4, pl_pos as u32);
+
+            // -- lphs record --
+            let lphs_pos = w.pos();
+            let stype: u32 = if pl.is_master {
+                1
+            } else if pl.is_podcast {
+                3
+            } else if self.playlist_is_audiobooks(pl) {
+                4
+            } else {
+                2
+            };
+
+            // Pre-resolve track indices for this playlist.
+            let resolved: Vec<(usize, u32)> = pl
+                .track_ids
+                .iter()
+                .filter_map(|tid| {
+                    let track = self.track_by_id(*tid)?;
+                    let idx = if track.dbid != 0 {
+                        dbid_to_idx.get(&track.dbid).copied()?
+                    } else {
+                        *id_to_idx.get(&track.id)?
+                    };
+                    Some((idx, track.media_type))
+                })
+                .collect();
+            let member_count = resolved.len() as u32;
+            let nonstd_member_cnt: u32 = resolved
+                .iter()
+                .filter(|(_, mt)| {
+                    (*mt & MEDIA_TYPE_AUDIOBOOK) != 0 || (*mt & MEDIA_TYPE_PODCAST) != 0
+                })
+                .count() as u32;
+
+            w.put_header(b"lphs");
+            w.put_u32_le(0); // size — filled by fix_short_header at lphs_pos+4
+            w.put_u32_le(member_count);
+            w.put_u32_le(0); // non-std count — filled later at lphs_pos+12
+            if stype == 1 {
+                w.put_zeros(8); // master playlist: voiceover ID = 0
+            } else {
+                w.put_u64_le(pl.id);
+            }
+            w.put_u32_le(stype);
+            w.put_zeros(16); // unknown (4 × u32)
+            for (idx, _) in &resolved {
+                w.put_u32_le(*idx as u32);
+            }
+            // fix non-std count at lphs+12.
+            w.fill_u32_le_at(lphs_pos + 12, member_count - nonstd_member_cnt);
+            // fix_short_header for lphs.
+            let lphs_size = (w.pos() - lphs_pos) as u32;
+            w.fill_u32_le_at(lphs_pos + 4, lphs_size);
+        }
+
+        Ok(w.buf)
+    }
+
+    /// Write the iTunesSD file atomically to `path`.
+    ///
+    /// Mirrors the file-write step of `itdb_shuffle_write_file()`.
+    pub fn write_itunessd_file(&self, path: &Path, is_2g_shuffle: bool) -> crate::Result<()> {
+        let data = self.serialize_itunessd(is_2g_shuffle)?;
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&tmp, &data)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Write the iTunesSD to the mountpoint stored in `self.mountpoint`.
+    ///
+    /// Mirrors `itdb_shuffle_write()` from `itdb_itunesdb.c`: resolves the
+    /// iTunes control directory, writes `iTunesSD` atomically, then calls
+    /// [`Self::rename_post_write_files`].
+    ///
+    /// Requires `self.mountpoint` to be set; returns an error otherwise.
+    pub fn write_shuffle_to_mountpoint(&self, is_2g_shuffle: bool) -> crate::Result<()> {
+        let mountpoint = self.mountpoint.as_deref().ok_or_else(|| {
+            itunes_err("write_shuffle_to_mountpoint requires a mountpoint to be set")
+        })?;
+        let itunes_dir = get_itunes_dir(mountpoint).ok_or_else(|| {
+            crate::Error::from(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!(
+                    "iTunes control directory not found under '{}'",
+                    mountpoint.display()
+                ),
+            ))
+        })?;
+        self.write_itunessd_file(&itunes_dir.join("iTunesSD"), is_2g_shuffle)?;
+        Self::rename_post_write_files(mountpoint)
+    }
+
+    /// Choose a destination filename for copying a media file to an iPod mount.
+    ///
+    /// Mirrors `itdb_cp_get_dest_filename()` from `itdb_itunesdb.c`.  When
+    /// `track` already has an `ipod_path` that resolves to an existing file,
+    /// that path is reused.  Otherwise a fresh `libgpodNNNNNN.ext` filename is
+    /// selected below a random `Music/Fnn` directory, using the source file's
+    /// suffix lowercased in ASCII.
+    pub fn cp_get_dest_filename(
+        track: Option<&Track>,
+        mountpoint: impl AsRef<Path>,
+        filename: impl AsRef<Path>,
+    ) -> crate::Result<PathBuf> {
+        let mountpoint = mountpoint.as_ref();
+        if let Some(existing) = track.and_then(|t| t.filename_on_ipod(mountpoint)) {
+            return Ok(existing);
+        }
+
+        let music_dir = get_music_dir(mountpoint).ok_or_else(|| {
+            itunes_err(format!(
+                "No Music directory found below '{}'",
+                mountpoint.display()
+            ))
+        })?;
+        let musicdirs_number = musicdirs_number_by_mountpoint(mountpoint);
+        if musicdirs_number == 0 {
+            return Err(itunes_err(format!(
+                "No 'F..' directories found in '{}'",
+                music_dir.display()
+            )));
+        }
+
+        let dir_num = random_below(musicdirs_number as u32) as usize;
+        let dir_name = format!("F{dir_num:02}");
+        let parent = resolve_path(&music_dir, [&dir_name]).ok_or_else(|| {
+            itunes_err(format!(
+                "Path not found: '{}'",
+                music_dir.join(&dir_name).display()
+            ))
+        })?;
+
+        let source = filename.as_ref().to_string_lossy();
+        let suffix = source
+            .rfind('.')
+            .map(|pos| ascii_lowercase(&source[pos..]))
+            .unwrap_or_default();
+        let start = random_below(900_000);
+
+        for attempt in 0..=999_999u32 {
+            let candidate = format!("libgpod{:06}{suffix}", start.wrapping_add(attempt));
+            if resolve_path(&parent, [&candidate]).is_none() {
+                return Ok(parent.join(candidate));
+            }
+        }
+
+        Err(itunes_err(format!(
+            "No unused libgpod destination filename found in '{}'",
+            parent.display()
+        )))
+    }
+
+    /// Copy a media file to the iPod and mark the track as transferred.
+    ///
+    /// Mirrors `itdb_cp_track_to_ipod()` from `itdb_itunesdb.c`.  The track
+    /// must already be registered in this database.  If `track.transferred` is
+    /// already `true`, this is a no-op (mirrors the early-return in the C code).
+    ///
+    /// Requires `self.mountpoint` to be set.  On success the track entry inside
+    /// this database is mutated: `transferred`, `size`, `filetype_marker`, and
+    /// `ipod_path` are updated by [`Track::finalize_copy`].
+    pub fn cp_track_to_ipod(
+        &mut self,
+        track_id: u32,
+        filename: impl AsRef<Path>,
+    ) -> crate::Result<()> {
+        let filename = filename.as_ref();
+        let mountpoint = self
+            .mountpoint
+            .as_deref()
+            .ok_or_else(|| itunes_err("ItunesDb::cp_track_to_ipod requires a mountpoint to be set"))?
+            .to_owned();
+
+        if self.track_by_id(track_id).map_or(false, |t| t.transferred) {
+            return Ok(());
+        }
+
+        let track = self.track_by_id(track_id).ok_or_else(|| {
+            itunes_err(format!("Track ID {track_id} not found"))
+        })?;
+        let dest = Self::cp_get_dest_filename(Some(track), &mountpoint, filename)?;
+        cp_file(filename, &dest)?;
+
+        let track = self.tracks.iter_mut().find(|t| t.id == track_id).unwrap();
+        track.finalize_copy(&mountpoint, &dest)
     }
 
     /// Return the first track whose `id` matches, or `None`.
@@ -1234,6 +2499,22 @@ impl ItunesDb {
     /// Mirrors `itdb_track_remove()` in `itdb_track.c`.  Does not remove the
     /// track from any playlist — call `Playlist::remove_track` separately.
     pub fn remove_track(&mut self, id: u32) -> Option<Track> {
+        let pos = self.tracks.iter().position(|t| t.id == id)?;
+        Some(self.tracks.remove(pos))
+    }
+
+    /// Remove the track with the given `id` from the database and return it,
+    /// intentionally leaving playlist `track_ids` entries pointing at the now-
+    /// absent ID.
+    ///
+    /// Mirrors `itdb_track_unlink()` in `itdb_track.c`, which removes the track
+    /// from `itdb->tracks` but does *not* remove it from any playlist, and sets
+    /// `track->itdb = NULL`.  The Rust equivalent returns the `Track` (which no
+    /// longer has a parent database) and leaves all playlist membership intact.
+    ///
+    /// The caller is responsible for cleaning up dangling playlist references
+    /// if they are unwanted.  Returns `None` if no track with that ID exists.
+    pub fn unlink_track(&mut self, id: u32) -> Option<Track> {
         let pos = self.tracks.iter().position(|t| t.id == id)?;
         Some(self.tracks.remove(pos))
     }
@@ -1307,6 +2588,10 @@ impl ItunesDb {
     /// Mirrors `itdb_playlist_by_id()` in `itdb_playlist.c`.
     pub fn playlist_by_id(&self, id: u64) -> Option<&Playlist> {
         self.playlists.iter().find(|p| p.id == id)
+    }
+
+    pub(crate) fn playlist_by_id_mut(&mut self, id: u64) -> Option<&mut Playlist> {
+        self.playlists.iter_mut().find(|p| p.id == id)
     }
 
     /// Return the playlist at `idx`, or `None` if it is out of bounds.
@@ -1569,6 +2854,42 @@ impl ItunesDb {
         self.playlists.push(playlist);
         Ok(true)
     }
+
+    /// Set the host-filesystem mountpoint of this database.
+    ///
+    /// Mirrors `itdb_set_mountpoint()` in `itdb_itunesdb.c`.
+    pub fn set_mountpoint(&mut self, mp: Option<PathBuf>) {
+        self.mountpoint = mp;
+    }
+
+    /// Return a reference to the current mountpoint, or `None`.
+    ///
+    /// Mirrors `itdb_get_mountpoint()` in `itdb_itunesdb.c`.
+    pub fn get_mountpoint(&self) -> Option<&Path> {
+        self.mountpoint.as_deref()
+    }
+
+    /// Return the number of `Fnn` music directories under the iPod's
+    /// `iPod_Control/Music` directory.
+    ///
+    /// Returns `0` when no mountpoint is set.  Mirrors `itdb_musicdirs_number()`
+    /// in libgpod; unlike the C implementation this Rust version does not cache
+    /// the result (it re-scans on each call), keeping the struct `Clone`-safe.
+    pub fn musicdirs_number(&self) -> usize {
+        self.mountpoint
+            .as_ref()
+            .map(|mp| musicdirs_number_by_mountpoint(mp))
+            .unwrap_or(0)
+    }
+
+    /// Return a deep clone of this database.
+    ///
+    /// Mirrors `itdb_duplicate()` in `itdb_itunesdb.c`.  The C implementation
+    /// is a stub (returns `NULL` with "FIXME: not yet implemented"); this Rust
+    /// version provides a real deep clone via [`Clone`].
+    pub fn duplicate(&self) -> Self {
+        self.clone()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1715,6 +3036,34 @@ impl Playlist {
         true
     }
 
+    /// Return `true` when this is the master playlist.
+    ///
+    /// Mirrors `itdb_playlist_is_mpl()` in `itdb_playlist.c`.
+    pub fn is_mpl(&self) -> bool {
+        self.is_master
+    }
+
+    /// Return `true` when this is the Podcasts special playlist.
+    ///
+    /// Mirrors `itdb_playlist_is_podcasts()` in `itdb_playlist.c`.
+    pub fn is_podcasts(&self) -> bool {
+        self.is_podcast
+    }
+
+    /// Mark this playlist as the master playlist (`ITDB_PL_TYPE_MPL`).
+    ///
+    /// Mirrors `itdb_playlist_set_mpl()` in `itdb_playlist.c`.
+    pub fn set_mpl(&mut self) {
+        self.is_master = true;
+    }
+
+    /// Mark this playlist as the Podcasts special playlist.
+    ///
+    /// Mirrors `itdb_playlist_set_podcasts()` in `itdb_playlist.c`.
+    pub fn set_podcasts(&mut self) {
+        self.is_podcast = true;
+    }
+
     /// Shuffle the playlist's track-id list in-place using Fisher-Yates with an
     /// LCG random number generator.
     ///
@@ -1766,12 +3115,97 @@ fn unique_id(existing: &std::collections::HashSet<u64>) -> u64 {
     }
 }
 
+fn random_below(upper: u32) -> u32 {
+    if upper == 0 {
+        return 0;
+    }
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x1234_5678_9abc_def0);
+    let mut state = seed ^ 0xa076_1d64_78bd_642f;
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    (state as u32) % upper
+}
+
+fn ascii_lowercase(s: &str) -> String {
+    let mut bytes = s.as_bytes().to_vec();
+    for b in &mut bytes {
+        *b = b.to_ascii_lowercase();
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 fn unix_now() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Return the current time as a Unix timestamp (seconds since 1970-01-01).
+///
+/// Mirrors `itdb_time_get_mac_time()` in `itdb_itunesdb.c`.  Since libgpod
+/// 0.6 the "mac time" and "host time" representations are identical (both
+/// plain Unix seconds), so this is equivalent to `time(NULL)`.
+///
+/// The `_mac_` in the name is a historical artefact; the return value is a
+/// standard Unix timestamp and is directly usable in all libgpod timestamp
+/// fields.
+pub fn time_get_mac_time() -> i64 {
+    unix_now()
+}
+
+/// Convert a libgpod timestamp to a host system timestamp.
+///
+/// Mirrors `itdb_time_mac_to_host()` in `itdb_itunesdb.c`.  This function
+/// is a deprecated no-op kept for API compatibility: since libgpod 0.6 the
+/// internal and host representations are both plain Unix seconds.
+pub fn time_mac_to_host(t: i64) -> i64 {
+    t
+}
+
+/// Convert a host system timestamp to a libgpod timestamp.
+///
+/// Mirrors `itdb_time_host_to_mac()` in `itdb_itunesdb.c`.  This function
+/// is a deprecated no-op kept for API compatibility: since libgpod 0.6 the
+/// internal and host representations are both plain Unix seconds.
+pub fn time_host_to_mac(t: i64) -> i64 {
+    t
+}
+
+/// Copy a media file to its chosen iPod destination.
+///
+/// Mirrors `itdb_cp()` from `itdb_itunesdb.c`: the destination is created or
+/// truncated, bytes are streamed from source to destination, and the destination
+/// is removed if any read, write, or flush step fails.
+pub fn cp_file(from_file: impl AsRef<Path>, to_file: impl AsRef<Path>) -> crate::Result<()> {
+    let from_file = from_file.as_ref();
+    let to_file = to_file.as_ref();
+    let result = (|| {
+        let mut input = std::fs::File::open(from_file)?;
+        let mut output = std::fs::File::create(to_file)?;
+        let mut buf = vec![0u8; 128 * 1024];
+        loop {
+            let read = input.read(&mut buf)?;
+            if read == 0 {
+                break;
+            }
+            output.write_all(&buf[..read])?;
+        }
+        output.flush()?;
+        Ok::<(), std::io::Error>(())
+    })();
+
+    if result.is_err() {
+        let _ = std::fs::remove_file(to_file);
+    }
+
+    result.map_err(Into::into)
 }
 
 impl Track {
@@ -1845,6 +3279,18 @@ impl Track {
         }
     }
 
+    /// Deep-clone this track, returning a copy that is not associated with any
+    /// database.
+    ///
+    /// Mirrors `itdb_track_duplicate()` in `itdb_track.c`: all string fields and
+    /// chapter data are copied.  The clone's `id` is preserved; assign a fresh
+    /// ID before inserting via [`ItunesDb::add_track`] to avoid collisions.
+    /// Artwork thumbnail metadata is not in scope — `has_artwork` and the size
+    /// fields are copied verbatim from `self`.
+    pub fn duplicate(&self) -> Self {
+        self.clone()
+    }
+
     /// Clear all artwork thumbnail metadata on this track.
     ///
     /// Mirrors `itdb_track_remove_thumbnails()` in `itdb_track.c`.
@@ -1874,6 +3320,65 @@ impl Track {
         let components = ipod_path.split(':').take(10);
         resolve_path(mountpoint, components)
     }
+
+    /// Update this track after its media file has been copied onto an iPod.
+    ///
+    /// Mirrors `itdb_cp_finalize()` from `itdb_itunesdb.c`: sets
+    /// `transferred`, `size`, `filetype_marker`, and `ipod_path` based on the
+    /// copied destination file.  The destination must exist and live below the
+    /// supplied mountpoint.
+    pub fn finalize_copy(
+        &mut self,
+        mountpoint: impl AsRef<Path>,
+        dest_filename: impl AsRef<Path>,
+    ) -> crate::Result<()> {
+        let mountpoint = mountpoint.as_ref();
+        let dest_filename = dest_filename.as_ref();
+        let metadata = std::fs::metadata(dest_filename)?;
+
+        let relative_path = dest_filename.strip_prefix(mountpoint).map_err(|_| {
+            itunes_err(format!(
+                "Destination file '{}' does not appear to be on the iPod mounted at '{}'",
+                dest_filename.display(),
+                mountpoint.display()
+            ))
+        })?;
+        if relative_path.as_os_str().is_empty() {
+            return Err(itunes_err(format!(
+                "Destination file '{}' does not appear to be on the iPod mounted at '{}'",
+                dest_filename.display(),
+                mountpoint.display()
+            )));
+        }
+
+        self.transferred = true;
+        self.size = metadata.len().min(u64::from(u32::MAX)) as u32;
+        self.filetype_marker = filetype_marker_from_path(dest_filename);
+
+        let mut relative = relative_path.to_string_lossy().into_owned();
+        if !relative.starts_with(std::path::MAIN_SEPARATOR) {
+            relative.insert(0, std::path::MAIN_SEPARATOR);
+        }
+        self.ipod_path = Some(filename_fs_to_ipod(&relative));
+
+        Ok(())
+    }
+}
+
+fn filetype_marker_from_path(path: &Path) -> u32 {
+    let path = path.to_string_lossy();
+    let suffix = path.rfind('.').map(|pos| &path[pos..]).unwrap_or(".");
+    let bytes = suffix.as_bytes();
+    let mut marker = 0u32;
+    for i in 1..=4 {
+        marker <<= 8;
+        marker |= if bytes.len() > i {
+            u32::from(bytes[i].to_ascii_uppercase())
+        } else {
+            u32::from(b' ')
+        };
+    }
+    marker
 }
 
 fn parse_otg_track_ids(data: &[u8], tracks: &[Track]) -> Result<Vec<u32>> {
@@ -1923,6 +3428,362 @@ fn parse_otg_track_ids(data: &[u8], tracks: &[Track]) -> Result<Vec<u32>> {
 }
 
 // ---------------------------------------------------------------------------
+// Write helpers — support functions for ItunesDb::serialize
+// ---------------------------------------------------------------------------
+
+/// Write a standard string-type MHOD (types 1–31) for a UTF-16 LE string.
+///
+/// Total size = 40 + utf16_byte_len.
+fn write_string_mhod(w: &mut Writer, mhod_type: u32, s: &str) {
+    let utf16: Vec<u16> = s.encode_utf16().collect();
+    let utf16_bytes: Vec<u8> = utf16.iter().flat_map(|u| u.to_le_bytes()).collect();
+    let utf16_len = utf16_bytes.len() as u32;
+    let total = 40 + utf16_len;
+
+    let start = w.pos();
+    w.put_header(b"mhod"); // +0x00
+    w.put_u32_le(0x18); // +0x04 header size = 24
+    w.put_u32_le(total); // +0x08 total_size
+    w.put_u32_le(mhod_type); // +0x0C mhod_type
+    w.put_u32_le(0); // +0x10 padding
+    w.put_u32_le(0); // +0x14 unk24
+    w.put_u32_le(0); // +0x18 string_pos (always 0)
+    w.put_u32_le(utf16_len); // +0x1C string_len (byte length)
+    w.put_u32_le(1); // +0x20 encoding: 1 = UTF-16 LE
+    w.put_u32_le(0); // +0x24 padding
+    w.put_bytes(&utf16_bytes); // +0x28 string data
+    let _ = start; // silence unused variable warning
+}
+
+/// Write a MHOD type 100 (playlist position) record.
+///
+/// Total size = 0x20 (32 bytes).
+fn write_mhod100(w: &mut Writer, pos: u32) {
+    w.put_header(b"mhod");
+    w.put_u32_le(0x18); // header size
+    w.put_u32_le(0x20); // total size = 32
+    w.put_u32_le(100); // mhod_type
+    w.put_u32_le(0);
+    w.put_u32_le(0);
+    w.put_u32_le(pos); // +0x18: 1-based track position
+    w.put_u32_le(0); // +0x1C padding
+}
+
+/// Write MHOD type 17: chapter data.
+///
+/// Ports `mk_mhod` MHOD_ID_CHAPTERDATA case + `itdb_chapterdata_build_chapter_blob_internal`
+/// from `itdb_itunesdb.c`.  The payload is a big-endian QuickTime `sean` atom
+/// containing one `chap` child per chapter and a trailing `hedr` sentinel.
+///
+/// Layout after the 24-byte MHOD header:
+/// ```text
+/// +0x00  unk024  u32 LE  (always 0 when not read from disk)
+/// +0x04  unk028  u32 LE
+/// +0x08  unk032  u32 LE
+/// +0x0c  sean_total  u32 BE  (backfilled; covers from here through end of hedr)
+/// +0x10  "sean"
+/// +0x14  1          u32 BE
+/// +0x18  n+1        u32 BE  (chapters + hedr)
+/// +0x1c  0          u32 BE
+/// [per chapter:]
+///   total_len = 42+2*utf16_len  u32 BE
+///   "chap"
+///   startpos                    u32 BE
+///   1  (children)               u32 BE
+///   0  (unknown)                u32 BE
+///   22+2*utf16_len              u32 BE
+///   "name"
+///   1                           u32 BE
+///   0  (8 bytes)                u64 BE
+///   utf16_len (code units)      u16 BE
+///   UTF-16 BE string            2*utf16_len bytes
+/// [hedr:]
+///   28                          u32 BE
+///   "hedr"
+///   1                           u32 BE
+///   0  (children)               u32 BE
+///   0  (8 bytes)                u64 BE
+///   1                           u32 BE
+/// ```
+fn write_mhod_chapterdata(w: &mut Writer, cd: &ChapterData) {
+    let mhod_start = w.pos();
+    w.put_header(b"mhod");
+    w.put_u32_le(24); // header size
+    let total_pos = w.pos();
+    w.put_u32_le(0xFFFF_FFFF); // total size, backfilled
+    w.put_u32_le(17); // MHOD_ID_CHAPTERDATA
+    w.put_zeros(8);
+    // end of MHOD header (24 bytes), start of payload
+    w.put_u32_le(0); // unk024
+    w.put_u32_le(0); // unk028
+    w.put_u32_le(0); // unk032
+    let sean_total_pos = w.pos();
+    w.put_u32_be(0xFFFF_FFFF); // sean total, backfilled
+    w.put_header(b"sean");
+    w.put_u32_be(1);
+    w.put_u32_be(cd.chapters.len() as u32 + 1); // children = chapters + hedr
+    w.put_u32_be(0);
+    for chapter in &cd.chapters {
+        let title = chapter.chaptertitle.as_deref().unwrap_or("");
+        let utf16_be: Vec<u8> = title
+            .encode_utf16()
+            .flat_map(|c| c.to_be_bytes())
+            .collect();
+        let len = (utf16_be.len() / 2) as u32; // code unit count
+        w.put_u32_be(42 + utf16_be.len() as u32); // chap total_len
+        w.put_header(b"chap");
+        w.put_u32_be(chapter.startpos);
+        w.put_u32_be(1); // children
+        w.put_u32_be(0); // unknown
+        w.put_u32_be(22 + utf16_be.len() as u32); // name child len
+        w.put_header(b"name");
+        w.put_u32_be(1); // unknown
+        w.put_zeros(8); // put32_n0(cts, 2)
+        w.put_u16_be(len as u16); // code unit count
+        w.put_bytes(&utf16_be);
+    }
+    // hedr sentinel
+    w.put_u32_be(28);
+    w.put_header(b"hedr");
+    w.put_u32_be(1);
+    w.put_u32_be(0); // children
+    w.put_zeros(8); // put32_n0(cts, 2)
+    w.put_u32_be(1);
+
+    let end = w.pos();
+    let sean_total = (end - sean_total_pos) as u32;
+    w.fill_u32_be_at(sean_total_pos, sean_total);
+    let mhod_total = (end - mhod_start) as u32;
+    w.fill_u32_le_at(total_pos, mhod_total);
+}
+
+/// Write MHOD type 50: smart-playlist preferences.
+fn write_splpref_mhod(w: &mut Writer, pref: &SplPref) {
+    let limit_sort = pref.limit_sort.as_u32();
+
+    w.put_header(b"mhod");
+    w.put_u32_le(24); // header size
+    w.put_u32_le(96); // total size
+    w.put_u32_le(MHOD_SPLPREF);
+    w.put_zeros(8);
+    w.put_u8(pref.live_update as u8);
+    w.put_u8(pref.check_rules as u8);
+    w.put_u8(pref.check_limits as u8);
+    w.put_u8(pref.limit_type.as_u8());
+    w.put_u8((limit_sort & 0xff) as u8);
+    w.put_zeros(3);
+    w.put_u32_le(pref.limit_value);
+    w.put_u8(pref.match_checked_only as u8);
+    w.put_u8(((limit_sort & 0x8000_0000) != 0) as u8);
+    w.put_zeros(2);
+    w.put_zeros(14 * 4);
+}
+
+/// Write MHOD type 51: smart-playlist rules.
+///
+/// The embedded `SLst` block and all rule records are big-endian, matching
+/// libgpod's writer and the format parsed by [`parse_splrules`].
+fn write_splrules_mhod(w: &mut Writer, rules: &SplRules) {
+    let start = w.pos();
+    w.put_header(b"mhod");
+    w.put_u32_le(24); // header size
+    let total_pos = w.pos();
+    w.put_u32_le(0xFFFF_FFFF); // total size, backfilled
+    w.put_u32_le(MHOD_SPLRULES);
+    w.put_zeros(8);
+
+    w.put_header(b"SLst");
+    w.put_u32_be(rules.unk004);
+    w.put_u32_be(rules.rules.len() as u32);
+    w.put_u32_be(rules.match_operator.as_u32());
+    w.put_zeros(30 * 4);
+
+    for rule in &rules.rules {
+        let mut rule = rule.clone();
+        let _ = rule.validate();
+        w.put_u32_be(rule.field.0);
+        w.put_u32_be(rule.action.0);
+        w.put_zeros(11 * 4);
+
+        match rule.field.field_type() {
+            SplFieldType::String => {
+                let s = match &rule.value {
+                    SplRuleValue::String(s) => s.as_str(),
+                    SplRuleValue::Numeric { .. } => "",
+                };
+                let utf16: Vec<u8> = s.encode_utf16().flat_map(|u| u.to_be_bytes()).collect();
+                w.put_u32_be(utf16.len() as u32);
+                w.put_bytes(&utf16);
+            }
+            _ => {
+                let (
+                    mut fromvalue,
+                    fromdate,
+                    fromunits,
+                    mut tovalue,
+                    todate,
+                    tounits,
+                    unk052,
+                    unk056,
+                    unk060,
+                    unk064,
+                    unk068,
+                ) = match &rule.value {
+                    SplRuleValue::Numeric {
+                        fromvalue,
+                        fromdate,
+                        fromunits,
+                        tovalue,
+                        todate,
+                        tounits,
+                        unk052,
+                        unk056,
+                        unk060,
+                        unk064,
+                        unk068,
+                    } => (
+                        *fromvalue, *fromdate, *fromunits, *tovalue, *todate, *tounits, *unk052,
+                        *unk056, *unk060, *unk064, *unk068,
+                    ),
+                    SplRuleValue::String(_) => (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+                };
+
+                if rule.field.field_type() == SplFieldType::Date
+                    && spl_date_needs_conversion(rule.action.0)
+                {
+                    fromvalue = unix_to_mac(fromvalue as i64) as u64;
+                    tovalue = unix_to_mac(tovalue as i64) as u64;
+                }
+
+                w.put_u32_be(0x44);
+                w.put_u64_be(fromvalue);
+                w.put_i64_be(fromdate);
+                w.put_u64_be(fromunits);
+                w.put_u64_be(tovalue);
+                w.put_i64_be(todate);
+                w.put_u64_be(tounits);
+                w.put_u32_be(unk052);
+                w.put_u32_be(unk056);
+                w.put_u32_be(unk060);
+                w.put_u32_be(unk064);
+                w.put_u32_be(unk068);
+            }
+        }
+    }
+
+    let total = (w.pos() - start) as u32;
+    w.fill_u32_le_at(total_pos, total);
+}
+
+/// Write one mhsd (type 2/3/5) with its mhlp and mhyp children.
+fn write_playlist_mhsd(
+    w: &mut Writer,
+    mhsd_type: u32,
+    playlists: &[&Playlist],
+    old_to_new: &std::collections::HashMap<u32, u32>,
+    _tz_offset: i32,
+) {
+    let mhsd_start = w.pos();
+    w.put_header(b"mhsd");
+    w.put_u32_le(40);
+    let mhsd_total_pos = w.pos();
+    w.put_u32_le(0xFFFF_FFFF);
+    w.put_u32_le(mhsd_type);
+    w.put_zeros(24);
+
+    // mhlp header (92 bytes total)
+    // Layout: "mhlp"(4) + hdr_size(4) + playlist_count(4) + zeros(80) = 92 bytes
+    // NOTE: mhlp has NO total_size field — the count is directly at offset 8.
+    let mhlp_start = w.pos();
+    w.put_header(b"mhlp");
+    w.put_u32_le(92);
+    w.put_u32_le(playlists.len() as u32); // playlist_count at offset +8
+    w.put_zeros(80); // padding: 4+4+4+80 = 92 bytes total
+
+    for pl in playlists {
+        let mhyp_start = w.pos();
+        let mhyp_header_len = 0x6c;
+        w.put_header(b"mhyp");
+        w.put_u32_le(mhyp_header_len); // hdr_size
+        let mhyp_total_pos = w.pos();
+        w.put_u32_le(0xFFFF_FFFF); // total (fill later)
+        let mhyp_mhod_count_pos = w.pos();
+        w.put_u32_le(0xFFFF_FFFF); // mhod_count (fill later)
+        let written_mhip_count = if mhsd_type == 5 {
+            0
+        } else {
+            pl.track_ids.len() as u32
+        };
+        w.put_u32_le(written_mhip_count); // mhip_count
+        w.put_u32_le(pl.is_master as u32); // is_master
+        w.put_u32_le(unix_to_mac(pl.timestamp)); // timestamp
+        w.put_u64_le(pl.id); // id
+        w.put_u32_le(0); // unk36
+        w.put_u16_le(1); // string MHOD count
+        w.put_u16_le(pl.is_podcast as u16); // podcast flag
+        w.put_u32_le(pl.sort_order); // sort_order
+        if mhsd_type == 5 {
+            w.put_zeros(32);
+            let subtype = pl.mhsd5_type.unwrap_or(0);
+            w.put_u16_le(subtype);
+            w.put_u16_le(subtype);
+            w.put_u32_le(0);
+            w.put_zeros(20);
+        } else {
+            w.put_zeros(60); // padding to 0x6c
+        }
+
+        debug_assert_eq!(w.pos() - mhyp_start, mhyp_header_len as usize);
+
+        // Write MHOD type 1 (title) and optional smart-playlist data.
+        write_string_mhod(w, MHOD_TITLE, &pl.name);
+        let mut mhod_count = 1u32;
+        if let Some(pref) = &pl.spl_pref {
+            write_splpref_mhod(w, pref);
+            mhod_count += 1;
+        }
+        if let Some(rules) = &pl.spl_rules {
+            write_splrules_mhod(w, rules);
+            mhod_count += 1;
+        }
+
+        if mhsd_type != 5 {
+            for (pos_idx, &old_track_id) in pl.track_ids.iter().enumerate() {
+                let new_track_id = old_to_new
+                    .get(&old_track_id)
+                    .copied()
+                    .unwrap_or(old_track_id);
+                let pos = (pos_idx + 1) as u32; // 1-based
+
+                let mhip_start = w.pos();
+                w.put_header(b"mhip");
+                w.put_u32_le(76); // hdr_size
+                let mhip_total_pos = w.pos();
+                w.put_u32_le(0xFFFF_FFFF); // total (fill later)
+                w.put_u32_le(1); // mhod_count
+                w.put_u32_le(0); // correlation_id
+                w.put_u32_le(new_track_id); // track_id
+                w.put_u32_le(unix_to_mac(pl.timestamp)); // timestamp
+                w.put_zeros(48); // padding to 76 bytes
+
+                write_mhod100(w, pos);
+
+                let mhip_total = (w.pos() - mhip_start) as u32;
+                w.fill_u32_le_at(mhip_total_pos, mhip_total);
+            }
+        }
+
+        let mhyp_total = (w.pos() - mhyp_start) as u32;
+        w.fill_u32_le_at(mhyp_total_pos, mhyp_total);
+        w.fill_u32_le_at(mhyp_mhod_count_pos, mhod_count);
+    }
+
+    let _ = mhlp_start; // mhlp total is not written (no total_size field in mhlp)
+    let mhsd_total = (w.pos() - mhsd_start) as u32;
+    w.fill_u32_le_at(mhsd_total_pos, mhsd_total);
+}
+
+// ---------------------------------------------------------------------------
 // Top-level parser — mirrors parse_fimp() in itdb_itunesdb.c
 // ---------------------------------------------------------------------------
 
@@ -1932,6 +3793,9 @@ fn parse_mhbd(r: &Reader<'_>) -> Result<ItunesDb> {
     //   +0x10  version      u32
     //   +0x14  mhsd_count   u32  — number of mhsd sections that follow
     //   +0x18  id           u64
+    //   +0x20  platform     u16  — 1=macOS, 2=Windows
+    //   +0x46  lang         u16  — e.g. 0x656e='en'
+    //   +0x48  pid          u64  — library persistent ID
     //   +0x6c  tz_offset    i32
     let mhbd_hlen = r
         .u32_at(4)
@@ -1945,6 +3809,10 @@ fn parse_mhbd(r: &Reader<'_>) -> Result<ItunesDb> {
     let id = r
         .u64_at(0x18)
         .ok_or_else(|| itunes_err("missing mhbd id"))?;
+    let platform = r.u16_at(0x20).unwrap_or(1);
+    let id_0x24 = r.u64_at(0x24).unwrap_or(0);
+    let lang = r.u16_at(0x46).unwrap_or(0x656e);
+    let pid = r.u64_at(0x48).unwrap_or(0);
     let tz_offset = r.i32_at(0x6c).unwrap_or(0);
 
     // Locate mhsd sections by type (find_mhsd in the C code).
@@ -1953,6 +3821,7 @@ fn parse_mhbd(r: &Reader<'_>) -> Result<ItunesDb> {
     let mhsd_3 = find_mhsd(r, 3, mhbd_hlen, mhsd_count);
     let mhsd_2 = find_mhsd(r, 2, mhbd_hlen, mhsd_count);
     let mhsd_5 = find_mhsd(r, 5, mhbd_hlen, mhsd_count);
+    let mhsd_9 = find_mhsd(r, 9, mhbd_hlen, mhsd_count);
 
     let tracks = parse_tracks(r, mhsd_1)?;
 
@@ -1966,13 +3835,31 @@ fn parse_mhbd(r: &Reader<'_>) -> Result<ItunesDb> {
         None => Vec::new(),
     };
 
+    // Parse the Genius CUID from mhsd type 9, if present.
+    // Layout: mhsd header (hdr_len bytes) followed by `mhsd_total - hdr_len`
+    // bytes of raw UTF-8 CUID data.  Mirrors `parse_genius_mhsd()`.
+    let genius_cuid = mhsd_9.and_then(|seek| {
+        let hdr_len = r.u32_at(seek + 4)? as usize;
+        let total_len = r.u32_at(seek + 8)? as usize;
+        let data_len = total_len.checked_sub(hdr_len)?;
+        let start = seek + hdr_len;
+        let bytes = r.data.get(start..start + data_len)?;
+        String::from_utf8(bytes.to_vec()).ok()
+    });
+
     Ok(ItunesDb {
         version,
         id,
         tz_offset,
+        pid,
+        lang,
+        platform,
+        genius_cuid,
+        id_0x24,
         tracks,
         playlists,
         mhsd5_playlists,
+        mountpoint: None,
     })
 }
 
@@ -2060,6 +3947,8 @@ fn parse_mhit(r: &Reader<'_>, seek: usize) -> Result<(Track, usize)> {
     let id = r.u32_at(seek + 16).unwrap_or(0);
     let visible = r.u32_at(seek + 20).unwrap_or(0) != 0;
     let filetype_marker = r.u32_at(seek + 24).unwrap_or(0);
+    let type1 = r.u8_at(seek + 28).unwrap_or(0);
+    let type2 = r.u8_at(seek + 29).unwrap_or(0);
     let compilation = r.u8_at(seek + 30).unwrap_or(0) != 0;
     let rating = r.u8_at(seek + 31).unwrap_or(0);
     let time_modified = mac_to_unix(r.u32_at(seek + 32).unwrap_or(0));
@@ -2071,6 +3960,7 @@ fn parse_mhit(r: &Reader<'_>, seek: usize) -> Result<(Track, usize)> {
     let bitrate = r.u32_at(seek + 56).unwrap_or(0);
     let sr_packed = r.u32_at(seek + 60).unwrap_or(0);
     let sample_rate = (sr_packed >> 16) as u16;
+    let sample_rate_low = (sr_packed & 0xffff) as u16;
     let volume = r.i32_at(seek + 64).unwrap_or(0);
     let start_time_ms = r.u32_at(seek + 68).unwrap_or(0);
     let stop_time_ms = r.u32_at(seek + 72).unwrap_or(0);
@@ -2271,6 +4161,9 @@ fn parse_mhit(r: &Reader<'_>, seek: usize) -> Result<(Track, usize)> {
 
     let track = Track {
         id,
+        type1,
+        type2,
+        sample_rate_low,
         title,
         ipod_path,
         album,
@@ -3094,11 +4987,10 @@ mod tests {
     fn add_remove_track_roundtrip() {
         let mut db = ItunesDb {
             version: 1,
-            id: 0,
-            tz_offset: 0,
             tracks: vec![],
             playlists: vec![],
             mhsd5_playlists: vec![],
+            ..Default::default()
         };
         let t = Track {
             id: 42,
@@ -3122,14 +5014,13 @@ mod tests {
     fn add_track_at_position() {
         let mut db = ItunesDb {
             version: 1,
-            id: 0,
-            tz_offset: 0,
             tracks: vec![Track {
                 id: 1,
                 ..Default::default()
             }],
             playlists: vec![],
             mhsd5_playlists: vec![],
+            ..Default::default()
         };
         let t = Track {
             id: 2,
@@ -3209,11 +5100,109 @@ mod tests {
     }
 
     #[test]
+    fn cp_get_dest_filename_reuses_existing_track_path() {
+        let dir = tempdir_fixture();
+        let actual_dir = dir.path().join("iPod_Control").join("Music").join("F00");
+        std::fs::create_dir_all(&actual_dir).unwrap();
+        let existing = actual_dir.join("already.mp3");
+        std::fs::write(&existing, b"track").unwrap();
+
+        let track = Track {
+            ipod_path: Some(":iPod_Control:Music:F00:already.mp3".into()),
+            ..Default::default()
+        };
+
+        let got = ItunesDb::cp_get_dest_filename(Some(&track), dir.path(), "source.MP3")
+            .expect("existing ipod_path should be reused");
+        assert_eq!(got, existing);
+    }
+
+    #[test]
+    fn cp_get_dest_filename_generates_unused_lowercase_suffix() {
+        let dir = tempdir_fixture();
+        let music = dir.path().join("iPod_Control").join("Music");
+        std::fs::create_dir_all(music.join("F00")).unwrap();
+        std::fs::create_dir_all(music.join("F01")).unwrap();
+
+        let got = ItunesDb::cp_get_dest_filename(None, dir.path(), "Artist/Song.MP3")
+            .expect("destination should be generated");
+        assert!(
+            got.starts_with(music.join("F00")) || got.starts_with(music.join("F01")),
+            "destination should live below one Music/Fnn directory: {}",
+            got.display()
+        );
+        let name = got.file_name().unwrap().to_string_lossy();
+        assert!(name.starts_with("libgpod"));
+        assert!(name.ends_with(".mp3"));
+        assert!(!got.exists(), "generated destination must be unused");
+    }
+
+    #[test]
+    fn cp_file_copies_bytes_to_destination() {
+        let dir = tempdir_fixture();
+        let source = dir.path().join("source.mp3");
+        let dest = dir.path().join("dest.mp3");
+        std::fs::write(&source, b"track bytes").unwrap();
+
+        cp_file(&source, &dest).expect("copy should succeed");
+
+        assert_eq!(std::fs::read(&dest).unwrap(), b"track bytes");
+    }
+
+    #[test]
+    fn cp_file_removes_destination_on_error() {
+        let dir = tempdir_fixture();
+        let missing_source = dir.path().join("missing.mp3");
+        let dest = dir.path().join("dest.mp3");
+        std::fs::write(&dest, b"old bytes").unwrap();
+
+        assert!(cp_file(&missing_source, &dest).is_err());
+
+        assert!(
+            !dest.exists(),
+            "itdb_cp removes the destination path after copy failure"
+        );
+    }
+
+    #[test]
+    fn finalize_copy_updates_track_transfer_fields() {
+        let dir = tempdir_fixture();
+        let actual_dir = dir.path().join("iPod_Control").join("Music").join("F00");
+        std::fs::create_dir_all(&actual_dir).unwrap();
+        let dest = actual_dir.join("libgpod123456.m4a");
+        std::fs::write(&dest, b"hello").unwrap();
+
+        let mut track = Track::default();
+        track
+            .finalize_copy(dir.path(), &dest)
+            .expect("copied destination should finalize");
+
+        assert!(track.transferred);
+        assert_eq!(track.size, 5);
+        assert_eq!(track.filetype_marker, 0x4d34_4120); // "M4A "
+        assert_eq!(
+            track.ipod_path.as_deref(),
+            Some(":iPod_Control:Music:F00:libgpod123456.m4a")
+        );
+    }
+
+    #[test]
+    fn finalize_copy_rejects_destination_outside_mountpoint() {
+        let dir = tempdir_fixture();
+        let other = tempdir_fixture();
+        let dest = other.path().join("song.mp3");
+        std::fs::write(&dest, b"hello").unwrap();
+
+        let mut track = Track::default();
+        assert!(track.finalize_copy(dir.path(), &dest).is_err());
+        assert!(!track.transferred);
+        assert!(track.ipod_path.is_none());
+    }
+
+    #[test]
     fn database_count_helpers_match_libgpod_contracts() {
         let db = ItunesDb {
             version: 1,
-            id: 0,
-            tz_offset: 0,
             tracks: vec![
                 Track {
                     id: 1,
@@ -3233,6 +5222,7 @@ mod tests {
             ],
             playlists: vec![playlist(1, "Master", vec![1, 2, 3])],
             mhsd5_playlists: vec![],
+            ..Default::default()
         };
 
         assert_eq!(db.tracks_number(), 3);
@@ -3263,8 +5253,6 @@ mod tests {
         podcasts.is_podcast = true;
         ItunesDb {
             version: 1,
-            id: 0,
-            tz_offset: 0,
             tracks: vec![
                 Track {
                     id: 10,
@@ -3289,6 +5277,7 @@ mod tests {
                 playlist(5, "Mixed", vec![10, 30]),
             ],
             mhsd5_playlists: vec![],
+            ..Default::default()
         }
     }
 
@@ -3510,12 +5499,10 @@ mod tests {
     #[test]
     fn master_playlist_must_be_first_entry() {
         let db = ItunesDb {
-            version: 1,
-            id: 0,
-            tz_offset: 0,
             tracks: vec![],
             playlists: vec![playlist(9, "Regular", vec![])],
             mhsd5_playlists: vec![],
+            ..Default::default()
         };
         assert!(db.master_playlist().is_none());
     }
@@ -3561,5 +5548,926 @@ mod tests {
 
         let dangling = playlist(11, "Dangling", vec![999]);
         assert!(!db.playlist_is_audiobooks(&dangling));
+    }
+
+    // -------------------------------------------------------------------------
+    // Slice 23: ItunesDb::new, Track::duplicate, ItunesDb::unlink_track
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn itunesdb_new_sets_libgpod_defaults() {
+        let db = ItunesDb::new();
+        assert_eq!(db.version, 0x13, "version must be 0x13 matching itdb_new()");
+        assert_ne!(db.id, 0, "id must be randomly generated");
+        assert_ne!(db.pid, 0, "pid must be randomly generated");
+        assert_eq!(db.lang, 0x656e, "lang must be 0x656e ('en')");
+        assert_eq!(db.platform, 1, "platform must be 1 (macOS)");
+        assert_eq!(db.tz_offset, 0);
+        assert!(db.genius_cuid.is_none());
+        assert!(db.tracks.is_empty());
+        assert!(db.playlists.is_empty());
+        assert!(db.mhsd5_playlists.is_empty());
+    }
+
+    #[test]
+    fn itunesdb_new_id_and_pid_are_distinct() {
+        let db = ItunesDb::new();
+        assert_ne!(
+            db.id, db.pid,
+            "id and pid within one new() call must differ"
+        );
+    }
+
+    #[test]
+    fn track_duplicate_deep_clones_all_string_fields() {
+        let original = Track {
+            id: 7,
+            title: Some("Hello".into()),
+            artist: Some("World".into()),
+            album: Some("Album".into()),
+            chapterdata: Some(crate::chapterdata::ChapterData {
+                chapters: vec![crate::chapterdata::Chapter {
+                    startpos: 1000,
+                    chaptertitle: Some("Ch 1".into()),
+                }],
+            }),
+            ..Default::default()
+        };
+        let dup = original.duplicate();
+        assert_eq!(dup.id, 7);
+        assert_eq!(dup.title, original.title);
+        assert_eq!(dup.artist, original.artist);
+        assert_eq!(dup.album, original.album);
+        assert_eq!(dup.chapterdata.as_ref().unwrap().chapters[0].startpos, 1000);
+    }
+
+    #[test]
+    fn unlink_track_removes_from_db_but_leaves_playlist_ids() {
+        let mut db = ItunesDb {
+            version: 1,
+            tracks: vec![
+                Track {
+                    id: 1,
+                    ..Default::default()
+                },
+                Track {
+                    id: 2,
+                    ..Default::default()
+                },
+            ],
+            playlists: vec![{
+                let mut pl = playlist(10, "All", vec![1, 2]);
+                pl.is_master = true;
+                pl
+            }],
+            mhsd5_playlists: vec![],
+            ..Default::default()
+        };
+
+        let unlinked = db.unlink_track(1);
+        assert!(unlinked.is_some());
+        assert_eq!(unlinked.unwrap().id, 1);
+        assert_eq!(db.tracks.len(), 1, "track removed from tracks list");
+        assert_eq!(
+            db.playlists[0].track_ids,
+            vec![1, 2],
+            "playlist still contains the now-absent ID (dangling)"
+        );
+
+        assert!(db.unlink_track(99).is_none(), "missing ID returns None");
+    }
+
+    #[test]
+    fn parse_mhbd_stores_pid_lang_platform() {
+        // Build a minimal mhbd with platform=2 (Windows), lang=0x6465 ('de'),
+        // pid=0xDEAD_BEEF_CAFE_BABE, version=0x13, one empty mhsd type-1
+        // section, and one empty mhsd type-2 section.
+        let mut hdr = vec![0u8; 0x60];
+        hdr[0..4].copy_from_slice(b"mhbd");
+        let hdr_len: u32 = 0x60;
+        hdr[4..8].copy_from_slice(&hdr_len.to_le_bytes()); // header_len
+        hdr[8..12].copy_from_slice(&(0x60u32 + 2 * 0x10).to_le_bytes()); // total_len (unused)
+        hdr[0x10..0x14].copy_from_slice(&0x13u32.to_le_bytes()); // version
+        hdr[0x14..0x18].copy_from_slice(&2u32.to_le_bytes()); // mhsd_count
+        hdr[0x18..0x20].copy_from_slice(&0xBEEF_CAFEu64.to_le_bytes()); // id (8 bytes)
+        hdr.resize(0x60, 0);
+        hdr[0x20..0x22].copy_from_slice(&2u16.to_le_bytes()); // platform = Windows
+        hdr[0x46..0x48].copy_from_slice(&0x6465u16.to_le_bytes()); // lang = 'de'
+        hdr[0x48..0x50].copy_from_slice(&0xDEAD_BEEF_CAFE_BABEu64.to_le_bytes()); // pid
+
+        // Append mhsd type-1 (track list, empty mhlt with 0 tracks).
+        // mhsd: magic(4) + hdr_len(4) + total_len(4) + type(4)
+        // mhlt: magic(4) + hdr_len(4) + total_len(4) + track_count(4)
+        let mhlt = {
+            let mut b = vec![0u8; 0x10];
+            b[0..4].copy_from_slice(b"mhlt");
+            b[4..8].copy_from_slice(&0x10u32.to_le_bytes());
+            b[8..12].copy_from_slice(&0x10u32.to_le_bytes());
+            b[12..16].copy_from_slice(&0u32.to_le_bytes());
+            b
+        };
+        let mhsd1 = {
+            let total = 0x10u32 + mhlt.len() as u32;
+            let mut b = vec![0u8; 0x10];
+            b[0..4].copy_from_slice(b"mhsd");
+            b[4..8].copy_from_slice(&0x10u32.to_le_bytes());
+            b[8..12].copy_from_slice(&total.to_le_bytes());
+            b[12..16].copy_from_slice(&1u32.to_le_bytes());
+            b.extend_from_slice(&mhlt);
+            b
+        };
+        // mhsd type-2 (playlist list, empty mhlp with 0 playlists).
+        let mhlp = {
+            let mut b = vec![0u8; 0x10];
+            b[0..4].copy_from_slice(b"mhlp");
+            b[4..8].copy_from_slice(&0x10u32.to_le_bytes());
+            b[8..12].copy_from_slice(&0x10u32.to_le_bytes());
+            b[12..16].copy_from_slice(&0u32.to_le_bytes());
+            b
+        };
+        let mhsd2 = {
+            let total = 0x10u32 + mhlp.len() as u32;
+            let mut b = vec![0u8; 0x10];
+            b[0..4].copy_from_slice(b"mhsd");
+            b[4..8].copy_from_slice(&0x10u32.to_le_bytes());
+            b[8..12].copy_from_slice(&total.to_le_bytes());
+            b[12..16].copy_from_slice(&2u32.to_le_bytes());
+            b.extend_from_slice(&mhlp);
+            b
+        };
+
+        let mut data = hdr;
+        data.extend_from_slice(&mhsd1);
+        data.extend_from_slice(&mhsd2);
+
+        let db = ItunesDb::parse(&data).unwrap();
+        assert_eq!(db.version, 0x13);
+        assert_eq!(db.platform, 2, "Windows platform");
+        assert_eq!(db.lang, 0x6465, "German language code");
+        assert_eq!(db.pid, 0xDEAD_BEEF_CAFE_BABE, "library persistent ID");
+        assert!(db.genius_cuid.is_none());
+    }
+
+    // ---- Serialize / round-trip tests (Slice 24) ----
+
+    /// Helper: build a minimal master playlist for round-trip tests.
+    fn make_master_playlist(track_ids: Vec<u32>) -> Playlist {
+        Playlist {
+            id: 1,
+            name: "Library".to_owned(),
+            is_master: true,
+            is_podcast: false,
+            sort_order: PLAYLIST_SORT_MANUAL,
+            timestamp: 0,
+            track_ids,
+            is_spl: false,
+            spl_pref: None,
+            spl_rules: None,
+            mhsd5_type: None,
+        }
+    }
+
+    #[test]
+    fn round_trip_empty_db() {
+        let mut db = ItunesDb::new();
+        db.add_playlist(make_master_playlist(vec![]), None);
+        let bytes = db.serialize().expect("serialize should succeed");
+        let parsed = ItunesDb::parse(&bytes).expect("parse should succeed");
+        assert_eq!(parsed.tracks.len(), 0);
+        assert_eq!(parsed.playlists.len(), 1);
+    }
+
+    #[test]
+    fn round_trip_with_tracks() {
+        let mut db = ItunesDb::new();
+        let track = Track {
+            id: 99,
+            title: Some("Test Song".into()),
+            artist: Some("Test Artist".into()),
+            album: Some("Test Album".into()),
+            sample_rate: 44100,
+            duration_ms: 12345,
+            dbid: 0xABCD,
+            ..Default::default()
+        };
+        db.tracks.push(track);
+        db.add_playlist(make_master_playlist(vec![99]), None);
+
+        let bytes = db.serialize().expect("serialize should succeed");
+        let parsed = ItunesDb::parse(&bytes).expect("parse should succeed");
+
+        assert_eq!(parsed.tracks.len(), 1);
+        let t = &parsed.tracks[0];
+        assert_eq!(t.title.as_deref(), Some("Test Song"));
+        assert_eq!(t.artist.as_deref(), Some("Test Artist"));
+        assert_eq!(t.album.as_deref(), Some("Test Album"));
+        assert_eq!(t.duration_ms, 12345);
+        assert_eq!(t.sample_rate, 44100);
+    }
+
+    #[test]
+    fn round_trip_track_ids_reassigned() {
+        let mut db = ItunesDb::new();
+        for i in 1u32..=3 {
+            db.tracks.push(Track {
+                id: i * 100, // non-sequential IDs
+                dbid: i as u64,
+                ..Default::default()
+            });
+        }
+        let bytes = db.serialize().expect("serialize should succeed");
+        let parsed = ItunesDb::parse(&bytes).expect("parse should succeed");
+
+        assert_eq!(parsed.tracks.len(), 3);
+        assert_eq!(parsed.tracks[0].id, 1);
+        assert_eq!(parsed.tracks[1].id, 2);
+        assert_eq!(parsed.tracks[2].id, 3);
+    }
+
+    #[test]
+    fn round_trip_checked_bit_inverted() {
+        let mut db_checked = ItunesDb::new();
+        db_checked.tracks.push(Track {
+            id: 1,
+            checked: true,
+            dbid: 1,
+            ..Default::default()
+        });
+        db_checked.add_playlist(make_master_playlist(vec![1]), None);
+
+        let bytes = db_checked.serialize().expect("serialize should succeed");
+        let parsed = ItunesDb::parse(&bytes).expect("parse should succeed");
+        assert!(parsed.tracks[0].checked, "checked=true should round-trip");
+
+        let mut db_unchecked = ItunesDb::new();
+        db_unchecked.tracks.push(Track {
+            id: 1,
+            checked: false,
+            dbid: 2,
+            ..Default::default()
+        });
+        db_unchecked.add_playlist(make_master_playlist(vec![1]), None);
+
+        let bytes2 = db_unchecked.serialize().expect("serialize should succeed");
+        let parsed2 = ItunesDb::parse(&bytes2).expect("parse should succeed");
+        assert!(
+            !parsed2.tracks[0].checked,
+            "checked=false should round-trip"
+        );
+    }
+
+    #[test]
+    fn serialize_mhbd_magic() {
+        let db = ItunesDb::new();
+        let bytes = db.serialize().expect("serialize should succeed");
+        assert_eq!(&bytes[0..4], b"mhbd", "should start with mhbd magic");
+        assert!(bytes.len() >= 244, "should be at least mhbd header size");
+    }
+
+    #[test]
+    fn round_trip_smart_playlist_pref_and_rules() {
+        let mut db = ItunesDb::new();
+        db.tracks.push(Track {
+            id: 42,
+            title: Some("Smart Match".into()),
+            artist: Some("ABBA".into()),
+            checked: true,
+            dbid: 42,
+            ..Default::default()
+        });
+        db.add_playlist(make_master_playlist(vec![42]), None);
+
+        let mut smart = Playlist::new("ABBA Picks", true);
+        smart.id = 7;
+        smart.spl_pref = Some(SplPref {
+            live_update: true,
+            check_rules: true,
+            check_limits: true,
+            limit_type: LimitType::Songs,
+            limit_sort: LimitSort::LowestRating,
+            limit_value: 12,
+            match_checked_only: true,
+        });
+        smart.spl_rules = Some(SplRules {
+            unk004: 0xCAFE,
+            match_operator: SplMatch::And,
+            rules: vec![SplRule {
+                field: SplField(FIELD_ARTIST),
+                action: SplAction(ACTION_IS_STRING),
+                value: SplRuleValue::String("ABBA".into()),
+            }],
+        });
+        db.add_playlist(smart, None);
+
+        let bytes = db.serialize().expect("serialize should succeed");
+        let parsed = ItunesDb::parse(&bytes).expect("parse should succeed");
+        let smart = parsed
+            .playlist_by_name("ABBA Picks")
+            .expect("smart playlist");
+
+        assert!(smart.is_spl);
+        let pref = smart.spl_pref.as_ref().expect("SPL pref should survive");
+        assert!(pref.live_update);
+        assert!(pref.check_rules);
+        assert!(pref.check_limits);
+        assert_eq!(pref.limit_type, LimitType::Songs);
+        assert_eq!(pref.limit_sort, LimitSort::LowestRating);
+        assert_eq!(pref.limit_value, 12);
+        assert!(pref.match_checked_only);
+
+        let rules = smart.spl_rules.as_ref().expect("SPL rules should survive");
+        assert_eq!(rules.unk004, 0xCAFE);
+        assert_eq!(rules.match_operator, SplMatch::And);
+        assert_eq!(rules.rules.len(), 1);
+        let rule = &rules.rules[0];
+        assert_eq!(rule.field, SplField(FIELD_ARTIST));
+        assert_eq!(rule.action, SplAction(ACTION_IS_STRING));
+        let SplRuleValue::String(s) = &rule.value else {
+            panic!("expected string SPL rule");
+        };
+        assert_eq!(s, "ABBA");
+    }
+
+    #[test]
+    fn round_trip_mhsd5_playlist_type_without_members() {
+        let mut db = ItunesDb::new();
+        let mut private = Playlist::new("Rentals", true);
+        private.id = 99;
+        private.track_ids = vec![1, 2, 3];
+        private.mhsd5_type = Some(6);
+        db.add_mhsd5_playlist(private, None);
+
+        let bytes = db.serialize().expect("serialize should succeed");
+        let parsed = ItunesDb::parse(&bytes).expect("parse should succeed");
+
+        assert_eq!(parsed.mhsd5_playlists_number(), 1);
+        let private = parsed.mhsd5_playlist_by_index(0).unwrap();
+        assert_eq!(private.name, "Rentals");
+        assert_eq!(private.mhsd5_type, Some(6));
+        assert!(private.is_spl);
+        assert!(
+            private.track_ids.is_empty(),
+            "libgpod writes type-5 playlist mhip_count as zero"
+        );
+    }
+
+    #[test]
+    fn playlist_is_mpl_and_is_podcasts_read_flags() {
+        let master = Playlist {
+            is_master: true,
+            is_podcast: false,
+            ..Playlist::new("Master", false)
+        };
+        assert!(master.is_mpl());
+        assert!(!master.is_podcasts());
+
+        let pods = Playlist {
+            is_master: false,
+            is_podcast: true,
+            ..Playlist::new("Podcasts", false)
+        };
+        assert!(!pods.is_mpl());
+        assert!(pods.is_podcasts());
+    }
+
+    #[test]
+    fn set_mpl_and_set_podcasts_write_flags() {
+        let mut pl = Playlist::new("Test", false);
+        assert!(!pl.is_mpl());
+        assert!(!pl.is_podcasts());
+
+        pl.set_mpl();
+        assert!(pl.is_master);
+        assert!(pl.is_mpl());
+
+        let mut pl2 = Playlist::new("Pods", false);
+        pl2.set_podcasts();
+        assert!(pl2.is_podcast);
+        assert!(pl2.is_podcasts());
+    }
+
+    #[test]
+    fn playlist_by_id_mut_allows_in_place_modification() {
+        let mut db = ItunesDb::new();
+        let pl = Playlist {
+            id: 42,
+            ..Playlist::new("Editable", false)
+        };
+        db.playlists.push(pl);
+
+        let found = db.playlist_by_id_mut(42).unwrap();
+        found.set_mpl();
+        assert!(db.playlists[0].is_master);
+
+        assert!(db.playlist_by_id_mut(99).is_none());
+    }
+
+    #[test]
+    fn write_file_round_trips_database() {
+        let mut db = ItunesDb::new();
+        db.tracks.push(Track {
+            id: 1,
+            title: Some("File Round-Trip".into()),
+            dbid: 0x1234,
+            ..Default::default()
+        });
+        db.add_playlist(make_master_playlist(vec![1]), None);
+
+        let dir = std::env::temp_dir();
+        let path = dir.join("rpodlib_write_file_test.itdb");
+        db.write_file(&path).expect("write_file should succeed");
+
+        let parsed = ItunesDb::parse_file(&path).expect("parse_file should read back");
+        assert_eq!(parsed.tracks.len(), 1);
+        assert_eq!(parsed.tracks[0].title.as_deref(), Some("File Round-Trip"));
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn write_file_produces_mhbd_header() {
+        let db = ItunesDb::new();
+        let dir = std::env::temp_dir();
+        let path = dir.join("rpodlib_write_file_magic_test.itdb");
+        db.write_file(&path).expect("write_file should succeed");
+
+        let bytes = std::fs::read(&path).expect("should be readable");
+        assert_eq!(
+            &bytes[0..4],
+            b"mhbd",
+            "written file should start with mhbd magic"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn rename_post_write_files_renames_play_counts() {
+        let dir = tempdir_fixture();
+        let itunes_dir = dir.path().join("iPod_Control").join("iTunes");
+        std::fs::create_dir_all(&itunes_dir).unwrap();
+
+        // Create a "Play Counts" file.
+        let plc = itunes_dir.join("Play Counts");
+        std::fs::write(&plc, b"data").unwrap();
+
+        ItunesDb::rename_post_write_files(dir.path()).expect("rename should succeed");
+
+        assert!(!plc.exists(), "Play Counts should have been renamed");
+        assert!(
+            itunes_dir.join("Play Counts.bak").exists(),
+            "Play Counts.bak should exist"
+        );
+    }
+
+    #[test]
+    fn rename_post_write_files_removes_otg_and_shuffle() {
+        let dir = tempdir_fixture();
+        let itunes_dir = dir.path().join("iPod_Control").join("iTunes");
+        std::fs::create_dir_all(&itunes_dir).unwrap();
+
+        let otg = itunes_dir.join("OTGPlaylistInfo");
+        let shu = itunes_dir.join("iTunesShuffle");
+        let ist = itunes_dir.join("iTunesStats");
+        std::fs::write(&otg, b"o").unwrap();
+        std::fs::write(&shu, b"s").unwrap();
+        std::fs::write(&ist, b"i").unwrap();
+
+        ItunesDb::rename_post_write_files(dir.path()).expect("rename should succeed");
+
+        assert!(!otg.exists(), "OTGPlaylistInfo should be removed");
+        assert!(!shu.exists(), "iTunesShuffle should be removed");
+        assert!(!ist.exists(), "iTunesStats should be removed");
+    }
+
+    #[test]
+    fn rename_post_write_files_ok_when_no_files_present() {
+        let dir = tempdir_fixture();
+        let itunes_dir = dir.path().join("iPod_Control").join("iTunes");
+        std::fs::create_dir_all(&itunes_dir).unwrap();
+
+        // No ancillary files — should succeed without error.
+        ItunesDb::rename_post_write_files(dir.path())
+            .expect("rename with no files should still succeed");
+    }
+
+    // -----------------------------------------------------------------------
+    // Slice 35: parse_from_mountpoint / write_to_mountpoint
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn parse_from_mountpoint_roundtrip() {
+        // Build a minimal mountpoint tree with iTunesDB.
+        let dir = tempdir_fixture();
+        let itunes_dir = dir.path().join("iPod_Control").join("iTunes");
+        std::fs::create_dir_all(&itunes_dir).unwrap();
+        let db_path = itunes_dir.join("iTunesDB");
+
+        let mut db = ItunesDb::new();
+        db.add_playlist(
+            Playlist {
+                id: 1,
+                name: "iPod".into(),
+                is_master: true,
+                is_podcast: false,
+                sort_order: PLAYLIST_SORT_MANUAL,
+                timestamp: 0,
+                track_ids: vec![],
+                is_spl: false,
+                spl_pref: None,
+                spl_rules: None,
+                mhsd5_type: None,
+            },
+            None,
+        );
+        db.write_file(&db_path).unwrap();
+
+        let parsed = ItunesDb::parse_from_mountpoint(dir.path())
+            .expect("parse_from_mountpoint should succeed");
+        assert_eq!(parsed.playlists.len(), 1);
+        assert_eq!(parsed.mountpoint.as_deref(), Some(dir.path()));
+    }
+
+    #[test]
+    fn parse_from_mountpoint_missing_db_returns_error() {
+        let dir = tempdir_fixture();
+        // No iTunes directory created — should fail gracefully.
+        let result = ItunesDb::parse_from_mountpoint(dir.path());
+        assert!(result.is_err(), "should error when no iTunesDB is present");
+    }
+
+    #[test]
+    fn write_to_mountpoint_writes_and_renames() {
+        let dir = tempdir_fixture();
+        let itunes_dir = dir.path().join("iPod_Control").join("iTunes");
+        std::fs::create_dir_all(&itunes_dir).unwrap();
+
+        // Leave a Play Counts file to verify rename_post_write_files runs.
+        let plc = itunes_dir.join("Play Counts");
+        std::fs::write(&plc, b"dummy").unwrap();
+
+        let mut db = ItunesDb::new();
+        db.mountpoint = Some(dir.path().to_owned());
+        db.add_playlist(
+            Playlist {
+                id: 1,
+                name: "iPod".into(),
+                is_master: true,
+                is_podcast: false,
+                sort_order: PLAYLIST_SORT_MANUAL,
+                timestamp: 0,
+                track_ids: vec![],
+                is_spl: false,
+                spl_pref: None,
+                spl_rules: None,
+                mhsd5_type: None,
+            },
+            None,
+        );
+        db.write_to_mountpoint().expect("write_to_mountpoint should succeed");
+
+        let db_path = itunes_dir.join("iTunesDB");
+        assert!(db_path.exists(), "iTunesDB should have been written");
+        let parsed = ItunesDb::parse_file(&db_path).expect("should parse the written DB");
+        assert_eq!(parsed.playlists.len(), 1);
+        // Play Counts should have been renamed.
+        assert!(!plc.exists(), "Play Counts should have been renamed to .bak");
+        assert!(itunes_dir.join("Play Counts.bak").exists());
+    }
+
+    #[test]
+    fn write_to_mountpoint_requires_mountpoint() {
+        let db = ItunesDb::default();
+        // No mountpoint — must return an error.
+        assert!(db.write_to_mountpoint().is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // Slice 36: cp_track_to_ipod
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn cp_track_to_ipod_copies_and_finalizes() {
+        let dir = tempdir_fixture();
+        let music_dir = dir
+            .path()
+            .join("iPod_Control")
+            .join("Music")
+            .join("F00");
+        std::fs::create_dir_all(&music_dir).unwrap();
+
+        // Write a tiny source file.
+        let src = dir.path().join("song.mp3");
+        std::fs::write(&src, b"audio_data").unwrap();
+
+        let mut db = ItunesDb::new();
+        db.mountpoint = Some(dir.path().to_owned());
+        let track = Track {
+            id: 1,
+            title: Some("Test".into()),
+            transferred: false,
+            ..Track::default()
+        };
+        db.tracks.push(track);
+
+        db.cp_track_to_ipod(1, &src)
+            .expect("cp_track_to_ipod should succeed");
+
+        let t = db.track_by_id(1).unwrap();
+        assert!(t.transferred);
+        assert!(t.ipod_path.is_some(), "ipod_path should be set");
+        assert_eq!(t.size, 10);
+    }
+
+    #[test]
+    fn cp_track_to_ipod_noop_when_transferred() {
+        let dir = tempdir_fixture();
+        let src = dir.path().join("song.mp3");
+        std::fs::write(&src, b"x").unwrap();
+
+        let mut db = ItunesDb::new();
+        db.mountpoint = Some(dir.path().to_owned());
+        db.tracks.push(Track {
+            id: 1,
+            transferred: true,
+            ..Track::default()
+        });
+
+        // Should return Ok without touching the filesystem.
+        db.cp_track_to_ipod(1, &src)
+            .expect("no-op copy should succeed");
+    }
+
+    #[test]
+    fn cp_track_to_ipod_requires_mountpoint() {
+        let dir = tempdir_fixture();
+        let src = dir.path().join("x.mp3");
+        std::fs::write(&src, b"x").unwrap();
+
+        let mut db = ItunesDb::new();
+        db.tracks.push(Track {
+            id: 1,
+            transferred: false,
+            ..Track::default()
+        });
+
+        assert!(db.cp_track_to_ipod(1, &src).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // Slice 37: ChapterData MHOD serialization
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn chapterdata_mhod_round_trip() {
+        use crate::chapterdata::{Chapter, ChapterData};
+
+        let mut db = ItunesDb::new();
+        let mut cd = ChapterData::new();
+        cd.add_chapter(1000, "Intro");
+        cd.add_chapter(60_000, "Chapter 1");
+        let track = Track {
+            id: 1,
+            title: Some("Audiobook".into()),
+            chapterdata: Some(cd.clone()),
+            transferred: true,
+            ..Track::default()
+        };
+        db.tracks.push(track);
+        db.add_playlist(
+            Playlist {
+                id: 1,
+                name: "iPod".into(),
+                is_master: true,
+                is_podcast: false,
+                sort_order: PLAYLIST_SORT_MANUAL,
+                timestamp: 0,
+                track_ids: vec![1],
+                is_spl: false,
+                spl_pref: None,
+                spl_rules: None,
+                mhsd5_type: None,
+            },
+            None,
+        );
+        let bytes = db.serialize().expect("serialize should succeed");
+        let parsed = ItunesDb::parse(&bytes).expect("parse should succeed");
+
+        let t = &parsed.tracks[0];
+        let parsed_cd = t.chapterdata.as_ref().expect("chapterdata should survive round-trip");
+        assert_eq!(parsed_cd.chapters.len(), 2);
+        assert_eq!(parsed_cd.chapters[0].startpos, 1000);
+        assert_eq!(parsed_cd.chapters[0].chaptertitle.as_deref(), Some("Intro"));
+        assert_eq!(parsed_cd.chapters[1].startpos, 60_000);
+        assert_eq!(parsed_cd.chapters[1].chaptertitle.as_deref(), Some("Chapter 1"));
+    }
+
+    #[test]
+    fn chapterdata_mhod_unicode_title() {
+        use crate::chapterdata::ChapterData;
+
+        let mut db = ItunesDb::new();
+        let mut cd = ChapterData::new();
+        cd.add_chapter(500, "第一章"); // Japanese: "Chapter 1"
+        let track = Track {
+            id: 1,
+            chapterdata: Some(cd),
+            transferred: true,
+            ..Track::default()
+        };
+        db.tracks.push(track);
+        db.add_playlist(
+            Playlist {
+                id: 1,
+                name: "iPod".into(),
+                is_master: true,
+                is_podcast: false,
+                sort_order: PLAYLIST_SORT_MANUAL,
+                timestamp: 0,
+                track_ids: vec![1],
+                is_spl: false,
+                spl_pref: None,
+                spl_rules: None,
+                mhsd5_type: None,
+            },
+            None,
+        );
+        let bytes = db.serialize().unwrap();
+        let parsed = ItunesDb::parse(&bytes).unwrap();
+        let t = &parsed.tracks[0];
+        let cd = t.chapterdata.as_ref().unwrap();
+        assert_eq!(cd.chapters[0].chaptertitle.as_deref(), Some("第一章"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Slice 38: iTunesSD write path
+    // -----------------------------------------------------------------------
+
+    fn minimal_shuffle_db() -> ItunesDb {
+        let mut db = ItunesDb {
+            version: 0x13,
+            ..ItunesDb::default()
+        };
+        let track = Track {
+            id: 1,
+            title: Some("Track One".into()),
+            artist: Some("Artist A".into()),
+            album: Some("Album X".into()),
+            ipod_path: Some(":Music:F00:track1.mp3".into()),
+            start_time_ms: 0,
+            stop_time_ms: 180_000,
+            volume: 0,
+            filetype: Some("MPEG audio file".into()),
+            dbid: 0xABCD1234_u64,
+            transferred: true,
+            ..Track::default()
+        };
+        db.tracks.push(track);
+        db.add_playlist(
+            Playlist {
+                id: 42,
+                name: "iPod".into(),
+                is_master: true,
+                is_podcast: false,
+                sort_order: PLAYLIST_SORT_MANUAL,
+                timestamp: 0,
+                track_ids: vec![1],
+                is_spl: false,
+                spl_pref: None,
+                spl_rules: None,
+                mhsd5_type: None,
+            },
+            None,
+        );
+        db
+    }
+
+    #[test]
+    fn itunessd_new_format_has_bdhs_magic() {
+        let db = minimal_shuffle_db();
+        let bytes = db.serialize_itunessd(false).expect("serialize should succeed");
+        assert_eq!(&bytes[0..4], b"bdhs", "file must start with bdhs magic");
+    }
+
+    #[test]
+    fn itunessd_new_format_bdhs_size_is_64() {
+        let db = minimal_shuffle_db();
+        let bytes = db.serialize_itunessd(false).unwrap();
+        let bdhs_size = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        assert_eq!(bdhs_size, 64, "bdhs header must be exactly 64 bytes");
+    }
+
+    #[test]
+    fn itunessd_new_format_trackcnt_in_bdhs() {
+        let db = minimal_shuffle_db();
+        let bytes = db.serialize_itunessd(false).unwrap();
+        let trackcnt = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        assert_eq!(trackcnt, 1, "bdhs track count must match track list length");
+    }
+
+    #[test]
+    fn itunessd_new_format_hths_follows_bdhs() {
+        let db = minimal_shuffle_db();
+        let bytes = db.serialize_itunessd(false).unwrap();
+        // hths must start at offset 64 (immediately after bdhs).
+        assert_eq!(&bytes[64..68], b"hths", "hths must immediately follow bdhs");
+        // bdhs[36] must hold the absolute offset of hths.
+        let hths_offset = u32::from_le_bytes(bytes[36..40].try_into().unwrap());
+        assert_eq!(hths_offset, 64, "bdhs[36] must point to hths");
+    }
+
+    #[test]
+    fn itunessd_new_format_rths_magic_and_path() {
+        let db = minimal_shuffle_db();
+        let bytes = db.serialize_itunessd(false).unwrap();
+        // hths header: 4 magic + 4 size + 4 trackcnt + 8 unknown + 4 track[0] offset = 24 bytes.
+        // hths starts at 64, so first track offset field is at 64 + 20 = 84.
+        let track0_off = u32::from_le_bytes(bytes[84..88].try_into().unwrap()) as usize;
+        assert_eq!(&bytes[track0_off..track0_off + 4], b"rths", "first track must have rths magic");
+        // Path starts at rths + 4 magic + 4 size + 4 start + 4 stop + 4 volume + 4 filetype = rths+24.
+        let path_start = track0_off + 24;
+        let path_bytes = &bytes[path_start..path_start + 22]; // ":Music:F00:track1.mp3" → "/Music/F00/track1.mp3" = 21 chars
+        // The ':' characters should have been replaced by '/'.
+        assert!(
+            !path_bytes.contains(&b':'),
+            "iPod path colons must be replaced with slashes in rths"
+        );
+        assert!(path_bytes.starts_with(b"/Music/F00/track1.mp3"),
+            "rths path must match ipod_path with colons converted to slashes");
+    }
+
+    #[test]
+    fn itunessd_new_format_skip_flag_is_inverted() {
+        let mut db = minimal_shuffle_db();
+        db.tracks[0].skip_when_shuffling = true;
+        let bytes = db.serialize_itunessd(false).unwrap();
+        // Find rths for track 0.
+        let track0_off = u32::from_le_bytes(bytes[84..88].try_into().unwrap()) as usize;
+        // skip_when_shuffling byte is at rths + 4 + 4*5 + 256 + 4 = rths + 284.
+        let skip_byte = bytes[track0_off + 284];
+        // skip_when_shuffling=true → byte 0 (inverted: "don't skip" = false in iTunesSD).
+        assert_eq!(skip_byte, 0, "skip=true in Track must write 0 in iTunesSD (inverted)");
+
+        db.tracks[0].skip_when_shuffling = false;
+        let bytes2 = db.serialize_itunessd(false).unwrap();
+        let skip_byte2 = bytes2[track0_off + 284];
+        assert_eq!(skip_byte2, 1, "skip=false in Track must write 1 in iTunesSD (inverted)");
+    }
+
+    #[test]
+    fn itunessd_2g_format_starts_with_track_count() {
+        let db = minimal_shuffle_db();
+        let bytes = db.serialize_itunessd(true).expect("2G serialize should succeed");
+        // First 3 bytes = track count as 24-bit BE.
+        let count = ((bytes[0] as u32) << 16) | ((bytes[1] as u32) << 8) | bytes[2] as u32;
+        assert_eq!(count, 1, "2G header track count must be 1");
+        // Bytes 3..6 = 0x010600.
+        assert_eq!(bytes[3], 0x01);
+        assert_eq!(bytes[4], 0x06);
+        assert_eq!(bytes[5], 0x00);
+    }
+
+    #[test]
+    fn itunessd_write_file_creates_itunessd() {
+        let dir = tempdir_fixture();
+        let itunes_dir = dir.path().join("iPod_Control").join("iTunes");
+        std::fs::create_dir_all(&itunes_dir).unwrap();
+        let sd_path = itunes_dir.join("iTunesSD");
+
+        let db = minimal_shuffle_db();
+        db.write_itunessd_file(&sd_path, false)
+            .expect("write_itunessd_file should succeed");
+
+        assert!(sd_path.exists(), "iTunesSD must exist after write");
+        let bytes = std::fs::read(&sd_path).unwrap();
+        assert_eq!(&bytes[0..4], b"bdhs", "written iTunesSD must start with bdhs");
+    }
+
+    fn tempdir_fixture() -> std::sync::Arc<TempDirGuard> {
+        std::sync::Arc::new(TempDirGuard::new())
+    }
+
+    struct TempDirGuard {
+        path: std::path::PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new() -> Self {
+            use std::time::{SystemTime, UNIX_EPOCH};
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos();
+            let path = std::env::temp_dir().join(format!("rpodlib_test_{}", ts));
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+        fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.path).ok();
+        }
     }
 }

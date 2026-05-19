@@ -77,7 +77,7 @@ impl Builder {
     }
 
     fn push_zeros(&mut self, n: usize) {
-        self.0.extend(std::iter::repeat(0u8).take(n));
+        self.0.extend(std::iter::repeat_n(0u8, n));
     }
 
     /// Overwrite 4 bytes at `pos` with a LE u32 (used to backfill total_len).
@@ -775,6 +775,7 @@ fn playlist_ordering_by_position() {
 
 /// Emit one minimal mhit header (0x9c bytes) with specified field values,
 /// followed by MHOD entries for title (UTF-8) and artist (UTF-16 LE).
+#[allow(clippy::too_many_arguments)]
 fn push_mhit_with_fields(
     b: &mut Builder,
     id: u32,

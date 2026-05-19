@@ -49,9 +49,19 @@ Out of scope for the current slices:
 | `gtkpod-libgpod/src/itdb_playlist.c` sort comparators (`compTitle` … `compLowestRating`) | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb_playlist.c` playlist lookup/membership helpers | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb_playlist.c` playlist construction/add/move/remove | `src/itunesdb.rs` |
+| `gtkpod-libgpod/src/itdb_itunesdb.c` `playcounts_init` | `src/playcounts.rs` |
 | `gtkpod-libgpod/src/itdb_zlib.c` `itdb_zlib_check_decompress_fimp` (inflate path) | `src/zlib.rs` |
 | `gtkpod-libgpod/src/itdb_itunesdb.c` `mhsd` type-5 playlist read path | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb_itunesdb.c` `process_OTG_file` | `src/itunesdb.rs` |
+| `gtkpod-libgpod/src/itdb_itunesdb.c` write path (`mk_mhbd`, `mk_mhlt`, `mk_mhit`, `mk_mhod`, `mk_mhlp`, `mk_mhyp`, `mk_mhip`, `mk_mhla`, `mk_mhia`, `mk_mhli`, `mk_mhii`) | `src/itunesdb.rs` |
+| `gtkpod-libgpod/src/itdb_itunesdb.c` `itdb_write_file` | `src/itunesdb.rs` |
+| `gtkpod-libgpod/src/itdb_itunesdb.c` `itdb_rename_files` | `src/itunesdb.rs` |
+| `gtkpod-libgpod/src/itdb_itunesdb.c` `itdb_cp_get_dest_filename`, `itdb_cp`, `itdb_cp_finalize` | `src/itunesdb.rs` |
+| `gtkpod-libgpod/src/itdb_device.c` `itdb_device_get_checksum_type` | `src/device.rs` |
+| `gtkpod-libgpod/src/itdb_itunesdb.c` `itdb_parse` (mountpoint entry point) | `src/itunesdb.rs` |
+| `gtkpod-libgpod/src/itdb_itunesdb.c` `itdb_write` (mountpoint write entry point) | `src/itunesdb.rs` |
+| `gtkpod-libgpod/src/itdb_itunesdb.c` `itdb_cp_track_to_ipod` | `src/itunesdb.rs` |
+| `gtkpod-libgpod/src/itdb_itunesdb.c` `itdb_chapterdata_build_chapter_blob_internal` | `src/itunesdb.rs` |
 
 ## Parity Decisions
 
@@ -90,6 +100,17 @@ Out of scope for the current slices:
   direct converted path first, then falls back to component-by-component
   case repair. On case-insensitive filesystems this may return the requested
   casing, matching libgpod's exact-first `g_file_test` branch.
+- `ItunesDb::cp_get_dest_filename` mirrors `itdb_cp_get_dest_filename` for
+  caller-supplied mountpoints: an existing resolved `Track.ipod_path` wins;
+  otherwise a fresh unused `libgpodNNNNNN.ext` path is selected under a random
+  consecutive `Music/Fnn` directory, preserving the source suffix in lowercase.
+- `Track::finalize_copy` mirrors `itdb_cp_finalize`: it requires the copied
+  destination to exist below the mountpoint, marks the track transferred, sets
+  byte size, derives the four-byte uppercase `filetype_marker` from the suffix,
+  and stores the mount-relative destination in colon-separated iPod path form.
+- `cp_file` mirrors `itdb_cp`: it streams bytes from the source to the chosen
+  destination, creates or truncates the destination, and removes the destination
+  path when any copy step fails.
 - `iTunesDB` discovery checks `iTunesCDB` first, matching libgpod's compressed
   database preference.
 - Music directory counting stops at the first missing `Fnn` entry and uses the
@@ -103,6 +124,43 @@ Out of scope for the current slices:
   to `ModelNumStr`, then returns the libgpod invalid/unknown sentinels.
 - Podcast support and iPhone-family detection follow `SysInfoExtended` when
   present and otherwise use libgpod's generation fallback switches.
+- Checksum type selection mirrors `itdb_device_get_checksum_type`: a present
+  `SysInfoExtended.DBVersion` takes precedence (`0..=2` none, `3` hash58,
+  `4` hash72, `5` hashAB, other values unknown), otherwise generation fallback
+  selects hash58/hash72/hashAB for the same model families as libgpod.
+
+## iTunesSD (iPod Shuffle) Write Parity Decisions
+
+- `serialize_itunessd(is_2g_shuffle)` selects between the old 24-bit Shuffle 2G format
+  and the newer bdhs/hths/rths/hphs/lphs format, mirroring `is_shuffle_2g()` in the C
+  code.  Callers derive `is_2g_shuffle` from `DeviceCapabilities::shadow_db_version() == 1`
+  (matching `ITDB_SHADOW_DB_V1`).
+- The bdhs header is always 64 bytes; `fix_header` (not `fix_short_header`) writes its
+  size at `bdhs+8` rather than `bdhs+4`.  The hths/rths/hphs/lphs headers use
+  `fix_short_header` (size at `header+4`).
+- Absolute file offsets for track list (`bdhs+36`) and playlist list (`bdhs+40`) are
+  backfilled during hths/hphs construction, matching the C `put32lint_seek` calls.
+- Track ordering mirrors `prepare_itdb_for_write()`: master-playlist members appear first
+  (in MPL order), then non-MPL tracks in their original `self.tracks` order.
+- Per-track album_id and artist_id are assigned sequentially at write time using the same
+  first-seen grouping logic as `serialize()`.
+- `skip_when_shuffling` is inverted in rths records (1 = skip, opposite of the iTunesDB
+  bit sense), matching the C comment "This field has the exact opposite value as in the
+  iTunesDB".  The 2G format does NOT invert the field.
+- Playlist track indices in lphs reference 0-based positions in the MPL-ordered track
+  list, mirroring C's `while (id != ctr->dbid) tracknum++` loop.  Tracks are identified
+  by `dbid` when non-zero, falling back to `id` for tracks without a unique dbid.
+- Non-standard (audiobook + podcast) track counts in bdhs and lphs match the
+  `ITDB_MEDIATYPE_AUDIOBOOK | ITDB_MEDIATYPE_PODCAST` check in the C code.
+- Only `self.playlists` (not `mhsd5_playlists`) appear in the iTunesSD, matching
+  libgpod's public playlist list.
+- Dangling playlist `track_ids` are silently skipped in lphs; the written member count
+  reflects only resolved indices (C cannot have dangling pointers but the parity is
+  equivalent for clean databases).
+- `write_itunessd_file` uses a `.tmp` sibling rename for atomic replacement, matching
+  `write_file`'s strategy.
+- `write_shuffle_to_mountpoint` mirrors `itdb_shuffle_write()`: writes `iTunesSD` then
+  calls `rename_post_write_files`, but omits `itdb_fsync()` (out of scope).
 
 ## iTunesCDB Decompression Parity Decisions
 
@@ -122,6 +180,83 @@ Out of scope for the current slices:
   updated, matching C behaviour where only `cts->length` is set.
 - `ItunesDb::parse` auto-detects the compression flag and decompresses
   transparently; callers do not need a separate `parse_cdb` entry point.
+
+## Slice 24: iTunesDB Write Path (ItunesDb::serialize)
+
+Implemented `ItunesDb::serialize(&self) -> crate::Result<Vec<u8>>` in `src/itunesdb.rs`,
+mirroring `itdb_write_file_internal` from `gtkpod-libgpod/src/itdb_itunesdb.c`.
+
+**New struct fields:**
+
+- `Track`: `type1: u8` (VBR flag, mhit +0x1C), `type2: u8` (format flag, mhit +0x1D),
+  `sample_rate_low: u16` (low 16 bits of packed sample-rate field).
+- `ItunesDb`: `id_0x24: u64` (unknown ID at mhbd +0x24, written into mhbd header and
+  each mhit at +0x124).
+
+**New private helpers:**
+
+- `unix_to_mac(t: i64) -> u32`: inverse of `mac_to_unix`, adds `MAC_EPOCH_DIFF`.
+- `Writer` struct: byte-level append-only buffer with seek-back fill via
+  `fill_u32_le_at`.
+- `write_string_mhod`: emits a UTF-16 LE string MHOD (types 1–31), 40-byte header
+  plus UTF-16 payload.
+- `write_mhod100`: emits a playlist-position MHOD (type 100), 32 bytes total.
+- `write_playlist_mhsd`: emits mhsd + mhlp + (mhyp + mhip records) for one playlist
+  section.
+
+**Serialize output order (mhsd count = 8; 9 with genius_cuid):**
+
+1. mhbd header (244 bytes)
+2. mhsd type 1 → mhlt → mhit records (one per track, 584-byte fixed header + string MHODs)
+3. mhsd type 3 → mhlp → ALL playlists (preferred by parser over type 2)
+4. mhsd type 2 → empty mhlp (format compat stub)
+5. mhsd type 5 → mhsd5_playlists
+6. mhsd type 4 → mhla → one mhia per unique album_id
+7. mhsd type 8 → mhli → one mhii per unique artist_id
+8. mhsd type 6 → empty stub (total = hdr_size = 40)
+9. mhsd type 10 → empty stub
+10. (optional) mhsd type 9 → genius CUID bytes
+
+**Parity decisions:**
+
+- All playlists are written to mhsd type 3. The Rust parser prefers type 3 over type 2,
+  so type 2 is written as an empty stub for format compatibility. Real iTunesDB files
+  use one or the other; we always provide type 3 for reliable round-trip.
+- mhlt and mhlp headers are exactly 92 bytes (`magic + hdr_size + count + 80 zeros`);
+  there is no total_size field in these section-list headers, unlike mhsd/mhit/mhyp.
+- Track IDs are reassigned sequentially (1-based) at write time without mutating `self`.
+- Album/artist/composer grouping IDs are computed at write time from unique key groups.
+- Mac timestamps use `unix_to_mac`: identity inverse of the read-path `mac_to_unix`.
+- `checked` bit is inverted on write: `0` = checked, `1` = unchecked.
+- mhit fixed header is exactly 0x248 (584) bytes, followed by per-track string MHODs.
+- Hash72/hashAB checksums and zlib compression are NOT written (zeros in header).
+- The `0x808080808080LL` magic at mhit +0x134 is written as LE u64 `0x0000_8080_8080_8080`.
+- Five new round-trip tests added: `round_trip_empty_db`, `round_trip_with_tracks`,
+  `round_trip_track_ids_reassigned`, `round_trip_checked_bit_inverted`,
+  `serialize_mhbd_magic`.
+
+## Slice 25: Smart Playlist and mhsd5 Write Parity
+
+Extended playlist serialization in `src/itunesdb.rs` to preserve smart playlist
+metadata on write.
+
+**Parity decisions:**
+
+- Smart playlists now emit MHOD type 50 (`SplPref`) and type 51 (`SplRules`)
+  when those fields are present, matching libgpod's `write_playlist` path.
+- The embedded `SLst` block for smart rules is written big-endian, including
+  per-rule fields and values, matching `mk_mhod`.
+- Date rules with absolute-date action types convert Unix timestamps back to
+  Mac epoch values before writing; parsing converts them back to Unix.
+- Rule validation is applied on a cloned rule before writing so Rust callers do
+  not see mutation from serialization.
+- `LimitSort` values preserve the high-bit "opposite" flag via the same split
+  byte fields as libgpod.
+- `mhsd` type-5 playlists now use the 108-byte `mhyp` header, preserve
+  `mhsd5_type`, and write zero `mhip` entries, matching libgpod's private
+  playlist section behavior.
+- Added round-trip tests for smart playlist pref/rule preservation and mhsd5
+  playlist subtype preservation.
 
 ## Timezone Parity Decisions
 
@@ -151,10 +286,12 @@ Out of scope for the current slices:
 
 - The read path ports `mhbd` → `mhsd` (types 1, 2, 3) → `mhlt`/`mhlp` →
   `mhit`/`mhyp`/`mhip` from `itdb_itunesdb.c`.
-- Smart playlists (mhsd type 5) and genius data (type 9) are skipped; the
-  public structs do not expose SPL rule fields.
-- Play Counts file merging, hash72 extraction, and zlib decompression are out of
-  scope; `ItunesDb::parse` operates on raw (uncompressed) bytes only.
+- Normal smart playlists and private `mhsd` type-5 playlists are parsed into
+  typed `SplPref`/`SplRules` fields.
+- Genius data (mhsd type 9) is parsed as a raw CUID string.
+- Hash72/hashAB extraction remains out of scope. `ItunesDb::parse` auto-detects
+  and inflates compressed `iTunesCDB` input, but serialization still writes an
+  uncompressed database.
 - Playlist track ordering reproduces libgpod's sort-then-prepend idiom: mhip
   entries are sorted ascending by the `track_pos` value in their attached
   MHOD type-100 entry, matching the observable list order in libgpod.
@@ -171,8 +308,8 @@ Out of scope for the current slices:
   when `header_len >= 0x148`, matching the iTunes 6+ block.
 - `mhii_link` (sparse-artwork back-reference for fat-nano / iPod Classic) is
   extracted when `header_len >= 0x184`.
-- `recent_playcount` comes from Play Counts file merging, which is out of scope;
-  the field is not present in `Track`.
+- `recent_playcount` and `recent_skipcount` are populated by the Play Counts
+  merge helpers, not by the iTunesDB parser itself.
 
 ## Track Lookup and Playlist Sorting Parity Decisions
 
@@ -322,6 +459,10 @@ Out of scope for the current slices:
   1. `"Play Counts"` binary (`mhdp`/`pdhm` magic) — positional merge by track order.
   2. `"iTunesStats"` binary (Shuffle-specific) — positional merge.
   3. `"PlayCounts.plist"` XML — merge by `track.dbid` (via `persistentID` key).
+- `merge_playcounts_from_dir` mirrors the file-discovery wrapper around those
+  parsers: lookup uses libgpod's case-repair behavior, the first present file
+  wins, and a too-small higher-priority file is treated as empty without
+  falling through to lower-priority files.
 - The `mhdp` parser accepts both little-endian (`mhdp`) and big-endian (`pdhm`) files,
   toggling all integer reads uniformly, matching `fcontents_set_reversed`.
 - Files smaller than `0x60` bytes are treated as empty (no entries), matching the C
@@ -355,6 +496,28 @@ Out of scope for the current slices:
   `g_list_nth_data(fimp->itdb->tracks, num)`. Dangling indexes are rejected.
 - Empty OTG files add no playlist. Non-empty files append a normal manual-sort
   playlist named by the caller, or `"OTG Playlist"` when no name is supplied.
+
+## Database Constructor Parity Decisions
+
+- `ItunesDb::new()` mirrors `itdb_new()`: sets `version=0x13`, generates random
+  `id` and `pid` using XorShift64 seeded from the system nanosecond clock.
+- `id` and `pid` are guaranteed to differ within one `new()` call by seeding
+  the second call's exclusion set with the already-generated `id`, matching the
+  spirit of libgpod's two independent `g_random_int()` pairs.
+- The three `priv` fields that libgpod's write path reads — `platform` (mhbd
+  offset `0x20`), `lang` (`0x46`), `pid` (`0x48`) — are now parsed from the
+  binary and stored on `ItunesDb`.  Fields absent from a short header default
+  to `platform=1`, `lang=0x656e`, `pid=0`.
+- `genius_cuid` is parsed from `mhsd` type 9 as a UTF-8 string of length
+  `mhsd_total − mhsd_hdr_len`.  Non-UTF-8 payloads are silently discarded,
+  matching libgpod's `g_utf8_validate` guard before handing strings to callers.
+- `Track::duplicate()` is a thin alias for `.clone()`.  Rust's `#[derive(Clone)]`
+  already deep-copies all `Option<String>` and `Option<ChapterData>` fields,
+  so there is no semantic difference from `itdb_track_duplicate()` beyond the
+  absence of a back-pointer (Rust tracks have no `itdb` field).
+- `ItunesDb::unlink_track()` mirrors `itdb_track_unlink()`: removes from the
+  tracks `Vec` but does not update any playlist's `track_ids`.  The `track->itdb
+  = NULL` side-effect has no Rust equivalent since `Track` has no back-pointer.
 
 ## Completed Slices
 
@@ -479,3 +642,190 @@ Out of scope for the current slices:
     `rpodlib_track_filename_on_ipod`. Tests cover colon/slash conversion,
     direct path lookup, case-repair fallback, missing paths, and C ABI null
     handling.
+
+23. ~~Database constructor, private mhbd fields, and track unlink~~ — **done**
+    (`src/itunesdb.rs`, `src/ffi.rs`, `include/rpodlib.h`).
+    Adds `ItunesDb::new()` (mirrors `itdb_new()`: version `0x13`, random
+    non-colliding `id` and `pid`, `lang=0x656e`, `platform=1`),
+    `ItunesDb::Default` (all-zero base for test struct literals),
+    `Track::duplicate()` (mirrors `itdb_track_duplicate()`, delegates to
+    `.clone()` since `Track: Clone`), and `ItunesDb::unlink_track()` (mirrors
+    `itdb_track_unlink()`: removes from `tracks` vec but leaves playlist
+    `track_ids` entries intact, returning the unlinked `Track`).  Adds three
+    previously-unread mhbd header fields — `platform` (offset `0x20`), `lang`
+    (`0x46`), `pid` (`0x48`) — and parses `genius_cuid` from `mhsd` type 9.
+    FFI adds `rpodlib_itunesdb_new` and `rpodlib_itunesdb_unlink_track`.
+    Five unit tests cover default values, `id`/`pid` non-collision, deep
+    clone fidelity, unlink semantics (dangling playlist IDs preserved), and
+    parsed `platform`/`lang`/`pid` field values.
+
+25. ~~Playlist type predicates, setters, and lifecycle FFI wrappers~~ — **done**
+    (`src/itunesdb.rs`, `src/ffi.rs`, `include/rpodlib.h`).
+    Adds `Playlist::is_mpl()` and `Playlist::is_podcasts()` (mirrors
+    `itdb_playlist_is_mpl()` / `itdb_playlist_is_podcasts()`; aliases for
+    `is_master` / `is_podcast` fields), `Playlist::set_mpl()` (mirrors
+    `itdb_playlist_set_mpl()`, sets `is_master = true`), and
+    `Playlist::set_podcasts()` (mirrors `itdb_playlist_set_podcasts()`,
+    sets `is_podcast = true`).  Adds `ItunesDb::playlist_by_id_mut`
+    (crate-private helper for in-place mutation).  FFI adds
+    `rpodlib_playlist_is_mpl` and `rpodlib_playlist_is_podcasts` (named
+    aliases for the existing `is_master`/`is_podcast` predicates),
+    `rpodlib_itunesdb_set_playlist_mpl` and
+    `rpodlib_itunesdb_set_playlist_podcasts` (set flags via DB ID lookup),
+    `rpodlib_itunesdb_remove_playlist` (mirrors both `itdb_playlist_remove`
+    and `itdb_playlist_unlink` — Rust ownership transfer unifies the C
+    free/no-free distinction), and `rpodlib_itunesdb_move_playlist` (mirrors
+    `itdb_playlist_move`).  Five unit tests cover predicate reads, setter
+    writes, mutable lookup, FFI null-safety, and remove/move round-trips.
+
+26. ~~Database file write and post-write file cleanup~~ — **done**
+    (`src/itunesdb.rs`, `src/ffi.rs`, `include/rpodlib.h`).
+    Adds `ItunesDb::write_file(path: &Path) -> Result<()>` (mirrors
+    `itdb_write_file()` from `itdb_itunesdb.c`: serializes via
+    `ItunesDb::serialize` and writes atomically via a `.tmp` sibling
+    renamed into place) and `ItunesDb::rename_post_write_files(mountpoint:
+    &Path) -> Result<()>` (mirrors `itdb_rename_files()`: locates the iTunes
+    control directory, renames `"Play Counts"` → `"Play Counts.bak"`, and
+    removes `"OTGPlaylistInfo"`, `"iTunesShuffle"`, and `"iTunesStats"` when
+    present; absent files are silently skipped; the first I/O error is
+    returned).  FFI adds `rpodlib_itunesdb_write_file(db, path) -> int` and
+    `rpodlib_rename_post_write_files(mountpoint) -> int`, both returning `1`
+    on success and `0` on NULL input or failure.  Five unit tests cover:
+    `write_file` content round-trip, `mhbd` magic in the written file, Play
+    Counts rename, OTGPlaylistInfo/iTunesShuffle/iTunesStats removal, and
+    no-op success when no ancillary files are present.
+
+27. ~~Device checksum type selection~~ — **done**
+    (`src/device.rs`, `src/ffi.rs`, `include/rpodlib.h`).
+    Adds `ChecksumType`, `IpodGeneration::checksum_type_without_sysinfo`,
+    and `DeviceCapabilities::checksum_type`, matching libgpod's
+    `itdb_device_get_checksum_type` precedence rules. FFI exposes
+    `rpodlib_generation_checksum_type` and `rpodlib_device_caps_checksum_type`
+    with libgpod-compatible integer values (`-1` unknown, `0` none, `1`
+    hash58, `2` hash72, `3` hashAB). Four tests cover generation fallback,
+    `DBVersion` precedence, unknown generations, and NULL-sysinfo parity.
+
+28. ~~Copy destination selection and post-copy track finalization~~ — **done**
+    (`src/itunesdb.rs`).
+    Adds `ItunesDb::cp_get_dest_filename` (mirrors
+    `itdb_cp_get_dest_filename`) and `Track::finalize_copy` (mirrors
+    `itdb_cp_finalize`). Destination selection reuses an existing resolvable
+    `ipod_path`, otherwise chooses an unused `libgpodNNNNNN.ext` filename below
+    a random `Music/Fnn` directory and lowercases the source suffix. Finalization
+    validates that the copied file exists below the mountpoint, then updates
+    `transferred`, `size`, uppercase four-byte `filetype_marker`, and the
+    colon-separated `ipod_path`. Four unit tests cover existing-path reuse,
+    generated unused destinations, metadata updates, and rejection of files
+    outside the mountpoint.
+
+29. ~~C ABI wrappers for copy destination and post-copy finalization~~ — **done**
+    (`src/ffi.rs`, `include/rpodlib.h`).
+    Adds `rpodlib_itunesdb_cp_get_dest_filename`, returning an owned destination
+    path for a borrowed optional track plus explicit mountpoint/source filename,
+    and `rpodlib_itunesdb_track_finalize_copy`, which mutates an existing track
+    by ID through the owning database after a copied file lands on the iPod.
+    The ABI requires an explicit mountpoint because `rpodlib` does not yet model
+    libgpod's mutable device mountpoint. Two FFI tests cover generated lowercase
+    copy destinations, NULL-input handling, transfer-state updates, and
+    colon-separated `ipod_path` finalization.
+
+30. ~~C ABI wrapper for raw copy helper~~ — **done**
+    (`src/itunesdb.rs`, `src/ffi.rs`, `include/rpodlib.h`).
+    Adds `cp_file` and `rpodlib_cp`, mirroring `itdb_cp`: bytes are streamed
+    from source to destination, the destination is created or truncated, and the
+    destination path is removed on copy failure. Tests cover successful byte
+    copying, destination cleanup after failure, and ABI NULL-input handling.
+
+31. ~~Play Counts file discovery wrapper~~ — **done** (`src/playcounts.rs`,
+    `src/lib.rs`).
+    Adds `PlayCountsSource` and `merge_playcounts_from_dir`, mirroring
+    `playcounts_init()` over an already-resolved iTunes directory. The helper
+    searches `"Play Counts"`, `"iTunesStats"`, and `"PlayCounts.plist"` with
+    case-repair path lookup, merges the first usable source into a mutable
+    track slice, returns which source was used, and preserves libgpod's
+    no-fallback behavior when a higher-priority file exists but is too small.
+    Three tests cover source priority with case repair, tiny-file fallback
+    blocking, and plist merging by `dbid`.
+
+33. ~~Public time-conversion helpers~~ — **done** (`src/itunesdb.rs`, `src/ffi.rs`,
+    `include/rpodlib.h`).
+    Adds `time_get_mac_time() -> i64` (returns `SystemTime::now()` as Unix seconds),
+    `time_mac_to_host(t) -> i64` (identity no-op), and `time_host_to_mac(t) -> i64`
+    (identity no-op), mirroring the deprecated `itdb_time_*` family in
+    `itdb_itunesdb.c`.  Since libgpod 0.6 the "mac time" and "host time"
+    representations are both plain Unix timestamps, so the conversion functions are
+    no-ops kept only for API surface completeness.  FFI exposes
+    `rpodlib_time_get_mac_time`, `rpodlib_time_mac_to_host`, and
+    `rpodlib_time_host_to_mac`.  Three unit tests cover return-value sign, identity
+    round-trip for positive/negative/zero inputs.
+
+34. ~~ItunesDb Clone, duplicate, mountpoint, and musicdirs_number~~ — **done**
+    (`src/itunesdb.rs`, `src/ffi.rs`, `include/rpodlib.h`).
+    Adds `Clone` to `ItunesDb` (all constituent types were already `Clone`);
+    `ItunesDb::duplicate() -> Self` delegates to `.clone()`, providing a real
+    deep-copy where `itdb_duplicate()` in C is an unimplemented stub returning
+    NULL.  Adds `pub mountpoint: Option<PathBuf>` to `ItunesDb`, with
+    `set_mountpoint(mp: Option<PathBuf>)` and `get_mountpoint() -> Option<&Path>`
+    mirroring `itdb_set_mountpoint`/`itdb_get_mountpoint`.  Adds
+    `musicdirs_number(&self) -> usize` mirroring `itdb_musicdirs_number()`:
+    delegates to `musicdirs_number_by_mountpoint`; unlike the C cache it
+    re-scans on each call so the struct stays freely `Clone`-able without
+    interior mutability.  FFI adds `rpodlib_itunesdb_set_mountpoint`,
+    `rpodlib_itunesdb_get_mountpoint`, `rpodlib_itunesdb_musicdirs_number`, and
+    `rpodlib_itunesdb_duplicate`.  Eight unit tests cover set/get round-trip,
+    NULL-clear semantics, zero count when no mountpoint is set, independent
+    clone mutation, and NULL-input guards.
+
+32. ~~C ABI wrapper for Play Counts merge discovery~~ — **done**
+    (`src/ffi.rs`, `include/rpodlib.h`).
+    Adds `rpodlib_itunesdb_merge_playcounts_from_dir`, which applies the
+    already-ported `playcounts_init()` priority chain to an existing
+    `RpodlibItunesDb` handle and returns a small source code:
+    `0` no source/empty winner, `1` `"Play Counts"`, `2` `"iTunesStats"`,
+    `3` `"PlayCounts.plist"`, and `-1` for NULL, parse, or I/O errors.
+    Adds `rpodlib_track_recent_play_count` and
+    `rpodlib_track_recent_skip_count` so C callers can observe the per-sync
+    deltas in addition to cumulative `play_count`. One FFI unit test covers
+    source reporting, track mutation, recent counters, and NULL-input guards.
+
+35. ~~Mountpoint-based parse and write~~ — **done** (`src/itunesdb.rs`).
+    Adds `ItunesDb::parse_from_mountpoint(mountpoint: &Path) -> Result<Self>`
+    (mirrors `itdb_parse()`: searches for `iTunesCDB` first then `iTunesDB`
+    via `get_itunesdb_path`, parses the found file, and sets
+    `self.mountpoint`) and `ItunesDb::write_to_mountpoint(&self) -> Result<()>`
+    (mirrors `itdb_write()` sans artwork/`libimobiledevice`: resolves the
+    iTunes directory, writes `iTunesDB` atomically via `write_file`, then
+    calls `rename_post_write_files`).  Four unit tests cover successful
+    round-trip from mountpoint, missing-DB error, post-write rename, and
+    missing-mountpoint error.
+
+36. ~~`cp_track_to_ipod` convenience wrapper~~ — **done** (`src/itunesdb.rs`).
+    Adds `ItunesDb::cp_track_to_ipod(track_id: u32, filename: &Path) -> Result<()>`,
+    mirroring `itdb_cp_track_to_ipod()`: early-returns when the track is
+    already transferred, otherwise calls `cp_get_dest_filename` + `cp_file`
+    + `Track::finalize_copy` in sequence.  Requires `self.mountpoint`.
+    Three unit tests cover successful copy with metadata update, no-op when
+    already transferred, and error when mountpoint is absent.
+
+37. ~~ChapterData MHOD serialization~~ — **done** (`src/itunesdb.rs`).
+    Ports `itdb_chapterdata_build_chapter_blob_internal` from `itdb_itunesdb.c`:
+    adds `write_mhod_chapterdata` which emits an MHOD type-17 entry containing
+    the big-endian QuickTime `sean` atom (`chap` children + `hedr` sentinel).
+    The serialize path now includes chapter data in the per-track MHOD list
+    when `Track::chapterdata` is non-empty, completing write-path parity for
+    audiobook and enhanced-podcast tracks.  Also adds `Writer::put_u16_be`
+    and `Writer::fill_u32_be_at` to support big-endian backfill.  Two unit
+    tests cover round-trip fidelity (startpos, title) and Unicode chapter
+    titles (CJK).
+
+38. ~~iPod Shuffle (iTunesSD) write path~~ — **done** (`src/itunesdb.rs`,
+    `src/ffi.rs`, `include/rpodlib.h`).
+    Ports `itdb_shuffle_write_file()` and `itdb_shuffle_write()` from
+    `itdb_itunesdb.c`.  Adds `ItunesDb::serialize_itunessd(is_2g_shuffle: bool)`,
+    `ItunesDb::write_itunessd_file`, and `ItunesDb::write_shuffle_to_mountpoint`.
+    Also adds `Writer::put_u24_be` and `pub const MEDIA_TYPE_PODCAST`.
+    FFI exports `rpodlib_itunesdb_write_itunessd_file` and
+    `rpodlib_itunesdb_write_shuffle_to_mountpoint`.
+    Eight unit tests cover: bdhs magic and size, track count, hths offset,
+    rths magic and path conversion, skip_when_shuffling inversion, 2G track
+    count header, and file-write output.
