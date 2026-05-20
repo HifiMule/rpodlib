@@ -470,7 +470,7 @@ impl SplMatch {
         }
     }
 
-    fn as_u32(self) -> u32 {
+    pub(crate) fn as_u32(self) -> u32 {
         match self {
             SplMatch::And => 0,
             SplMatch::Or => 1,
@@ -501,7 +501,7 @@ impl LimitType {
         }
     }
 
-    fn as_u8(self) -> u8 {
+    pub(crate) fn as_u8(self) -> u8 {
         match self {
             Self::Minutes => 0x01,
             Self::Mb => 0x02,
@@ -556,7 +556,7 @@ impl LimitSort {
         }
     }
 
-    fn as_u32(self) -> u32 {
+    pub(crate) fn as_u32(self) -> u32 {
         match self {
             Self::Random => 0x02,
             Self::SongName => 0x03,
@@ -2423,7 +2423,7 @@ impl ItunesDb {
             .ok_or_else(|| itunes_err("ItunesDb::cp_track_to_ipod requires a mountpoint to be set"))?
             .to_owned();
 
-        if self.track_by_id(track_id).map_or(false, |t| t.transferred) {
+        if self.track_by_id(track_id).is_some_and(|t| t.transferred) {
             return Ok(());
         }
 
@@ -2487,6 +2487,15 @@ impl ItunesDb {
         let existing_dbids: std::collections::HashSet<u64> =
             self.tracks.iter().map(|t| t.dbid).collect();
         track.apply_defaults(device_supports_video, &existing_dbids);
+        // Assign a unique non-zero id when the caller left it at zero.
+        // This mirrors the 1-based sequential IDs assigned at write time, but
+        // gives callers a stable in-memory key for playlist membership before
+        // serialization. The serialize path will reassign IDs sequentially, so
+        // this value is only meaningful until the DB is written.
+        if track.id == 0 {
+            let max_id = self.tracks.iter().map(|t| t.id).max().unwrap_or(0);
+            track.id = max_id.saturating_add(1).max(1);
+        }
         match pos {
             Some(i) => self.tracks.insert(i.min(self.tracks.len()), track),
             None => self.tracks.push(track),
@@ -2878,7 +2887,7 @@ impl ItunesDb {
     pub fn musicdirs_number(&self) -> usize {
         self.mountpoint
             .as_ref()
-            .map(|mp| musicdirs_number_by_mountpoint(mp))
+            .map(musicdirs_number_by_mountpoint)
             .unwrap_or(0)
     }
 
@@ -3034,6 +3043,13 @@ impl Playlist {
         };
         self.track_ids.remove(pos);
         true
+    }
+
+    /// Return the number of tracks in this playlist.
+    ///
+    /// Mirrors `itdb_playlist_tracks_number()` in `itdb_playlist.c`.
+    pub fn tracks_number(&self) -> usize {
+        self.track_ids.len()
     }
 
     /// Return `true` when this is the master playlist.
@@ -3209,6 +3225,20 @@ pub fn cp_file(from_file: impl AsRef<Path>, to_file: impl AsRef<Path>) -> crate:
 }
 
 impl Track {
+    /// Create a new empty track with `visible = true` and all other fields
+    /// zeroed / `None`.
+    ///
+    /// Mirrors `itdb_track_new()` in `itdb_track.c`, which allocates a
+    /// zero-initialised `Itdb_Track` and sets `track->visible = 1`.
+    /// Artwork and chapter sub-objects are handled differently in Rust:
+    /// `chapterdata` defaults to `None` and artwork is out of scope.
+    pub fn new() -> Self {
+        Self {
+            visible: true,
+            ..Default::default()
+        }
+    }
+
     /// Apply default field values that iTunes / libgpod set automatically when
     /// a track is added to a database.
     ///
@@ -4886,6 +4916,15 @@ mod tests {
     }
 
     // ---- Track mutation (itdb_track.c) ----
+
+    #[test]
+    fn track_new_sets_visible_true() {
+        let t = Track::new();
+        assert!(t.visible, "itdb_track_new sets visible=1");
+        assert_eq!(t.id, 0);
+        assert!(t.title.is_none());
+        assert!(!t.transferred);
+    }
 
     #[test]
     fn apply_defaults_mp3_sets_unk126_unk144() {

@@ -88,6 +88,27 @@ typedef struct RpodlibPlaylist RpodlibPlaylist;
  */
 typedef struct RpodlibTrackList RpodlibTrackList;
 
+/**
+ * Opaque handle for a Track that has been constructed but not yet inserted
+ * into any database.
+ *
+ * Created by rpodlib_track_new; freed by rpodlib_track_free, or ownership
+ * transferred (and pointer invalidated) by rpodlib_itunesdb_add_track.
+ * Do NOT free after rpodlib_itunesdb_add_track returns.
+ */
+typedef struct RpodlibOwnedTrack RpodlibOwnedTrack;
+
+/**
+ * Opaque handle for a Playlist that has been constructed but not yet inserted
+ * into any database.
+ *
+ * Created by rpodlib_playlist_new or rpodlib_playlist_duplicate; freed by
+ * rpodlib_playlist_free, or ownership transferred (and pointer invalidated)
+ * by rpodlib_itunesdb_playlist_add.
+ * Do NOT free after rpodlib_itunesdb_playlist_add returns.
+ */
+typedef struct RpodlibOwnedPlaylist RpodlibOwnedPlaylist;
+
 /* -------------------------------------------------------------------------
  * SortOrder constants
  *
@@ -927,6 +948,122 @@ uint32_t rpodlib_track_track_number(const RpodlibTrack *track);
 int rpodlib_track_transferred(const RpodlibTrack *track);
 
 /* -------------------------------------------------------------------------
+ * Owned Track lifecycle — mirrors itdb_track_new / itdb_track_add
+ *
+ * Typical usage:
+ *   RpodlibOwnedTrack *t = rpodlib_track_new();
+ *   rpodlib_owned_track_set_title(t, "My Song");
+ *   rpodlib_owned_track_set_artist(t, "Artist Name");
+ *   // ... set other fields ...
+ *   uint32_t id = rpodlib_itunesdb_add_track(db, t, 0, -1);
+ *   // t is now invalid — do NOT free it.
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Create a new empty track with visible=1 and all other fields zeroed.
+ *
+ * Mirrors itdb_track_new().  Free unused tracks with rpodlib_track_free.
+ * To add the track to a database, pass it to rpodlib_itunesdb_add_track,
+ * which consumes and invalidates this pointer.
+ */
+RpodlibOwnedTrack *rpodlib_track_new(void);
+
+/**
+ * Free an owned track that was NOT passed to rpodlib_itunesdb_add_track.
+ * NULL is a no-op.  Do NOT call after rpodlib_itunesdb_add_track.
+ */
+void rpodlib_track_free(RpodlibOwnedTrack *track);
+
+/** Set the track title.  Pass NULL to clear. */
+void rpodlib_owned_track_set_title(RpodlibOwnedTrack *track, const char *value);
+/** Set the artist name.  Pass NULL to clear. */
+void rpodlib_owned_track_set_artist(RpodlibOwnedTrack *track, const char *value);
+/** Set the album name.  Pass NULL to clear. */
+void rpodlib_owned_track_set_album(RpodlibOwnedTrack *track, const char *value);
+/** Set the album artist.  Pass NULL to clear. */
+void rpodlib_owned_track_set_album_artist(RpodlibOwnedTrack *track, const char *value);
+/** Set the composer.  Pass NULL to clear. */
+void rpodlib_owned_track_set_composer(RpodlibOwnedTrack *track, const char *value);
+/** Set the genre.  Pass NULL to clear. */
+void rpodlib_owned_track_set_genre(RpodlibOwnedTrack *track, const char *value);
+/** Set the filetype string (e.g. "MPEG audio file").  Pass NULL to clear. */
+void rpodlib_owned_track_set_filetype(RpodlibOwnedTrack *track, const char *value);
+/** Set the comment.  Pass NULL to clear. */
+void rpodlib_owned_track_set_comment(RpodlibOwnedTrack *track, const char *value);
+/** Set the colon-separated iPod path.  Pass NULL to clear. */
+void rpodlib_owned_track_set_ipod_path(RpodlibOwnedTrack *track, const char *value);
+
+/** Set the track duration in milliseconds. */
+void rpodlib_owned_track_set_duration_ms(RpodlibOwnedTrack *track, uint32_t value);
+/** Set the track number within its album. */
+void rpodlib_owned_track_set_track_number(RpodlibOwnedTrack *track, uint32_t value);
+/** Set the total track count for the album. */
+void rpodlib_owned_track_set_track_count(RpodlibOwnedTrack *track, uint32_t value);
+/** Set the disc number. */
+void rpodlib_owned_track_set_disc_number(RpodlibOwnedTrack *track, uint32_t value);
+/** Set the disc count. */
+void rpodlib_owned_track_set_disc_count(RpodlibOwnedTrack *track, uint32_t value);
+/** Set the release year. */
+void rpodlib_owned_track_set_year(RpodlibOwnedTrack *track, uint32_t value);
+/** Set the bitrate in kbps. */
+void rpodlib_owned_track_set_bitrate(RpodlibOwnedTrack *track, uint32_t value);
+/** Set the sample rate in Hz. */
+void rpodlib_owned_track_set_sample_rate(RpodlibOwnedTrack *track, uint16_t value);
+/** Set the file size in bytes. */
+void rpodlib_owned_track_set_size(RpodlibOwnedTrack *track, uint32_t value);
+/** Set the play count. */
+void rpodlib_owned_track_set_play_count(RpodlibOwnedTrack *track, uint32_t value);
+/** Set the star rating (0–100; iTunes uses multiples of 20). */
+void rpodlib_owned_track_set_rating(RpodlibOwnedTrack *track, uint8_t value);
+/** Set the BPM. */
+void rpodlib_owned_track_set_bpm(RpodlibOwnedTrack *track, uint16_t value);
+/** Set the media type (1=audio, 2=video, 4=podcast). */
+void rpodlib_owned_track_set_media_type(RpodlibOwnedTrack *track, uint32_t value);
+/** Set the volume adjustment. */
+void rpodlib_owned_track_set_volume(RpodlibOwnedTrack *track, int32_t value);
+/** Set the time the track was added (Unix timestamp). */
+void rpodlib_owned_track_set_time_added(RpodlibOwnedTrack *track, int64_t value);
+/** Set the time the track was last modified (Unix timestamp). */
+void rpodlib_owned_track_set_time_modified(RpodlibOwnedTrack *track, int64_t value);
+/** Set the unique database ID.  When 0, rpodlib_itunesdb_add_track auto-assigns. */
+void rpodlib_owned_track_set_dbid(RpodlibOwnedTrack *track, uint64_t value);
+/** Set visible flag (non-zero = visible on device). */
+void rpodlib_owned_track_set_visible(RpodlibOwnedTrack *track, int value);
+/** Set compilation flag (non-zero = part of a compilation). */
+void rpodlib_owned_track_set_compilation(RpodlibOwnedTrack *track, int value);
+/** Set the checked/enabled flag (non-zero = checked in iTunes). */
+void rpodlib_owned_track_set_checked(RpodlibOwnedTrack *track, int value);
+
+/**
+ * Add an owned track to a database, applying default field values.
+ *
+ * Mirrors itdb_track_add().  The database takes ownership of track; the
+ * RpodlibOwnedTrack pointer is invalidated after this call — do NOT free it.
+ *
+ * pos is 0-based; pass -1 to append at the end.
+ * device_supports_video should be non-zero for iPod Video / Classic.
+ *
+ * Returns the assigned track id (always >= 1) on success, 0 on NULL input.
+ */
+uint32_t rpodlib_itunesdb_add_track(RpodlibItunesDb *db,
+                                    RpodlibOwnedTrack *track,
+                                    int device_supports_video,
+                                    int32_t pos);
+
+/**
+ * Add a track (by id) to a playlist (by id) in the given database.
+ *
+ * Mirrors itdb_playlist_add_track().
+ * pos is 0-based; pass -1 to append at the end.
+ *
+ * Returns 1 on success, 0 on NULL db or if either ID is not found.
+ */
+int rpodlib_itunesdb_playlist_add_track(RpodlibItunesDb *db,
+                                        uint64_t playlist_id,
+                                        uint32_t track_id,
+                                        int32_t pos);
+
+/* -------------------------------------------------------------------------
  * Playlist field accessors
  *
  * All functions return 0 / NULL when playlist is NULL.
@@ -1053,6 +1190,415 @@ int32_t rpodlib_itunesdb_musicdirs_number(const RpodlibItunesDb *db);
  * @return    New independent handle, or NULL on failure.
  */
 RpodlibItunesDb *rpodlib_itunesdb_duplicate(const RpodlibItunesDb *db);
+
+/* ---------------------------------------------------------------------------
+ * ChapterData — mirrors itdb_chapterdata.c
+ * ---------------------------------------------------------------------------
+ *
+ * Ownership rules:
+ *   - Pointers from rpodlib_chapterdata_new() are OWNED — free with
+ *     rpodlib_chapterdata_free(), or transfer ownership to a track via
+ *     rpodlib_owned_track_set_chapterdata().
+ *   - Pointers from rpodlib_track_chapterdata() are BORROWED — valid only
+ *     while the owning RpodlibItunesDb is alive.  Do NOT free them.
+ */
+
+/** Opaque chapter-data handle. */
+typedef struct RpodlibChapterData RpodlibChapterData;
+
+/** Create a new empty ChapterData.  Free with rpodlib_chapterdata_free().
+ *  Mirrors itdb_chapterdata_new(). */
+RpodlibChapterData *rpodlib_chapterdata_new(void);
+
+/** Free an owned ChapterData.  NULL is a no-op.
+ *  Mirrors itdb_chapterdata_free().  Do NOT call on borrowed pointers. */
+void rpodlib_chapterdata_free(RpodlibChapterData *cd);
+
+/** Return the number of chapters.  Returns 0 on NULL. */
+uint32_t rpodlib_chapterdata_chapter_count(const RpodlibChapterData *cd);
+
+/** Return the start position (ms) of chapter idx.  Returns 0 on NULL or
+ *  out-of-bounds. */
+uint32_t rpodlib_chapterdata_chapter_startpos(const RpodlibChapterData *cd,
+                                               uint32_t idx);
+
+/** Return the title of chapter idx as a newly-allocated C string that the
+ *  caller must free with rpodlib_string_free().  Returns NULL when cd is NULL,
+ *  idx is out of bounds, or the chapter has no title. */
+char *rpodlib_chapterdata_chapter_title(const RpodlibChapterData *cd,
+                                        uint32_t idx);
+
+/** Append a chapter with startpos (ms) and title.  NULL cd or NULL title is a
+ *  no-op.  Mirrors itdb_chapterdata_add_chapter(). */
+void rpodlib_chapterdata_add_chapter(RpodlibChapterData *cd,
+                                     uint32_t startpos,
+                                     const char *title);
+
+/** Remove the chapter at zero-based idx.  NULL cd or out-of-bounds idx is a
+ *  no-op.  Mirrors itdb_chapterdata_remove_chapter(). */
+void rpodlib_chapterdata_remove_chapter(RpodlibChapterData *cd, uint32_t idx);
+
+/** Remove all chapters from cd.  NULL cd is a no-op.
+ *  Mirrors itdb_chapterdata_remove_chapters(). */
+void rpodlib_chapterdata_remove_all(RpodlibChapterData *cd);
+
+/** Return a BORROWED pointer to the track's chapter data, or NULL if none.
+ *  Valid only while the owning RpodlibItunesDb is alive.  Do NOT free. */
+const RpodlibChapterData *rpodlib_track_chapterdata(const RpodlibTrack *track);
+
+/** Set chapter data on an owned (not-yet-added) track, transferring ownership
+ *  of cd to the track.  Pass NULL to clear.  After this call, cd is invalid.
+ *  Mirrors track->chapterdata = chapterdata. */
+void rpodlib_owned_track_set_chapterdata(RpodlibOwnedTrack *track,
+                                         RpodlibChapterData *cd);
+
+/* ---------------------------------------------------------------------------
+ * Playlist track count
+ * ---------------------------------------------------------------------------
+ */
+
+/** Return the number of tracks in the playlist.  Returns 0 on NULL.
+ *  Mirrors itdb_playlist_tracks_number(). */
+uint32_t rpodlib_playlist_tracks_number(const RpodlibPlaylist *playlist);
+
+/* ---------------------------------------------------------------------------
+ * Track removal — mirrors itdb_track_remove
+ * ---------------------------------------------------------------------------
+ */
+
+/** Remove the track with track_id from the database and drop it.  Does NOT
+ *  remove it from playlists.  Returns 1 on success, 0 on NULL or not found.
+ *  Mirrors itdb_track_remove(). */
+int rpodlib_itunesdb_remove_track(RpodlibItunesDb *db, uint32_t track_id);
+
+/* ---------------------------------------------------------------------------
+ * Smart playlist field-type constants — mirrors ItdbSPLFieldType in itdb.h
+ * ---------------------------------------------------------------------------
+ */
+#define RPODLIB_SPLFT_STRING     1
+#define RPODLIB_SPLFT_INT        2
+#define RPODLIB_SPLFT_BOOLEAN    3
+#define RPODLIB_SPLFT_DATE       4
+#define RPODLIB_SPLFT_PLAYLIST   5
+#define RPODLIB_SPLFT_UNKNOWN    6
+#define RPODLIB_SPLFT_BINARY_AND 7
+
+/* ---------------------------------------------------------------------------
+ * Smart playlist action-type constants — mirrors ItdbSPLActionType in itdb.h
+ * ---------------------------------------------------------------------------
+ */
+#define RPODLIB_SPLAT_STRING     1
+#define RPODLIB_SPLAT_INT        2
+#define RPODLIB_SPLAT_DATE       3
+#define RPODLIB_SPLAT_RANGE_INT  4
+#define RPODLIB_SPLAT_RANGE_DATE 5
+#define RPODLIB_SPLAT_INTHELAST  6
+#define RPODLIB_SPLAT_PLAYLIST   7
+#define RPODLIB_SPLAT_NONE       8
+#define RPODLIB_SPLAT_INVALID    9
+#define RPODLIB_SPLAT_UNKNOWN    10
+#define RPODLIB_SPLAT_BINARY_AND 11
+
+/* ---------------------------------------------------------------------------
+ * Smart playlist match-operator constants
+ * ---------------------------------------------------------------------------
+ */
+#define RPODLIB_SPLMATCH_AND 0
+#define RPODLIB_SPLMATCH_OR  1
+
+/* ---------------------------------------------------------------------------
+ * Smart playlist limit-type constants — mirrors ItdbLimitType in itdb.h
+ * ---------------------------------------------------------------------------
+ */
+#define RPODLIB_LIMITTYPE_MINUTES 0x01
+#define RPODLIB_LIMITTYPE_MB      0x02
+#define RPODLIB_LIMITTYPE_SONGS   0x03
+#define RPODLIB_LIMITTYPE_HOURS   0x04
+#define RPODLIB_LIMITTYPE_GB      0x05
+
+/* ---------------------------------------------------------------------------
+ * Smart playlist evaluation FFI — mirrors itdb_spl_update()
+ * ---------------------------------------------------------------------------
+ */
+
+/** Evaluate the smart playlist with playlist_id against all tracks in db,
+ *  returning a new owned RpodlibTrackList of the matching tracks.
+ *  Returns NULL when db is NULL, the playlist is not found, or the playlist is
+ *  not a smart playlist.  Free with rpodlib_track_list_free().  Track pointers
+ *  inside the list are borrowed from db and must not outlive it.
+ *  Mirrors itdb_spl_update(). */
+RpodlibTrackList *rpodlib_itunesdb_spl_update(const RpodlibItunesDb *db,
+                                               uint64_t playlist_id);
+
+/* ---------------------------------------------------------------------------
+ * Playlist randomize — mirrors itdb_playlist_randomize()
+ * ---------------------------------------------------------------------------
+ */
+
+/** Shuffle the playlist's track-id list in-place using Fisher-Yates.
+ *  Returns 1 on success, 0 on NULL input or missing playlist.
+ *  Mirrors itdb_playlist_randomize(). */
+int rpodlib_itunesdb_playlist_randomize(RpodlibItunesDb *db, uint64_t playlist_id);
+
+/* ---------------------------------------------------------------------------
+ * ChapterData duplicate — mirrors itdb_chapterdata_duplicate()
+ * ---------------------------------------------------------------------------
+ */
+
+/** Deep-copy a RpodlibChapterData.  Returns an owned pointer that the caller
+ *  must free with rpodlib_chapterdata_free().  Returns NULL on NULL input.
+ *  Mirrors itdb_chapterdata_duplicate(). */
+RpodlibChapterData *rpodlib_chapterdata_duplicate(const RpodlibChapterData *cd);
+
+/* ---------------------------------------------------------------------------
+ * Smart playlist predicate and preference accessors
+ * ---------------------------------------------------------------------------
+ */
+
+/** Return 1 if the playlist is a smart playlist (is_spl), 0 if not.
+ *  Returns 0 on NULL. */
+int rpodlib_playlist_is_spl(const RpodlibPlaylist *playlist);
+
+/** Return 1 if live_update is set, 0 if not or absent SPL prefs.
+ *  Returns 0 on NULL. */
+int rpodlib_playlist_spl_live_update(const RpodlibPlaylist *playlist);
+
+/** Return 1 if check_rules is set, 0 if not or absent SPL prefs.
+ *  Returns 0 on NULL. */
+int rpodlib_playlist_spl_check_rules(const RpodlibPlaylist *playlist);
+
+/** Return 1 if check_limits is set, 0 if not or absent SPL prefs.
+ *  Returns 0 on NULL. */
+int rpodlib_playlist_spl_check_limits(const RpodlibPlaylist *playlist);
+
+/** Return the limit_type code (RPODLIB_LIMITTYPE_*).
+ *  Returns -1 on NULL or absent SPL prefs. */
+int rpodlib_playlist_spl_limit_type(const RpodlibPlaylist *playlist);
+
+/** Return the limit_sort raw value.  "Opposite" variants carry the high bit
+ *  (0x80000000), matching libgpod's limitsort_opposite encoding.
+ *  Returns -1 on NULL or absent SPL prefs. */
+int rpodlib_playlist_spl_limit_sort(const RpodlibPlaylist *playlist);
+
+/** Return the limit_value (tracks / minutes / MB count).
+ *  Returns 0 on NULL or absent SPL prefs. */
+uint32_t rpodlib_playlist_spl_limit_value(const RpodlibPlaylist *playlist);
+
+/** Return 1 if match_checked_only is set, 0 otherwise.
+ *  Returns 0 on NULL or absent SPL prefs. */
+int rpodlib_playlist_spl_match_checked_only(const RpodlibPlaylist *playlist);
+
+/** Return the match operator: 0 = AND (RPODLIB_SPLMATCH_AND), 1 = OR.
+ *  Returns -1 on NULL or absent SPL rules. */
+int rpodlib_playlist_spl_match_operator(const RpodlibPlaylist *playlist);
+
+/* ---------------------------------------------------------------------------
+ * Smart playlist rule accessors
+ * ---------------------------------------------------------------------------
+ */
+
+/** Return the number of rules in the smart playlist.
+ *  Returns 0 on NULL or absent SPL rules. */
+uint32_t rpodlib_playlist_spl_rule_count(const RpodlibPlaylist *playlist);
+
+/** Return the raw field code (ITDB_SPLFIELD_*) for rule at idx.
+ *  Returns -1 on NULL, absent rules, or out-of-bounds idx. */
+int rpodlib_playlist_spl_rule_field(const RpodlibPlaylist *playlist, uint32_t idx);
+
+/** Return the raw action code (ITDB_SPLACTION_*) for rule at idx.
+ *  Returns -1 on NULL, absent rules, or out-of-bounds idx. */
+int rpodlib_playlist_spl_rule_action(const RpodlibPlaylist *playlist, uint32_t idx);
+
+/** Return the RPODLIB_SPLFT_* field-type for rule at idx.
+ *  Mirrors itdb_splr_get_field_type().
+ *  Returns -1 on NULL, absent rules, or out-of-bounds idx. */
+int rpodlib_playlist_spl_rule_field_type(const RpodlibPlaylist *playlist, uint32_t idx);
+
+/** Return the RPODLIB_SPLAT_* action-type for rule at idx.
+ *  Mirrors itdb_splr_get_action_type().
+ *  Returns -1 on NULL, absent rules, or out-of-bounds idx. */
+int rpodlib_playlist_spl_rule_action_type(const RpodlibPlaylist *playlist, uint32_t idx);
+
+/** Return the fromvalue for a Numeric rule at idx.
+ *  Returns 0 on NULL, absent rules, out-of-bounds, or String-type rules. */
+uint64_t rpodlib_playlist_spl_rule_fromvalue(const RpodlibPlaylist *playlist, uint32_t idx);
+
+/** Return the tovalue for a Numeric rule at idx.
+ *  Returns 0 on NULL, absent rules, out-of-bounds, or String-type rules. */
+uint64_t rpodlib_playlist_spl_rule_tovalue(const RpodlibPlaylist *playlist, uint32_t idx);
+
+/** Return the fromdate (Unix timestamp) for a Numeric rule at idx.
+ *  Returns 0 on NULL, absent rules, out-of-bounds, or String-type rules. */
+int64_t rpodlib_playlist_spl_rule_fromdate(const RpodlibPlaylist *playlist, uint32_t idx);
+
+/** Return the todate (Unix timestamp) for a Numeric rule at idx.
+ *  Returns 0 on NULL, absent rules, out-of-bounds, or String-type rules. */
+int64_t rpodlib_playlist_spl_rule_todate(const RpodlibPlaylist *playlist, uint32_t idx);
+
+/** Return the fromunits for a Numeric rule at idx.
+ *  Returns 0 on NULL, absent rules, out-of-bounds, or String-type rules. */
+uint64_t rpodlib_playlist_spl_rule_fromunits(const RpodlibPlaylist *playlist, uint32_t idx);
+
+/** Return the tounits for a Numeric rule at idx.
+ *  Returns 0 on NULL, absent rules, out-of-bounds, or String-type rules. */
+uint64_t rpodlib_playlist_spl_rule_tounits(const RpodlibPlaylist *playlist, uint32_t idx);
+
+/** Return the string value for a String-type rule at idx as a newly-allocated
+ *  C string.  Caller must free with rpodlib_string_free().
+ *  Returns NULL on NULL input, absent rules, out-of-bounds, or Numeric rules. */
+char *rpodlib_playlist_spl_rule_string(const RpodlibPlaylist *playlist, uint32_t idx);
+
+/* -------------------------------------------------------------------------
+ * Owned-playlist lifecycle  (mirrors itdb_playlist_new/free/add/duplicate)
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Create a new unattached playlist.
+ *
+ * Mirrors itdb_playlist_new().  smart != 0 produces a smart playlist with
+ * libgpod's default SPL preferences and one default rule (Artist contains "").
+ * The playlist ID is zero until added via rpodlib_itunesdb_playlist_add.
+ *
+ * Returns NULL on NULL or invalid title.
+ * Free with rpodlib_playlist_free if not passed to rpodlib_itunesdb_playlist_add.
+ */
+RpodlibOwnedPlaylist *rpodlib_playlist_new(const char *title, int32_t smart);
+
+/**
+ * Free an owned playlist that was NOT passed to rpodlib_itunesdb_playlist_add.
+ *
+ * NULL is a no-op.  Do NOT call after rpodlib_itunesdb_playlist_add.
+ * Mirrors itdb_playlist_free().
+ */
+void rpodlib_playlist_free(RpodlibOwnedPlaylist *pl);
+
+/**
+ * Add an owned playlist to the database and return its assigned ID.
+ *
+ * Mirrors itdb_playlist_add().  A unique ID is assigned when the incoming ID
+ * is zero.  pos is 0-based; pass -1 to append at the end.  Transfers
+ * ownership of pl — the pointer is invalid after this call.
+ *
+ * Returns the assigned playlist ID on success, 0 on NULL input.
+ */
+uint64_t rpodlib_itunesdb_playlist_add(RpodlibItunesDb *db,
+                                       RpodlibOwnedPlaylist *pl,
+                                       int32_t pos);
+
+/**
+ * Deep-clone a playlist from the database, returning a new owned handle.
+ *
+ * Mirrors itdb_playlist_duplicate().  The clone's ID is reset to zero so
+ * that rpodlib_itunesdb_playlist_add assigns a fresh unique value.  The
+ * original playlist stays in the database.
+ *
+ * Returns NULL on NULL input or when playlist_id is not found.
+ * Free with rpodlib_playlist_free.
+ */
+RpodlibOwnedPlaylist *rpodlib_playlist_duplicate(const RpodlibItunesDb *db,
+                                                  uint64_t playlist_id);
+
+/**
+ * Check whether the playlist with playlist_id exists in the database.
+ *
+ * Returns 1 when found, 0 otherwise (including NULL db).
+ * Mirrors itdb_playlist_exists().
+ */
+int32_t rpodlib_itunesdb_playlist_exists(const RpodlibItunesDb *db,
+                                          uint64_t playlist_id);
+
+/**
+ * Remove the first occurrence of track_id from the playlist with playlist_id.
+ *
+ * Returns 1 on success, 0 when either ID is not found or db is NULL.
+ * Does not remove the track from the database.
+ * Mirrors itdb_playlist_remove_track().
+ */
+int32_t rpodlib_itunesdb_playlist_remove_track(RpodlibItunesDb *db,
+                                                uint64_t playlist_id,
+                                                uint32_t track_id);
+
+/**
+ * Remove the playlist with playlist_id from the database without freeing it,
+ * returning an owned handle the caller can re-add elsewhere.
+ *
+ * Returns NULL when playlist_id is not found or db is NULL.
+ * Mirrors itdb_playlist_unlink().  Free with rpodlib_playlist_free, or
+ * transfer ownership via rpodlib_itunesdb_playlist_add.
+ */
+RpodlibOwnedPlaylist *rpodlib_itunesdb_playlist_unlink(RpodlibItunesDb *db,
+                                                        uint64_t playlist_id);
+
+/* -------------------------------------------------------------------------
+ * SPL rule write operations on DB playlists
+ * (mirrors itdb_splr_add_new, itdb_splr_remove, itdb_spl_copy_rules,
+ *  itdb_splr_validate)
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Add a new default smart-playlist rule to the playlist with playlist_id at
+ * position pos (0-based; -1 to append at the end).
+ *
+ * Returns the 0-based index of the inserted rule on success, -1 on NULL db,
+ * missing playlist, or non-smart playlist.
+ * Mirrors itdb_splr_add_new().
+ */
+int32_t rpodlib_itunesdb_playlist_spl_add_rule(RpodlibItunesDb *db,
+                                                uint64_t playlist_id,
+                                                int32_t pos);
+
+/**
+ * Remove the smart-playlist rule at rule_idx from the playlist with
+ * playlist_id.
+ *
+ * Returns 1 on success, 0 on NULL db, missing IDs, non-SPL playlist, or
+ * out-of-range rule_idx.
+ * Mirrors itdb_splr_remove().
+ */
+int32_t rpodlib_itunesdb_playlist_spl_remove_rule(RpodlibItunesDb *db,
+                                                   uint64_t playlist_id,
+                                                   uint32_t rule_idx);
+
+/**
+ * Copy all SPL preferences and rules from src_id to dest_id, replacing any
+ * existing rules in the destination.
+ *
+ * Returns 1 on success, 0 on NULL db, missing IDs, or non-smart playlists.
+ * Mirrors itdb_spl_copy_rules().
+ */
+int32_t rpodlib_itunesdb_playlist_spl_copy_rules(RpodlibItunesDb *db,
+                                                  uint64_t dest_id,
+                                                  uint64_t src_id);
+
+/**
+ * Validate and normalise the numeric sub-fields of the SPL rule at rule_idx
+ * in the playlist with playlist_id.
+ *
+ * Returns 1 on success, 0 on NULL db, missing IDs, non-SPL playlist,
+ * out-of-range rule_idx, or invalid/unknown action type.
+ * Mirrors itdb_splr_validate().
+ */
+int32_t rpodlib_itunesdb_playlist_spl_validate_rule(RpodlibItunesDb *db,
+                                                     uint64_t playlist_id,
+                                                     uint32_t rule_idx);
+
+/* -------------------------------------------------------------------------
+ * Track duplicate  (mirrors itdb_track_duplicate)
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Deep-clone the track with track_id from the database, returning a new
+ * owned handle.
+ *
+ * Mirrors itdb_track_duplicate().  All string fields and chapter data are
+ * copied.  The clone's ID is preserved; pass 0 as the ID or assign a fresh
+ * one before calling rpodlib_itunesdb_add_track to avoid collisions.
+ *
+ * Returns NULL on NULL db or when track_id is not found.
+ * Free with rpodlib_track_free.
+ */
+RpodlibOwnedTrack *rpodlib_track_duplicate(const RpodlibItunesDb *db,
+                                            uint32_t track_id);
 
 #ifdef __cplusplus
 }

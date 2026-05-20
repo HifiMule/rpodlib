@@ -40,14 +40,15 @@ Out of scope for the current slices:
 | `gtkpod-libgpod/src/itdb_itunesdb.c` read path (`mhbd`→`mhit`/`mhyp`) | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb.h` `Itdb_Track`, `Itdb_Playlist`, `Itdb_iTunesDB` | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb_chapterdata.c` chapter data model | `src/chapterdata.rs` |
+| `gtkpod-libgpod/src/itdb_chapterdata.c` C ABI (`itdb_chapterdata_new/free/duplicate/add_chapter/remove_chapter/remove_chapters`) | `src/ffi.rs` |
 | `gtkpod-libgpod/src/itdb.h` `Itdb_Chapter`, `Itdb_Chapterdata` | `src/chapterdata.rs` |
 | `gtkpod-libgpod/src/itdb_tzinfo.c` Preferences file reader | `src/tzinfo.rs` |
 | `gtkpod-libgpod/src/itdb_tzinfo_data.h` city-index table | `src/tzinfo.rs` |
 | `gtkpod-libgpod/src/itdb_itunesdb.c` MHOD_ID_CHAPTERDATA parser | `src/itunesdb.rs` |
-| `gtkpod-libgpod/src/itdb_track.c` `itdb_track_by_id`, `itdb_track_id_tree_*` | `src/itunesdb.rs` |
+| `gtkpod-libgpod/src/itdb_track.c` `itdb_track_new`, `itdb_track_add`, `itdb_track_remove`, `itdb_track_unlink`, `itdb_track_duplicate`, `itdb_track_by_id`, `itdb_track_id_tree_*` | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb_itunesdb.c` `itdb_tracks_number*`, `itdb_playlists_number` | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb_playlist.c` sort comparators (`compTitle` … `compLowestRating`) | `src/itunesdb.rs` |
-| `gtkpod-libgpod/src/itdb_playlist.c` playlist lookup/membership helpers | `src/itunesdb.rs` |
+| `gtkpod-libgpod/src/itdb_playlist.c` playlist lookup/membership helpers including `itdb_playlist_add_track` | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb_playlist.c` playlist construction/add/move/remove | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb_itunesdb.c` `playcounts_init` | `src/playcounts.rs` |
 | `gtkpod-libgpod/src/itdb_zlib.c` `itdb_zlib_check_decompress_fimp` (inflate path) | `src/zlib.rs` |
@@ -128,6 +129,26 @@ Out of scope for the current slices:
   `SysInfoExtended.DBVersion` takes precedence (`0..=2` none, `3` hash58,
   `4` hash72, `5` hashAB, other values unknown), otherwise generation fallback
   selects hash58/hash72/hashAB for the same model families as libgpod.
+
+## Track Constructor Parity Decisions
+
+- `Track::new()` mirrors `itdb_track_new()`: creates a zero-initialised track
+  and sets `visible = true` (matching `track->visible = 1`).  Artwork and the
+  private `priv` sub-object have no Rust equivalents and are omitted; `chapterdata`
+  defaults to `None`.
+- `ItunesDb::add_track` now assigns a unique non-zero `id` when the incoming
+  `track.id == 0`.  The C code leaves `id` at its zeroed value and reassigns
+  all IDs sequentially at write time; the Rust code assigns a provisional `id`
+  immediately so callers can use it for playlist membership before serialization.
+  The serialize path still reassigns IDs sequentially (1-based), preserving
+  write-time ID semantics.
+- `rpodlib_itunesdb_add_track` returns the assigned track `id` (always ≥ 1)
+  on success and `0` on null input, giving C callers a stable key for
+  `rpodlib_itunesdb_playlist_add_track` and the existing getter functions.
+- `rpodlib_itunesdb_playlist_add_track` mirrors `itdb_playlist_add_track()`:
+  adds a track by ID to a playlist by ID; validates both IDs before inserting
+  and returns `0` if either is missing.  The C function accepts a pointer and
+  updates `track->itdb`; the Rust version has no back-pointer on `Track`.
 
 ## iTunesSD (iPod Shuffle) Write Parity Decisions
 
@@ -353,6 +374,67 @@ metadata on write.
   `name`) is walked; chapter title strings are decoded as big-endian UTF-16,
   matching `fixup_big_utf16` in the C code.  The `unk024`/`unk028`/`unk032`
   fields in the MHOD payload are not exposed in the public API.
+
+## Slice 41: Smart Playlist FFI, playlist randomize, chapterdata duplicate
+
+Added the remaining C ABI surface for smart playlists, playlist shuffling, and
+chapter data duplication.
+
+**New FFI functions (24 total):**
+
+- `rpodlib_itunesdb_spl_update(db, playlist_id) -> *mut RpodlibTrackList`
+  Evaluates a smart playlist's rules against all tracks in the database and
+  returns an owned `RpodlibTrackList` (free with `rpodlib_track_list_free`).
+- `rpodlib_itunesdb_playlist_randomize(db, playlist_id) -> int`
+  Shuffles the playlist's `track_ids` in-place using Fisher-Yates.
+- `rpodlib_chapterdata_duplicate(cd) -> *mut RpodlibChapterData`
+  Deep-copies a `ChapterData`; mirrors `itdb_chapterdata_duplicate`.
+- `rpodlib_playlist_is_spl`, `rpodlib_playlist_spl_live_update`,
+  `rpodlib_playlist_spl_check_rules`, `rpodlib_playlist_spl_check_limits`,
+  `rpodlib_playlist_spl_limit_type`, `rpodlib_playlist_spl_limit_sort`,
+  `rpodlib_playlist_spl_limit_value`, `rpodlib_playlist_spl_match_checked_only`,
+  `rpodlib_playlist_spl_match_operator`: read-only SPL preference accessors.
+- `rpodlib_playlist_spl_rule_count`, `rpodlib_playlist_spl_rule_field`,
+  `rpodlib_playlist_spl_rule_action`, `rpodlib_playlist_spl_rule_field_type`,
+  `rpodlib_playlist_spl_rule_action_type`, `rpodlib_playlist_spl_rule_fromvalue`,
+  `rpodlib_playlist_spl_rule_tovalue`, `rpodlib_playlist_spl_rule_fromdate`,
+  `rpodlib_playlist_spl_rule_todate`, `rpodlib_playlist_spl_rule_fromunits`,
+  `rpodlib_playlist_spl_rule_tounits`, `rpodlib_playlist_spl_rule_string`:
+  per-rule read accessors; string returned by `_rule_string` must be freed with
+  `rpodlib_string_free`.
+
+**New header constants:**
+`RPODLIB_SPLFT_*` (field types, matching `ItdbSPLFieldType`),
+`RPODLIB_SPLAT_*` (action types, matching `ItdbSPLActionType`),
+`RPODLIB_SPLMATCH_AND/OR`, `RPODLIB_LIMITTYPE_*`.
+
+**Parity decisions:**
+
+- `rpodlib_itunesdb_spl_update` is read-only (does not mutate `track_ids`),
+  matching the Rust `ItunesDb::spl_update` semantics. C callers that need the
+  computed list can consume it as a `RpodlibTrackList` using the existing
+  `rpodlib_track_list_*` accessors.
+- `rpodlib_itunesdb_spl_update_all` and `rpodlib_itunesdb_spl_update_live` are
+  omitted from the C ABI; C callers can iterate playlists and call
+  `rpodlib_itunesdb_spl_update` per playlist for equivalent behavior.
+- `RPODLIB_SPLFT_*` and `RPODLIB_SPLAT_*` constants match the `ItdbSPLFieldType`
+  and `ItdbSPLActionType` enum values from `itdb.h` (1-based, not 0-based).
+- `rpodlib_playlist_spl_limit_sort` returns the raw `LimitSort::as_u32()` value
+  (including the 0x80000000 high bit for "opposite" variants), matching
+  libgpod's `limitsort_opposite` encoding in `itdb.h`.
+- `rpodlib_playlist_spl_limit_type` returns -1 on absent SPL prefs (since 0 is
+  not a valid limit type code). All boolean SPL pref accessors return 0 on
+  absent prefs (safe no-op default).
+- Numeric rule accessors (`_fromvalue`, `_tovalue`, etc.) return 0 for
+  String-type rules and for NULL/absent inputs. C callers should check
+  `rpodlib_playlist_spl_rule_field_type` or
+  `rpodlib_playlist_spl_rule_action_type` first.
+- `rpodlib_chapterdata_duplicate` reuses Rust's `#[derive(Clone)]` on
+  `ChapterData`; the deep-copy is semantically identical to
+  `itdb_chapterdata_duplicate`'s `g_list_prepend`-based chapter cloning.
+- `LimitType::as_u8()` and `LimitSort::as_u32()` and `SplMatch::as_u32()` are
+  promoted to `pub(crate)` to enable FFI use without exposing raw wire formats
+  beyond the crate boundary.
 
 ## Next Slices
 
@@ -829,3 +911,67 @@ metadata on write.
     Eight unit tests cover: bdhs magic and size, track count, hths offset,
     rths magic and path conversion, skip_when_shuffling inversion, 2G track
     count header, and file-write output.
+
+39. ~~Track constructor and owned-track FFI~~ — **done** (`src/itunesdb.rs`,
+    `src/ffi.rs`, `include/rpodlib.h`).
+    Adds `Track::new()` (mirrors `itdb_track_new()`), `RpodlibOwnedTrack`
+    opaque handle type, `rpodlib_track_new` / `rpodlib_track_free`,
+    field setters for all commonly used track fields
+    (`rpodlib_owned_track_set_{title,artist,album,album_artist,composer,genre,
+    filetype,comment,ipod_path,duration_ms,track_number,track_count,
+    disc_number,disc_count,year,bitrate,sample_rate,size,play_count,rating,
+    bpm,media_type,volume,time_added,time_modified,dbid,visible,compilation,
+    checked}`), `rpodlib_itunesdb_add_track` (mirrors `itdb_track_add()`),
+    and `rpodlib_itunesdb_playlist_add_track` (mirrors
+    `itdb_playlist_add_track()`).  Six FFI unit tests cover: owned-track
+    lifecycle, NULL-safety, all common setters + add_track round-trip, field
+    verification via borrowed getters, and playlist membership after
+    add_track.
+
+40. ~~ChapterData FFI, playlist track count, and track removal~~ — **done**
+    (`src/itunesdb.rs`, `src/ffi.rs`, `include/rpodlib.h`).
+    Adds `Playlist::tracks_number()` method (mirrors
+    `itdb_playlist_tracks_number()`). Adds `RpodlibChapterData` opaque handle
+    type with full C ABI coverage of `itdb_chapterdata.c`:
+    `rpodlib_chapterdata_new/free`, `rpodlib_chapterdata_chapter_count`,
+    `rpodlib_chapterdata_chapter_startpos`, `rpodlib_chapterdata_chapter_title`,
+    `rpodlib_chapterdata_add_chapter` (mirrors `itdb_chapterdata_add_chapter`),
+    `rpodlib_chapterdata_remove_chapter` (mirrors
+    `itdb_chapterdata_remove_chapter`, by index), `rpodlib_chapterdata_remove_all`
+    (mirrors `itdb_chapterdata_remove_chapters`), `rpodlib_track_chapterdata`
+    (borrowed read from a parsed track), and `rpodlib_owned_track_set_chapterdata`
+    (ownership-transfer setter on pre-add tracks).  Also adds
+    `rpodlib_playlist_tracks_number` and `rpodlib_itunesdb_remove_track` (mirrors
+    `itdb_track_remove()`; removes and drops the track, distinct from
+    `rpodlib_itunesdb_unlink_track` which returns it).  Nine FFI unit tests
+    cover: lifecycle/free, NULL guards, add/read/remove chapter round-trip,
+    remove_all, set_chapterdata ownership transfer + DB read-back, null-clear,
+    absent chapter data returns NULL, playlist_tracks_number, and
+    remove_track success + double-remove + NULL guard.
+
+41. ~~Owned-playlist lifecycle, SPL rule write path, and track duplicate FFI~~ — **done** (`src/ffi.rs`, `include/rpodlib.h`).
+    Adds `RpodlibOwnedPlaylist` opaque type and the following 12 new FFI
+    functions: `rpodlib_playlist_new` / `rpodlib_playlist_free` (mirrors
+    `itdb_playlist_new` / `itdb_playlist_free`),
+    `rpodlib_itunesdb_playlist_add` (mirrors `itdb_playlist_add`; returns
+    assigned playlist ID), `rpodlib_playlist_duplicate` (mirrors
+    `itdb_playlist_duplicate`; returns owned handle with ID reset to 0),
+    `rpodlib_itunesdb_playlist_exists` (mirrors `itdb_playlist_exists`),
+    `rpodlib_itunesdb_playlist_remove_track` (mirrors
+    `itdb_playlist_remove_track`), `rpodlib_itunesdb_playlist_unlink` (mirrors
+    `itdb_playlist_unlink`; returns owned handle instead of freeing),
+    `rpodlib_itunesdb_playlist_spl_add_rule` (mirrors `itdb_splr_add_new`;
+    returns inserted rule index), `rpodlib_itunesdb_playlist_spl_remove_rule`
+    (mirrors `itdb_splr_remove`), `rpodlib_itunesdb_playlist_spl_copy_rules`
+    (mirrors `itdb_spl_copy_rules`),
+    `rpodlib_itunesdb_playlist_spl_validate_rule` (mirrors
+    `itdb_splr_validate`), and `rpodlib_track_duplicate` (mirrors
+    `itdb_track_duplicate`; returns owned `RpodlibOwnedTrack`).  Eleven FFI
+    unit tests in `tests_playlist_ffi` cover: playlist new/free lifecycle,
+    null-title guard, new+add returns non-zero ID + exists check, null guards
+    for add, duplicate deep-clones and resets ID, remove-track success +
+    idempotency + null guard, unlink returns owned handle + re-add works,
+    SPL add/remove rule with count verification + non-smart guard,
+    SPL copy rules between smart playlists + non-smart guards,
+    SPL validate-rule success + out-of-range + null guard, and
+    track-duplicate title round-trip + unknown-ID + null-DB guards.
