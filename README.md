@@ -18,6 +18,8 @@ typed API plus parity tests before more of the C implementation is replaced.
 - `Itdb_IpodInfo` model-number lookup and serial suffix mapping.
 - Device path discovery helpers for control, iTunes, artwork, photo, and music
   directories, including libgpod's case-insensitive path repair.
+- Mountpoint-based iTunesDB parse/write and media-file copy/finalize workflows,
+  with C ABI wrappers for migrated sync operations.
 - iTunesDB path conversion helpers for colon-separated `ipod_path` values and
   resolved on-device track filenames.
 - Read-only iTunesDB playlist helpers for lookup by index, ID, or name; master

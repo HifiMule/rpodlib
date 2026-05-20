@@ -11,6 +11,7 @@ pub enum ErrorKind {
     PlayCounts,
     Image,
     Hash,
+    ArtworkDb,
 }
 
 /// Crate-wide error type.

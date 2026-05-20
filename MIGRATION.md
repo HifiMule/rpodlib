@@ -11,6 +11,8 @@ migration scope now includes:
 - SQLite and podcast capability checks
 - cover art, photo, and chapter image format discovery
 - thumbnail image record interpretation (`mhni`) and thumbnail byte-order helpers
+- artwork metadata lifecycle (`Artwork`, `Thumb`, `IpodThumbItem`) without pixel decode
+- PhotoDB/ArtworkDB binary parse + serialize (`parse_photo_db`, `serialize_photo_db`)
 - iTunesDB checksum primitives, starting with hash58 write support
 - fallback artwork/photo/chapter-image tables when `SysInfoExtended` is absent
 - model-number and serial-number identity lookup
@@ -21,9 +23,7 @@ migration scope now includes:
 
 Remaining out of scope:
 
-- full ArtworkDB/PhotoDB parse/write and thumbnail pixel packing/decoding
-- hash72/hashAB device-specific signature generation beyond shared SHA-1
-  normalization
+- thumbnail pixel packing/decoding (`db-artwork-*.c` ithmb writer path)
 - SQLite database generation
 - device I/O, callouts, and libimobiledevice integration
 - complete libgpod C ABI parity beyond the explicitly migrated wrappers
@@ -67,13 +67,23 @@ Remaining out of scope:
 | `gtkpod-libgpod/src/itdb_device.c` `itdb_device_get_checksum_type` | `src/device.rs` |
 | `gtkpod-libgpod/src/db-image-parser.c` `ipod_image_new_from_mhni`, image format lookup | `src/image.rs` |
 | `gtkpod-libgpod/src/itdb_thumb.c` `itdb_thumb_get_byteorder` | `src/image.rs` |
+| `gtkpod-libgpod/src/itdb_artwork.c` `itdb_artwork_new`, `itdb_artwork_free`, `itdb_artwork_duplicate`, `itdb_artwork_remove_thumbnails` | `src/artwork.rs` |
+| `gtkpod-libgpod/src/itdb_thumb.h` `Itdb_Thumb`, `Itdb_Thumb_Ipod_Item` | `src/artwork.rs` |
+| `gtkpod-libgpod/src/itdb_thumb.c` `itdb_thumb_new_from_file`, `itdb_thumb_new_from_data`, `itdb_thumb_ipod_new`, `itdb_thumb_free`, `itdb_thumb_duplicate`, `itdb_thumb_get_rotation`, `itdb_thumb_set_rotation`, `itdb_thumb_ipod_add`, `itdb_thumb_ipod_get_item_by_type`, `itdb_thumb_ipod_get_thumbs`, `itdb_thumb_ipod_get_filename`, `itdb_thumb_new_item_from_ipod` | `src/artwork.rs` |
+| `gtkpod-libgpod/src/rijndael.c` AES-128 CBC encrypt/decrypt | `src/aes.rs` |
 | `gtkpod-libgpod/src/itdb_hash58.c` hash58 key/HMAC/write path | `src/hash.rs` |
 | `gtkpod-libgpod/src/itdb_hash72.c` iTunesDB SHA-1 normalization | `src/hash.rs` |
+| `gtkpod-libgpod/src/itdb_hash72.c` `hash_generate`, `hash_extract`, `Hash78Info`, `itdb_hash72_extract_hash_info`, `itdb_hash72_compute_hash_for_sha1`, `itdb_hash72_write_hash` | `src/hash.rs` |
 | `gtkpod-libgpod/src/itdb_hashAB.c` iTunesDB SHA-1 normalization | `src/hash.rs` |
+| `gtkpod-libgpod/src/itdb_hashAB.c` `itdb_hashAB_write_hash` (stub) | `src/hash.rs` |
 | `gtkpod-libgpod/src/itdb_itunesdb.c` `itdb_parse` (mountpoint entry point) | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb_itunesdb.c` `itdb_write` (mountpoint write entry point) | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb_itunesdb.c` `itdb_cp_track_to_ipod` | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb_itunesdb.c` `itdb_chapterdata_build_chapter_blob_internal` | `src/itunesdb.rs` |
+| `gtkpod-libgpod/src/itdb_photoalbum.c` `itdb_photodb_new`, `itdb_photodb_create`, `itdb_photodb_free`, `itdb_get_max_photo_id`, `itdb_photodb_photoalbum_new`, `itdb_photodb_photoalbum_free`, `itdb_photodb_photoalbum_create`, `itdb_photodb_photoalbum_add`, `itdb_photodb_photoalbum_remove`, `itdb_photodb_photoalbum_unlink`, `itdb_photodb_photoalbum_add_photo`, `itdb_photodb_photoalbum_by_name`, `itdb_photodb_remove_photo` | `src/photodb.rs` |
+| `gtkpod-libgpod/src/db-artwork-parser.c` PhotoDB parse path | `src/artworkdb.rs` |
+| `gtkpod-libgpod/src/db-artwork-writer.c` PhotoDB write path | `src/artworkdb.rs` |
+| `gtkpod-libgpod/src/itdb_track.c` `itdb_track_has_thumbnails`, `itdb_track_remove_thumbnails` | `src/itunesdb.rs`, `src/ffi.rs` |
 
 ## Parity Decisions
 
@@ -140,6 +150,17 @@ Remaining out of scope:
   `SysInfoExtended.DBVersion` takes precedence (`0..=2` none, `3` hash58,
   `4` hash72, `5` hashAB, other values unknown), otherwise generation fallback
   selects hash58/hash72/hashAB for the same model families as libgpod.
+- `aes128_cbc_encrypt` / `aes128_cbc_decrypt` port `rijndael.c` exactly: the
+  last partial block is zero-padded before encrypt/decrypt (matching the C
+  `aes_encrypt`/`aes_decrypt` zero-fill), and the output length equals the
+  input length rounded up to the nearest 16-byte boundary.
+- `hash72_generate` and `hash72_extract` use the same fixed AES key as libgpod
+  (`0x618ca10d…`), embedded as `HASH72_AES_KEY`.
+- `hash72_read_hash_info` (private helper) deletes the HashInfo file on UUID
+  mismatch, matching libgpod's `g_unlink` call.
+- `write_hash_ab` uses the bundled `wasm/calcHashAB.wasm` port of
+  `libhashab.so`'s `calcHashAB`, with the same fixed
+  `ABCDEFGHIJKLMNOPQRSTUVW` random byte string as libgpod.
 
 ## Track Constructor Parity Decisions
 
@@ -1094,3 +1115,335 @@ chapter data duplication.
       currently expose only the shared SHA-1 normalization; hash72 still needs
       AES/HashInfo signature generation and hashAB still depends on the
       libgpod blob-backed `calcHashAB` behavior.
+
+45. ~~C ABI wrappers for image/hash helpers~~ — **done** (`src/ffi.rs`,
+    `include/rpodlib.h`).
+    Exposes the bounded image/hash slice through the C API without expanding
+    scope into full ArtworkDB/PhotoDB parsing or hash72/hashAB signing.
+
+    **New FFI functions:**
+    - `rpodlib_thumb_format_byte_order` and
+      `rpodlib_thumb_format_is_rotated` expose the `ItdbThumbFormat` helper
+      behavior using libgpod-compatible integer values.
+    - `rpodlib_ipod_image_from_mhni` parses one `mhni` record into a plain
+      `RpodlibIpodImageItem` output struct. It returns `1` on success, `0`
+      for valid records with unknown format IDs, and `-1` for invalid input or
+      parse failure.
+    - `rpodlib_hash58_checksum`, `rpodlib_write_hash58`,
+      `rpodlib_hash72_itunesdb_sha1`, and `rpodlib_hashab_itunesdb_sha1`
+      expose 20-byte digest output buffers for C callers.
+
+    **Parity decisions:**
+    - `rpodlib_ipod_image_from_mhni` accepts optional `RpodlibSysInfo`; when
+      present, SysInfoExtended format lists take precedence over generation
+      fallbacks exactly like `DeviceCapabilities`.
+    - The byte-order ABI uses GLib's integer constants (`1234` little-endian,
+      `4321` big-endian) so C callers can pass existing libgpod-style values.
+    - Hash helpers return `0` on invalid pointers, malformed GUIDs, short
+      iTunesDB buffers, or non-`mhbd` input. `rpodlib_write_hash58` permits a
+      NULL digest output pointer because its primary side effect is mutating
+      the iTunesDB header.
+    - FFI tests cover thumb-format helper values, `mhni` success/unknown/error
+      returns, hash58 digest output, hash58 header mutation/restoration, and
+      hash72/hashAB digest output/null guards.
+
+46. ~~C ABI wrappers for mountpoint parse/write and track copy~~ — **done**
+    (`src/ffi.rs`, `include/rpodlib.h`).
+    Exposes the already-ported mountpoint workflows through the C API:
+
+    - `rpodlib_itunesdb_parse_from_mountpoint` mirrors `itdb_parse()`:
+      discovers `iTunesCDB` before `iTunesDB`, parses the database, and stores
+      the mountpoint on the returned handle.
+    - `rpodlib_itunesdb_write_to_mountpoint` mirrors `itdb_write()` for the
+      migrated scope: writes an uncompressed `iTunesDB` under the stored
+      mountpoint and performs post-write cleanup via
+      `rename_post_write_files`.
+    - `rpodlib_itunesdb_cp_track_to_ipod` mirrors `itdb_cp_track_to_ipod()`:
+      no-ops for already-transferred tracks; otherwise chooses a libgpod-style
+      destination, copies the host file, and finalizes transfer metadata on the
+      target track.
+
+    **Parity decisions:**
+    - All three functions follow the existing FFI sentinel convention:
+      pointer-returning parse returns `NULL` on invalid input/error; write/copy
+      return `1` on success and `0` on NULL input, invalid UTF-8, missing
+      mountpoint, unknown track, or I/O failure.
+    - The write wrapper intentionally preserves the Rust method's scoped
+      behavior: no ArtworkDB/PhotoDB write and no `libimobiledevice` sync
+      calls, matching the out-of-scope list at the top of this document.
+    - FFI tests cover mountpoint parse + stored mountpoint round-trip,
+      mountpoint write + `Play Counts` rename, copy/finalize transfer fields,
+      unknown-track failure, and NULL-input guards.
+
+47. ~~Artwork metadata model~~ — **done** (`src/artwork.rs`, `src/ffi.rs`,
+    `include/rpodlib.h`).
+    Ports `itdb_artwork.c` metadata lifecycle and the `Itdb_Thumb` type
+    hierarchy from `itdb_thumb.h` without pixel decode or ArtworkDB
+    read/write.
+
+    **New types:**
+    - `Artwork` — mirrors `Itdb_Artwork`: `id`, `dbid`, `unk028`, `rating`,
+      `unk036`, `creation_date`, `digitized_date`, `artwork_size`, plus
+      `thumbnail: Option<Thumb>`.  `usertype`/`userdata` application-reserved
+      fields and C padding fields are omitted.
+    - `Thumb` — enum with `File { filename, rotation }`,
+      `Memory { data, rotation }`, and `Ipod { items }` variants,
+      mirroring `Itdb_Thumb_File`, `Itdb_Thumb_Memory`, and
+      `Itdb_Thumb_Ipod`.  The `Itdb_Thumb_Pixbuf` variant (requires
+      GdkPixbuf) is not ported.
+    - `IpodThumbItem` — mirrors `Itdb_Thumb_Ipod_Item` with an added
+      `filename` field (normally inherited from the parent `mhii` record
+      rather than present in `mhni`).
+
+    **New methods:**
+    - `Artwork::new()` — zero-initialised; mirrors `itdb_artwork_new()`.
+    - `Artwork::remove_thumbnails()` — sets `thumbnail = None`,
+      `artwork_size = 0`, `id = 0`; mirrors
+      `itdb_artwork_remove_thumbnails()`.
+    - `Artwork: Clone` — deep-copies all fields including `Option<Thumb>`;
+      equivalent to `itdb_artwork_duplicate()` (`memcpy` + `itdb_thumb_duplicate`).
+    - `Artwork: Drop` — Rust ownership handles memory; no explicit `free`
+      method needed internally.
+
+    **New FFI functions (12 total):**
+    `rpodlib_artwork_new`, `rpodlib_artwork_free`,
+    `rpodlib_artwork_duplicate`, `rpodlib_artwork_remove_thumbnails`,
+    `rpodlib_artwork_id`, `rpodlib_artwork_dbid`,
+    `rpodlib_artwork_artwork_size`, `rpodlib_artwork_creation_date`,
+    `rpodlib_artwork_digitized_date`, `rpodlib_artwork_rating`,
+    `rpodlib_artwork_has_thumbnail`.
+
+    **Parity decisions:**
+    - `itdb_artwork_duplicate` does `memcpy` then `itdb_thumb_duplicate`.
+      `Artwork::clone()` via `#[derive(Clone)]` produces an identical
+      deep copy of all fields; the C `userdata` pointer is not cloned
+      (no Rust equivalent).
+    - `itdb_artwork_free` calls `itdb_artwork_remove_thumbnails` before
+      freeing.  Rust `Drop` handles all cleanup automatically; the
+      explicit `remove_thumbnails` step is only exposed as a public
+      operation.
+    - `itdb_artwork_set_thumbnail*` and `itdb_artwork_get_pixbuf` require
+      GdkPixbuf and are not ported (pixel processing is out of scope).
+    - `Itdb_Thumb_Pixbuf` is not modelled; callers that need pixbuf-based
+      thumbnails must use the C library directly.
+    - `IpodThumbItem::filename` is added beyond `Itdb_Thumb_Ipod_Item`
+      because the on-disk item has no self-contained filename; the parent
+      `mhii` record supplies it.  This makes the type self-contained for
+      Rust callers.
+    - Five unit tests in `src/artwork.rs` + four FFI tests in `src/ffi.rs`
+      cover: zero-init, remove_thumbnails, noop remove, deep-copy for all
+      three thumb variants, FFI lifecycle/null-guards, field getters,
+      remove_thumbnails via FFI, and duplicate isolation.
+
+## Slice 48: Thumb lifecycle helpers (`itdb_thumb.c` non-pixbuf API)
+
+Ported the complete non-pixbuf surface of `itdb_thumb.c` into `src/artwork.rs`
+and added an FFI layer in `src/ffi.rs`.
+
+**Source map additions:**
+- `itdb_thumb_new_from_file`, `itdb_thumb_new_from_data` → `Thumb::new_from_file`, `Thumb::new_from_data`
+- `itdb_thumb_ipod_new` → `Thumb::ipod_new` (`pub(crate)`)
+- `itdb_thumb_free` / `itdb_thumb_duplicate` → handled by `Drop` / `Clone` (`#[derive]`)
+- `itdb_thumb_get_rotation` / `itdb_thumb_set_rotation` → `Thumb::rotation()`, `Thumb::set_rotation()`
+- `itdb_thumb_ipod_add` → `Thumb::ipod_add_item` (`pub(crate)`)
+- `itdb_thumb_ipod_get_thumbs` → `Thumb::ipod_items()`
+- `itdb_thumb_ipod_get_item_by_type` → `Thumb::ipod_get_item_by_format_id()`
+- `itdb_thumb_ipod_get_filename` → `Thumb::ipod_get_filename()`
+- `itdb_thumb_new_item_from_ipod` → `IpodThumbItem::new_for_format()`
+
+**New FFI functions (13 thumb + 3 artwork):**
+`rpodlib_thumb_new_from_file`, `rpodlib_thumb_new_from_data`,
+`rpodlib_thumb_ipod_new`, `rpodlib_thumb_free`, `rpodlib_thumb_duplicate`,
+`rpodlib_thumb_rotation`, `rpodlib_thumb_set_rotation`,
+`rpodlib_thumb_ipod_items_count`, `rpodlib_thumb_ipod_item_format_id`,
+`rpodlib_thumb_ipod_item_offset`, `rpodlib_thumb_ipod_item_size`,
+`rpodlib_thumb_ipod_item_width`, `rpodlib_thumb_ipod_item_height`,
+`rpodlib_thumb_ipod_get_filename`,
+`rpodlib_artwork_set_thumb_from_file`, `rpodlib_artwork_set_thumb_from_data`,
+`rpodlib_artwork_set_thumb`.
+
+**Parity decisions:**
+- `Thumb::Ipod` gains a `rotation: u32` field to match the `Itdb_Thumb.rotation`
+  field that the C base struct exposes on all subtypes.
+- `itdb_thumb_ipod_add` uses `g_list_prepend` and `itdb_thumb_duplicate`
+  reverses the list before returning.  `Thumb::ipod_add_item` uses `Vec::push`
+  so items stay in insertion order, producing the same final observable order
+  as the C duplicate.
+- `itdb_thumb_ipod_get_filename` returns the filename of the `.ithmb` pixel
+  file under the artwork directory (first) or under the photos thumbnail
+  directory (fallback using the path component after the second `:`).  The
+  Rust port delegates to `crate::paths::get_artwork_dir`,
+  `crate::paths::get_photos_thumb_dir`, and `crate::paths::get_path` for
+  case-insensitive lookup, exactly as the C code does.
+- `itdb_thumb_new_from_pixbuf`, `itdb_thumb_to_pixbuf_at_size`,
+  `itdb_thumb_to_pixbufs`, and `itdb_thumb_ipod_to_pixbufs` are not ported —
+  all require GdkPixbuf (pixel processing is out of scope).
+- `rpodlib_artwork_set_thumb` consumes the thumb handle and transfers ownership
+  into the artwork record; passing NULL clears the thumbnail.
+- Seven unit tests in `src/artwork.rs` + ten FFI tests in `src/ffi.rs`
+  cover: constructors, rotation get/set on all variants, item add/get/query,
+  null guards, duplicate isolation, artwork set-thumb variants, and ownership
+  transfer.
+
+## Slice 50: PhotoDB/PhotoAlbum model layer (`src/photodb.rs`)
+
+Ports the pure model functions from `itdb_photoalbum.c` that do not depend on
+ArtworkDB parsing or GdkPixbuf.
+
+**Scope boundary:** `itdb_photodb_parse`, `itdb_photodb_write`, and
+`itdb_photodb_add_photo{,_from_data,_from_pixbuf}` are omitted — they call
+into `db-artwork-parser.c`, `db-artwork-writer.c`, or require `GdkPixbuf`,
+all of which remain out of scope.
+
+**Parity decisions:**
+
+- `PhotoDb::create` pre-populates a Photo Library master album with
+  `album_type = 1`, matching `itdb_photodb_create`'s `album->album_type = 1`.
+- `PhotoAlbum::new` sets `album_type = 2` (normal album), matching
+  `itdb_photodb_photoalbum_new`'s `album->album_type = 2`.
+- `album_by_name(None)` returns the first album (index 0), mirroring
+  `g_list_nth_data(db->photoalbums, 0)` in `itdb_photodb_photoalbum_by_name`.
+- Photo membership uses `Arc<Artwork>` with `Arc::ptr_eq` for identity,
+  preserving C pointer-equality semantics without unsafe code.  The
+  `Itdb_PhotoDB.device` pointer is replaced by a plain `Option<PathBuf>`
+  mountpoint since parsing and writing are out of scope.
+- `remove_photo` with `album_idx = None` or `Some(0)` removes the photo from
+  all albums and the master list, matching the C `album == NULL || album ==
+  g_list_nth_data(db->photoalbums, 0)` branch.
+- `remove_album` with `remove_pics = true` drains the target album's members
+  via `std::mem::take` before iterating, avoiding aliasing when removing from
+  all albums in the same pass. The C code achieves equivalent behavior via a
+  `while (album->members)` loop that consumes the list as it removes.
+- `max_photo_id` returns `i32` matching the C `gint` return type; `Artwork.id`
+  (`u32`) is cast to `i32` for comparison, preserving C's signed/unsigned mixing.
+- The application-reserved `usertype`, `userdata`, `userdata_duplicate`,
+  `userdata_destroy` fields and the `reserved_*` padding fields from the C
+  structs are omitted.
+- 21 unit tests cover all public functions, insert-position edge cases, and
+  multi-album membership semantics.
+
+## Slice 51: ArtworkDB/PhotoDB binary parse + serialize (`src/artworkdb.rs`)
+
+Ports the binary format layer from `db-artwork-parser.c` and
+`db-artwork-writer.c` for the PhotoDB path.  Also adds `file_formats:
+Vec<(i32, u32)>` to `PhotoDb` and `ArtworkDb` to `ErrorKind`.
+
+**Source map additions:**
+
+| C source | Rust |
+| --- | --- |
+| `gtkpod-libgpod/src/db-artwork-parser.c` `ipod_parse_photo_db`, `parse_mhfd`, `parse_mhsd`, `parse_mhli`, `parse_mhla`, `parse_mhlf`, `parse_mhii`, `parse_mhba`, `parse_mhia`, `parse_mhif`, `parse_mhod_string`, `parse_photo_mhod`, `parse_photo_mhni`, `get_utf16_string` | `src/artworkdb.rs` `parse_photo_db` and helpers |
+| `gtkpod-libgpod/src/db-artwork-writer.c` `ipod_write_photo_db`, `write_mhfd`, `write_mhsd`, `write_mhli`, `write_mhla`, `write_mhlf`, `write_mhii`, `write_mhba`, `write_mhia`, `write_mhif`, `write_mhni`, `write_mhod`, `write_mhod_type_1`, `write_mhod_type_3` | `src/artworkdb.rs` `serialize_photo_db` and helpers |
+| `gtkpod-libgpod/src/db-itunes-parser.h` header struct definitions | field offsets in `src/artworkdb.rs` read/write helpers |
+
+**Parity decisions:**
+
+- Byte order is hardcoded little-endian (LE) throughout.  All real iPod
+  Classic / Photo / Nano devices use LE.  Big-endian mobile-phone support
+  (gated on `G_BIG_ENDIAN` in the C code) is explicitly out of scope.
+- `MhiiHeader` is `__packed__` in C: `song_id` (i64) lives at offset 20,
+  unaligned on 64-bit hosts.  The Rust parser reads it with
+  `u64_le(data, 20)` which indexes the slice byte-by-byte via
+  `data.get(off..off+8)` — no alignment assumption is made.  The serializer
+  writes it with `out[20..28].copy_from_slice(&val.to_le_bytes())`.
+- For `DB_TYPE_PHOTO`, `mhii.song_id = artwork.id + 2`, matching the
+  `case DB_TYPE_PHOTO:` branch in `write_mhii()`.  The parsed `song_id` is
+  stored in `Artwork::dbid` unchanged; the original C `dbid` assignment is
+  thus overwritten on serialize, but re-parsed back as `id + 2`.
+- `mhod.header_len` is always 24 (`sizeof(ArtworkDB_MhodHeader)`) for both
+  string (type-1, type-3) and container (type-2) MHODs, matching the C
+  `init_header(…, sizeof(ArtworkDB_MhodHeader))` call in `write_mhod_type_1/3`.
+- String MHODs encode the filename (`type=3`) as UTF-16 LE and the album name
+  (`type=1`) as UTF-8, matching the `G_LITTLE_ENDIAN` branch of
+  `write_mhod_type_3` and the `write_mhod_type_1` implementation.
+- `mhli`, `mhla`, and `mhlf` records have no `total_len` field (offset 8 is
+  `num_children`).  The parser bounds child iteration by the parent `mhsd`'s
+  allocated child region; the serializer does not backfill any `total_len`.
+- `serialize_photo_db` does NOT reassign `id` or `album_id`; IDs must be set
+  by the caller before serializing.  This matches `ipod_write_photo_db()`,
+  which calls `itdb_get_max_photo_id(photodb)` on the already-assigned IDs.
+- `PhotoDb::file_formats: Vec<(i32, u32)>` holds `(format_id, image_size)`
+  pairs for the MHLF section, replacing the device-object-based
+  `itdb_device_get_photo_formats()` call.  Callers populate this field from
+  device capabilities before serializing.
+- Timestamps (`creation_date`, `digitized_date`) are stored as raw `u32`
+  Mac-epoch values cast to `i64`, without timezone conversion.  The C
+  `device_time_mac_to_time_t` call requires a `device` object with timezone
+  info that is not available in a standalone parse function.  Round-trips
+  through serialize + parse are bit-exact.
+- The iTunesDB artwork-association path (`mhfd_associate_itunesdb_artwork`)
+  and all `.ithmb` pixel packing are out of scope.
+- `mhfd.unknown2 = 2` (iTunes 4.9+ format), `mhfd.unknown_flag1 = 2`,
+  `mhfd.num_children = 3` (always mhli + mhla + mhlf), matching the C writer.
+- 17 unit tests cover: photo round-trip (id, rating, timestamps, artwork_size),
+  thumb-item round-trip (format_id, filename, size, dimensions), album
+  round-trip (name, type, album_id, flags), file-format round-trip, shared
+  `Arc` membership across albums (pointer equality after parse), empty DB,
+  photo without thumbs, binary structure spot-checks (mhfd magic, mhsd index,
+  mhod type-1 encoding, mhod type-3 UTF-16), bad-magic rejection, truncated
+  header rejection, multiple formats, and album flag round-trip.
+
+## Slice 52: C ABI wrappers for PhotoDB/ArtworkDB, track thumbnail helpers, and Slice 48 header gap
+
+Adds the C ABI surface for:
+1. Track thumbnail state query and mutation (completes `itdb_track.c` non-pixbuf coverage)
+2. PhotoDB/PhotoAlbum model and binary parse/serialize (matches the Rust layer added in Slices 50–51)
+3. Thumb lifecycle + artwork set-thumb functions that were implemented in Slice 48 but missing from `include/rpodlib.h`
+
+**New Rust method:**
+- `Track::has_thumbnails()` — returns `true` when `has_artwork == 0x01`, mirroring
+  `itdb_track_has_thumbnails()` in `itdb_track.c`.
+
+**New FFI functions (29 total):**
+
+*Track thumbnail helpers (2):*
+- `rpodlib_track_has_thumbnails` — mirrors `itdb_track_has_thumbnails()`
+- `rpodlib_itunesdb_track_remove_thumbnails` — mirrors `itdb_track_remove_thumbnails()`;
+  clears `artwork_size`, `artwork_count`, `mhii_link`, and sets `has_artwork = 0x02`
+
+*PhotoDB lifecycle (3):*
+- `rpodlib_photodb_new` — mirrors `itdb_photodb_new()`
+- `rpodlib_photodb_create` — mirrors `itdb_photodb_create()`, takes optional mountpoint
+- `rpodlib_photodb_free` — frees the owned handle; NULL is a no-op
+
+*PhotoDB binary parse/serialize (3):*
+- `rpodlib_parse_photo_db` — mirrors `itdb_photodb_parse()` (binary blob path)
+- `rpodlib_serialize_photo_db` — mirrors `itdb_photodb_write()` (binary blob output)
+- `rpodlib_photodb_bytes_free` — frees the buffer returned by the serialize call
+
+*PhotoDB field accessors and album operations (12):*
+- `rpodlib_photodb_photo_count`, `rpodlib_photodb_photo_at`, `rpodlib_photodb_max_photo_id`
+- `rpodlib_photodb_album_count`, `rpodlib_photodb_album_at`, `rpodlib_photodb_album_by_name`
+- `rpodlib_photodb_create_album`, `rpodlib_photodb_remove_album`
+- `rpodlib_photodb_album_add_photo`, `rpodlib_photodb_remove_photo`
+
+*PhotoAlbum field accessors (4):*
+- `rpodlib_photoalbum_name`, `rpodlib_photoalbum_album_type`
+- `rpodlib_photoalbum_member_count`, `rpodlib_photoalbum_member_at`
+
+*Header gap fix for Slice 48 (13):*  Added `RpodlibThumb` typedef and declarations for all
+thumb lifecycle and artwork set-thumb functions to `include/rpodlib.h`.
+
+**Parity decisions:**
+- `Track::has_thumbnails()` tests `has_artwork == 0x01` (the binary field) rather than
+  checking a runtime `Artwork*` pointer (which `Track` does not hold in Rust).  The C
+  `itdb_track_has_thumbnails()` tests `track->artwork != NULL && track->artwork->thumbnail
+  != NULL`; the binary field is set by `itdb_track_set_thumbnails()` and cleared by
+  `itdb_track_remove_thumbnails()`, so the observable semantics are the same for any
+  track that passed through the C write path.
+- `rpodlib_photodb_photo_at` and `rpodlib_photoalbum_member_at` return borrowed
+  `*const RpodlibArtwork` pointers obtained via `Arc::as_ptr()`.  The pointer identity
+  is stable (the `Arc` allocation does not move) and matches C pointer-equality semantics
+  for shared membership across albums.
+- `rpodlib_photodb_remove_photo` accepts `usize::MAX` as `album_idx` to signal the
+  C NULL-album branch (remove from all albums + master list), matching the C
+  `if (album == NULL || album == g_list_nth_data(..., 0))` check.
+- `rpodlib_serialize_photo_db` returns a heap-allocated byte buffer freed by
+  `rpodlib_photodb_bytes_free(ptr, len)` (matching the `Box::from_raw(slice)` contract).
+  This avoids a second length field being threaded through the API.
+- The `RpodlibPhotoAlbum` handle is a borrowed pointer into the `RpodlibPhotoDb`; it
+  is invalidated when the PhotoDb is mutated or freed, matching the C contract where
+  `Itdb_PhotoAlbum*` values are owned by the `Itdb_PhotoDB.photoalbums` GList.
+- 16 new unit tests: 3 in `tests_track_thumbnail`, 13 in `tests_photodb_ffi`, covering
+  lifecycle, parse/serialize round-trip, album create/lookup/remove, photo member access,
+  remove_photo with NULL-album sentinel, and NULL-input guards for all functions.

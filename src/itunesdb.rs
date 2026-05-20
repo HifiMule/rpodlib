@@ -3324,6 +3324,16 @@ impl Track {
         self.clone()
     }
 
+    /// Return `true` if this track has artwork thumbnail metadata present.
+    ///
+    /// Mirrors `itdb_track_has_thumbnails()` in `itdb_track.c`.
+    /// The C function tests `track->artwork != NULL && track->artwork->thumbnail != NULL`;
+    /// in Rust the equivalent test is `has_artwork == 0x01` (the binary field written by
+    /// `itdb_track_set_thumbnails`).
+    pub fn has_thumbnails(&self) -> bool {
+        self.has_artwork == 0x01
+    }
+
     /// Clear all artwork thumbnail metadata on this track.
     ///
     /// Mirrors `itdb_track_remove_thumbnails()` in `itdb_track.c`.
@@ -6257,7 +6267,7 @@ mod tests {
 
     #[test]
     fn chapterdata_mhod_round_trip() {
-        use crate::chapterdata::{Chapter, ChapterData};
+        use crate::chapterdata::ChapterData;
 
         let mut db = ItunesDb::new();
         let mut cd = ChapterData::new();

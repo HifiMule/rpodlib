@@ -8,6 +8,8 @@
 
 #![deny(unsafe_code)]
 
+pub mod artwork;
+pub mod artworkdb;
 pub mod chapterdata;
 pub mod device;
 #[allow(unsafe_code)]
@@ -17,19 +19,25 @@ pub mod image;
 pub mod ipod_info;
 pub mod itunesdb;
 pub mod paths;
+pub mod photodb;
 pub mod playcounts;
 pub mod plist;
 pub mod sysinfo;
 pub mod tzinfo;
 
+mod aes;
 mod error;
 mod zlib;
 
+pub use artwork::{Artwork, IpodThumbItem, Thumb};
+pub use artworkdb::{parse_photo_db, serialize_photo_db};
 pub use chapterdata::{Chapter, ChapterData};
 pub use device::{ChecksumType, DeviceCapabilities, IpodGeneration, ShadowDbVersion};
 pub use error::{Error, ErrorKind, Result};
 pub use hash::{
-    hash58_checksum, hash72_itunesdb_sha1, hash_ab_itunesdb_sha1, hex_uuid_from_str, write_hash58,
+    hash58_checksum, hash72_compute_hash_for_sha1, hash72_extract, hash72_extract_hash_info,
+    hash72_generate, hash72_itunesdb_sha1, hash_ab_generate, hash_ab_itunesdb_sha1,
+    hash_ab_random_bytes, hex_uuid_from_str, write_hash58, write_hash72, write_hash_ab,
 };
 pub use image::{
     image_format_from_id, ipod_image_from_mhni, thumb_format_byte_order, thumb_format_is_rotated,
@@ -50,6 +58,7 @@ pub use paths::{
     get_music_dir, get_path, get_photodb_path, get_photos_dir, get_photos_thumb_dir,
     musicdirs_number_by_mountpoint, resolve_path,
 };
+pub use photodb::{PhotoAlbum, PhotoDb};
 pub use playcounts::{
     merge_playcounts, merge_playcounts_by_dbid, merge_playcounts_from_dir, PlayCount,
     PlayCountsSource,

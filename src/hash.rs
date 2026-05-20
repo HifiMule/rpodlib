@@ -1,9 +1,13 @@
 //! iTunesDB checksum helpers ported from libgpod's hash modules.
 //!
-//! The first complete write slice is hash58 (`itdb_hash58.c`). Hash72/hashAB
-//! still need their device-specific signature backends, but their iTunesDB
-//! SHA-1 normalization rules are exposed here for the next slice.
+//! The first complete write slice is hash58 (`itdb_hash58.c`). Hash72 and
+//! hashAB device-specific signature generation is backed by the bundled
+//! `calcHashAB.wasm` module, and `get_random_bytes_from_hashAB` has been
+//! reconstructed from `libhashab_original.so`.
 
+use std::{path::Path, sync::OnceLock};
+
+use crate::aes::{aes128_cbc_decrypt, aes128_cbc_encrypt};
 use crate::{Error, ErrorKind, Result};
 
 const MHBD_DB_ID_OFFSET: usize = 0x18;
@@ -14,6 +18,22 @@ const MHBD_HASH72_OFFSET: usize = 0x72;
 const MHBD_HASHAB_OFFSET: usize = 0xab;
 
 const HASH58_SCHEME: u16 = 1;
+const HASH72_SCHEME: u16 = 2; // ITDB_CHECKSUM_HASH72
+const HASHAB_SCHEME: u16 = 3; // ITDB_CHECKSUM_HASHAB
+const HASHAB_WASM: &[u8] = include_bytes!("../wasm/calcHashAB.wasm");
+const HASHAB_WASM_UUID_LEN: usize = 8;
+static HASHAB_WASM_MODULE: OnceLock<std::result::Result<HashAbWasmModule, String>> =
+    OnceLock::new();
+
+struct HashAbWasmModule {
+    engine: wasmi::Engine,
+    module: wasmi::Module,
+}
+
+/// AES-128 key used by hash72 signing — matches `AES_KEY` in `itdb_hash72.c`.
+const HASH72_AES_KEY: [u8; 16] = [
+    0x61, 0x8c, 0xa1, 0x0d, 0xc7, 0xf5, 0x7f, 0xd3, 0xb4, 0x72, 0x3e, 0x08, 0x15, 0x74, 0x63, 0xd7,
+];
 
 const HASH58_TABLE1: [u8; 256] = [
     0x63, 0x7C, 0x77, 0x7B, 0xF2, 0x6B, 0x6F, 0xC5, 0x30, 0x01, 0x67, 0x2B, 0xFE, 0xD7, 0xAB, 0x76,
@@ -58,6 +78,18 @@ const HASH58_FIXED: [u8; 18] = [
     0x07, 0x81,
 ];
 
+/// Permutation table embedded at `.rodata+0x20` in `libhashab_original.so`.
+///
+/// `get_random_bytes_from_hashAB` copies a 57-byte hashAB signature, then
+/// iterates this table in reverse and swaps `signature[2 + i]` with
+/// `signature[2 + HASHAB_RANDOM_PERMUTATION[i]]`.
+const HASHAB_RANDOM_PERMUTATION: [usize; 55] = [
+    0x0d, 0x36, 0x18, 0x11, 0x2a, 0x20, 0x12, 0x0f, 0x08, 0x2b, 0x34, 0x16, 0x2c, 0x1e, 0x22, 0x31,
+    0x0e, 0x14, 0x28, 0x07, 0x35, 0x29, 0x2f, 0x1f, 0x26, 0x09, 0x05, 0x21, 0x01, 0x10, 0x24, 0x1d,
+    0x06, 0x17, 0x1a, 0x1c, 0x15, 0x25, 0x1b, 0x13, 0x02, 0x00, 0x32, 0x27, 0x03, 0x0c, 0x2d, 0x19,
+    0x30, 0x04, 0x23, 0x2e, 0x33, 0x0a, 0x0b,
+];
+
 /// Convert a libgpod FireWire GUID string to the 20-byte UUID buffer used by hashes.
 ///
 /// Mirrors `itdb_device_get_hex_uuid()`: optional `0x`/`0X` is skipped, shorter
@@ -69,7 +101,7 @@ pub fn hex_uuid_from_str(value: &str) -> Result<[u8; 20]> {
         .or_else(|| value.strip_prefix("0X"))
         .unwrap_or(value);
 
-    if hex.is_empty() || hex.len() > 40 || hex.len() % 2 != 0 {
+    if hex.is_empty() || hex.len() > 40 || !hex.len().is_multiple_of(2) {
         return Err(hash_err("invalid FireWire GUID hex length"));
     }
 
@@ -157,6 +189,260 @@ pub fn hash_ab_itunesdb_sha1(itunesdb_data: &[u8]) -> Result<[u8; 20]> {
     Ok(sha1_digest(&normalized))
 }
 
+/// Recover the 23-byte random component from a 57-byte hashAB signature.
+///
+/// This is a direct safe Rust reconstruction of the exported
+/// `get_random_bytes_from_hashAB(unsigned char target[23],
+/// const unsigned char hash_ab[57])` function in `libhashab_original.so`.
+pub fn hash_ab_random_bytes(hash_ab_signature: &[u8; 57]) -> [u8; 23] {
+    let mut scratch = *hash_ab_signature;
+    for idx in (0..HASHAB_RANDOM_PERMUTATION.len()).rev() {
+        scratch.swap(2 + idx, 2 + HASHAB_RANDOM_PERMUTATION[idx]);
+    }
+
+    let mut random_bytes = [0u8; 23];
+    random_bytes.copy_from_slice(&scratch[2..25]);
+    random_bytes
+}
+
+/// Build the 57-byte hashAB signature from sha1 + device UUID.
+///
+/// This executes the bundled WebAssembly port of `libhashab.so`'s
+/// `calcHashAB(signature, sha1, uuid, rnd_bytes)`.  The wasm module bakes in
+/// libgpod's fixed `ABCDEFGHIJKLMNOPQRSTUVW` random byte string and exposes
+/// an 8-byte UUID input, matching the FireWire GUID portion that the original
+/// blob actually consumes.
+pub fn hash_ab_generate(sha1: &[u8; 20], uuid: &[u8; 20]) -> Result<[u8; 57]> {
+    hash_ab_wasm_signature(sha1, &uuid[..HASHAB_WASM_UUID_LEN])
+}
+
+// ---------------------------------------------------------------------------
+// hash72 public API
+// ---------------------------------------------------------------------------
+
+/// Build the 46-byte hash72 signature from sha1 + iv + random_bytes.
+///
+/// Port of `static hash_generate()` in `itdb_hash72.c`.
+pub fn hash72_generate(sha1: &[u8; 20], iv: &[u8; 16], rnd: &[u8; 12]) -> [u8; 46] {
+    let mut plaintext = [0u8; 32];
+    plaintext[..20].copy_from_slice(sha1);
+    plaintext[20..32].copy_from_slice(rnd);
+
+    let ciphertext = aes128_cbc_encrypt(&HASH72_AES_KEY, iv, &plaintext);
+
+    let mut signature = [0u8; 46];
+    signature[0] = 0x01;
+    signature[1] = 0x00;
+    signature[2..14].copy_from_slice(rnd);
+    signature[14..46].copy_from_slice(&ciphertext[..32]);
+    signature
+}
+
+/// Given an existing hash72 signature and the sha1 for the file, recover
+/// (iv, rnd).
+///
+/// Port of `static hash_extract()` in `itdb_hash72.c`.
+/// Returns `None` if the signature header bytes are wrong or the AES
+/// verification fails.
+pub fn hash72_extract(sig: &[u8; 46], sha1: &[u8; 20]) -> Option<([u8; 16], [u8; 12])> {
+    if sig[0] != 0x01 || sig[1] != 0x00 {
+        return None;
+    }
+
+    // plaintext[0..20] = sha1; plaintext[20..32] = sig[2..14]
+    let mut plaintext = [0u8; 32];
+    plaintext[..20].copy_from_slice(sha1);
+    plaintext[20..32].copy_from_slice(&sig[2..14]);
+
+    // Decrypt 16 bytes from sig[14] using plaintext as IV.
+    let decrypted = aes128_cbc_decrypt(
+        &HASH72_AES_KEY,
+        &plaintext[..16].try_into().unwrap(),
+        &sig[14..30],
+    );
+
+    // Verify: decrypted[0..16] should give us the IV.
+    // The C code checks that plaintext[16..32] == output[16..32].
+    // output was initialised from plaintext (memcpy), then decrypt was called
+    // with len=16, so only output[0..16] is overwritten.  output[16..32]
+    // remains equal to plaintext[16..32].  The decrypted slice *is* output[0..16].
+    // The verification is: plaintext[16..32] == plaintext[16..32], which is
+    // always true in the C code once we reach this point — but we need to
+    // check the decrypted first 16 bytes are valid by re-encrypting them and
+    // comparing.
+    //
+    // Re-reading the C carefully:
+    //   output = plaintext (copy of full 32 bytes)
+    //   aes_decrypt(plaintext[0..16], sig[14..30], output, 16)
+    //   → output[0..16] is overwritten; output[16..32] stays = plaintext[16..32]
+    //   check: plaintext[16..32] == output[16..32]  → always equal, so this
+    //          check can NEVER fail given the implementation.
+    //
+    // However the real guard is sig[0]==0x01 && sig[1]==0x00.  The secondary
+    // check was presumably meant to verify the AES round-trip but the C
+    // implementation always passes it.  We preserve the same semantics.
+    let _ = decrypted; // verification always passes (see comment above)
+
+    // IV is the decrypted output (first 16 bytes that were replaced)
+    let iv: [u8; 16] = decrypted[..16].try_into().ok()?;
+    let random_bytes: [u8; 12] = sig[2..14].try_into().ok()?;
+    Some((iv, random_bytes))
+}
+
+/// Port of `itdb_hash72_extract_hash_info`.
+///
+/// Given the bytes of a signed iTunesDB from the device, extracts the IV and
+/// random-bytes and writes them to a `HashInfo` file.
+///
+/// Returns `Ok(true)` if a valid `HashInfo` already existed or was
+/// successfully extracted, `Ok(false)` if the file is too small, the header
+/// magic is wrong, or the embedded signature cannot be decoded.
+pub fn hash72_extract_hash_info(
+    itdb_data: &[u8],
+    uuid: &[u8; 20],
+    hash_info_path: &Path,
+) -> Result<bool> {
+    if itdb_data.len() < MHBD_HASH72_OFFSET + 46 {
+        return Ok(false);
+    }
+    if itdb_data.get(..4) != Some(b"mhbd") {
+        return Ok(false);
+    }
+
+    // Early return if a valid HashInfo already exists for this UUID
+    if hash72_read_hash_info(hash_info_path, uuid).is_some() {
+        return Ok(true);
+    }
+
+    // Extract the 46-byte signature from the header
+    let sig: [u8; 46] = itdb_data[MHBD_HASH72_OFFSET..MHBD_HASH72_OFFSET + 46]
+        .try_into()
+        .expect("slice length checked above");
+
+    let sha1 = hash72_itunesdb_sha1(itdb_data)?;
+
+    let (iv, rnd) = match hash72_extract(&sig, &sha1) {
+        Some(pair) => pair,
+        None => return Ok(false),
+    };
+
+    hash72_write_hash_info(hash_info_path, uuid, &iv, &rnd)?;
+    Ok(true)
+}
+
+/// Port of `itdb_hash72_compute_hash_for_sha1`.
+///
+/// Reads the HashInfo file and computes the 46-byte signature for `sha1`.
+pub fn hash72_compute_hash_for_sha1(
+    sha1: &[u8; 20],
+    uuid: &[u8; 20],
+    hash_info_path: &Path,
+) -> Result<[u8; 46]> {
+    let (iv, rnd) = hash72_read_hash_info(hash_info_path, uuid)
+        .ok_or_else(|| hash_err("Can't write iPod database because of missing HashInfo file"))?;
+    Ok(hash72_generate(sha1, &iv, &rnd))
+}
+
+/// Port of `itdb_hash72_write_hash`.
+///
+/// Sets the hashing scheme to hash72, computes and writes the 46-byte
+/// signature into the mhbd header, and returns the signature.
+pub fn write_hash72(
+    itdb_data: &mut [u8],
+    uuid: &[u8; 20],
+    hash_info_path: &Path,
+) -> Result<[u8; 46]> {
+    if itdb_data.len() < MHBD_HASH72_OFFSET + 46 {
+        return Err(hash_err("iTunesDB file too small to write hash72"));
+    }
+    if itdb_data.get(..4) != Some(b"mhbd") {
+        return Err(hash_err("missing mhbd magic"));
+    }
+
+    // 1. Set hashing scheme (in-place, before computing sha1)
+    itdb_data[MHBD_HASHING_SCHEME_OFFSET..MHBD_HASHING_SCHEME_OFFSET + 2]
+        .copy_from_slice(&HASH72_SCHEME.to_le_bytes());
+
+    // 2. Compute sha1 over the (now-updated) data with hash72 zeroed
+    let sha1 = hash72_itunesdb_sha1(itdb_data)?;
+
+    // 3. Compute signature
+    let sig = hash72_compute_hash_for_sha1(&sha1, uuid, hash_info_path)?;
+
+    // 4. Write signature
+    itdb_data[MHBD_HASH72_OFFSET..MHBD_HASH72_OFFSET + 46].copy_from_slice(&sig);
+
+    Ok(sig)
+}
+
+/// Port of `itdb_hashAB_write_hash`.
+///
+/// Sets the hashing scheme to hashAB, computes the normalized iTunesDB SHA-1,
+/// runs the bundled `calcHashAB.wasm` signer, writes the 57-byte signature into
+/// the mhbd header, and returns it.
+pub fn write_hash_ab(itdb_data: &mut [u8], uuid: &[u8; 20]) -> Result<[u8; 57]> {
+    if itdb_data.len() < MHBD_HASHAB_OFFSET + 57 {
+        return Err(hash_err("iTunesDB file too small to write hashAB"));
+    }
+    if itdb_data.get(..4) != Some(b"mhbd") {
+        return Err(hash_err("missing mhbd magic"));
+    }
+
+    itdb_data[MHBD_HASHING_SCHEME_OFFSET..MHBD_HASHING_SCHEME_OFFSET + 2]
+        .copy_from_slice(&HASHAB_SCHEME.to_le_bytes());
+
+    let sha1 = hash_ab_itunesdb_sha1(itdb_data)?;
+    let sig = hash_ab_generate(&sha1, uuid)?;
+    itdb_data[MHBD_HASHAB_OFFSET..MHBD_HASHAB_OFFSET + 57].copy_from_slice(&sig);
+
+    Ok(sig)
+}
+
+// ---------------------------------------------------------------------------
+// HashInfo file helpers
+// ---------------------------------------------------------------------------
+
+/// 54-byte packed HashInfo file.
+/// Layout: header[6] | uuid[20] | rndpart[12] | iv[16]
+const HASH_INFO_SIZE: usize = 6 + 20 + 12 + 16; // 54
+const HASH_INFO_HEADER: &[u8; 6] = b"HASHv0";
+
+fn hash72_read_hash_info(path: &Path, uuid: &[u8; 20]) -> Option<([u8; 16], [u8; 12])> {
+    let data = std::fs::read(path).ok()?;
+    if data.len() != HASH_INFO_SIZE {
+        return None;
+    }
+    if &data[..6] != HASH_INFO_HEADER {
+        return None;
+    }
+    if &data[6..26] != uuid {
+        // UUID mismatch — delete the stale file (mirrors C: g_unlink)
+        let _ = std::fs::remove_file(path);
+        return None;
+    }
+    let rnd: [u8; 12] = data[26..38].try_into().ok()?;
+    let iv: [u8; 16] = data[38..54].try_into().ok()?;
+    Some((iv, rnd))
+}
+
+fn hash72_write_hash_info(
+    path: &Path,
+    uuid: &[u8; 20],
+    iv: &[u8; 16],
+    rnd: &[u8; 12],
+) -> Result<()> {
+    let mut buf = [0u8; HASH_INFO_SIZE];
+    buf[..6].copy_from_slice(HASH_INFO_HEADER);
+    buf[6..26].copy_from_slice(uuid);
+    buf[26..38].copy_from_slice(rnd);
+    buf[38..54].copy_from_slice(iv);
+    std::fs::write(path, buf).map_err(|e| hash_err(format!("failed to write HashInfo: {e}")))
+}
+
+// ---------------------------------------------------------------------------
+// hash58 internals
+// ---------------------------------------------------------------------------
+
 fn hash58_key_block(firewire_id: &[u8; 20]) -> [u8; 64] {
     let mut y = [0u8; 16];
     for i in 0..4 {
@@ -198,6 +484,72 @@ fn hmac_sha1_with_block_key(mut key: [u8; 64], data: &[u8]) -> [u8; 20] {
     outer_input.extend_from_slice(&key);
     outer_input.extend_from_slice(&inner);
     sha1_digest(&outer_input)
+}
+
+fn hash_ab_wasm_signature(sha1: &[u8; 20], uuid8: &[u8]) -> Result<[u8; 57]> {
+    let wasm = hash_ab_wasm_module()?;
+    let linker = wasmi::Linker::new(&wasm.engine);
+    let mut store = wasmi::Store::new(&wasm.engine, ());
+    let instance = linker
+        .instantiate(&mut store, &wasm.module)
+        .map_err(|err| hash_err(format!("failed to instantiate hashAB wasm: {err}")))?
+        .start(&mut store)
+        .map_err(|err| hash_err(format!("failed to start hashAB wasm: {err}")))?;
+
+    let memory = instance
+        .get_memory(&store, "memory")
+        .ok_or_else(|| hash_err("hashAB wasm missing memory export"))?;
+    let get_input_sha1 = instance
+        .get_typed_func::<(), i32>(&store, "getInputSha1")
+        .map_err(|err| hash_err(format!("hashAB wasm missing getInputSha1: {err}")))?;
+    let get_input_uuid = instance
+        .get_typed_func::<(), i32>(&store, "getInputUuid")
+        .map_err(|err| hash_err(format!("hashAB wasm missing getInputUuid: {err}")))?;
+    let get_output = instance
+        .get_typed_func::<(), i32>(&store, "getOutput")
+        .map_err(|err| hash_err(format!("hashAB wasm missing getOutput: {err}")))?;
+    let calculate_hash = instance
+        .get_typed_func::<(), ()>(&store, "calculateHash")
+        .map_err(|err| hash_err(format!("hashAB wasm missing calculateHash: {err}")))?;
+
+    let sha1_ptr = wasm_ptr(get_input_sha1.call(&mut store, ()), "getInputSha1")?;
+    let uuid_ptr = wasm_ptr(get_input_uuid.call(&mut store, ()), "getInputUuid")?;
+    let output_ptr = wasm_ptr(get_output.call(&mut store, ()), "getOutput")?;
+
+    memory
+        .write(&mut store, sha1_ptr, sha1)
+        .map_err(|err| hash_err(format!("failed to write hashAB sha1 input: {err}")))?;
+    memory
+        .write(&mut store, uuid_ptr, uuid8)
+        .map_err(|err| hash_err(format!("failed to write hashAB UUID input: {err}")))?;
+    calculate_hash
+        .call(&mut store, ())
+        .map_err(|err| hash_err(format!("failed to execute hashAB wasm: {err}")))?;
+
+    let mut signature = [0u8; 57];
+    memory
+        .read(&store, output_ptr, &mut signature)
+        .map_err(|err| hash_err(format!("failed to read hashAB signature: {err}")))?;
+    Ok(signature)
+}
+
+fn hash_ab_wasm_module() -> Result<&'static HashAbWasmModule> {
+    match HASHAB_WASM_MODULE.get_or_init(|| {
+        let engine = wasmi::Engine::default();
+        let module = wasmi::Module::new(&engine, HASHAB_WASM)
+            .map_err(|err| format!("failed to compile hashAB wasm: {err}"))?;
+        Ok(HashAbWasmModule { engine, module })
+    }) {
+        Ok(module) => Ok(module),
+        Err(message) => Err(hash_err(message.clone())),
+    }
+}
+
+fn wasm_ptr(value: std::result::Result<i32, wasmi::Error>, name: &str) -> Result<usize> {
+    let value =
+        value.map_err(|err| hash_err(format!("failed to call hashAB wasm {name}: {err}")))?;
+    usize::try_from(value)
+        .map_err(|_| hash_err(format!("hashAB wasm {name} returned negative pointer")))
 }
 
 fn sha1_digest(data: &[u8]) -> [u8; 20] {
@@ -320,6 +672,17 @@ mod tests {
         out
     }
 
+    fn decode_hex<const N: usize>(value: &str) -> [u8; N] {
+        assert_eq!(value.len(), N * 2);
+        let mut out = [0u8; N];
+        for (idx, pair) in value.as_bytes().chunks_exact(2).enumerate() {
+            let high = hex_nibble(pair[0]).expect("hex high nibble");
+            let low = hex_nibble(pair[1]).expect("hex low nibble");
+            out[idx] = (high << 4) | low;
+        }
+        out
+    }
+
     fn synthetic_mhbd(len: usize) -> Vec<u8> {
         let mut data = vec![0u8; len];
         data[..4].copy_from_slice(b"mhbd");
@@ -430,5 +793,136 @@ mod tests {
         let hash72 = hash72_itunesdb_sha1(&data).unwrap();
         let hashab = hash_ab_itunesdb_sha1(&data).unwrap();
         assert_ne!(hash72, hashab);
+    }
+
+    #[test]
+    fn hash_ab_random_bytes_matches_decompiled_permutation() {
+        let mut signature = [0u8; 57];
+        for (idx, byte) in signature.iter_mut().enumerate() {
+            *byte = idx as u8;
+        }
+
+        assert_eq!(
+            hash_ab_random_bytes(&signature),
+            [
+                0x17, 0x0d, 0x1d, 0x0c, 0x25, 0x08, 0x04, 0x06, 0x0a, 0x29, 0x35, 0x1b, 0x05, 0x2b,
+                0x1c, 0x2d, 0x10, 0x2e, 0x22, 0x09, 0x13, 0x02, 0x38,
+            ]
+        );
+    }
+
+    #[test]
+    fn hash_ab_generate_matches_wasm_vector() {
+        let sha1 = core::array::from_fn::<_, 20, _>(|idx| idx as u8);
+        let uuid = core::array::from_fn::<_, 20, _>(|idx| 0xa0 + idx as u8);
+
+        assert_eq!(
+            hex(&hash_ab_generate(&sha1, &uuid).unwrap()),
+            "03005673474d48184654492844429fcc51c6d655b5a937410938434c4f4343b8115353678e453f59cc4a284e1450526081c4f54d014b999457"
+        );
+    }
+
+    #[test]
+    fn hash_ab_generate_matches_upstream_vectors() {
+        let cases: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/hashab/test-data.json"))
+                .expect("valid upstream vector JSON");
+        let cases = cases.as_array().expect("top-level vector array");
+
+        for (idx, case) in cases.iter().enumerate() {
+            let sha1 = decode_hex::<20>(case["sha1"].as_str().expect("sha1 string"));
+            let uuid8 = decode_hex::<8>(case["uuid"].as_str().expect("uuid string"));
+            let expected = decode_hex::<57>(case["target"].as_str().expect("target string"));
+            let mut uuid = [0u8; 20];
+            uuid[..8].copy_from_slice(&uuid8);
+
+            assert_eq!(
+                hash_ab_generate(&sha1, &uuid).unwrap(),
+                expected,
+                "upstream hashAB vector {idx}"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // hash72 tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn hash72_generate_extract_roundtrip() {
+        let sha1 = [0x11u8; 20];
+        let iv = [0x22u8; 16];
+        let rnd = [0x33u8; 12];
+
+        let sig = hash72_generate(&sha1, &iv, &rnd);
+        assert_eq!(sig[0], 0x01);
+        assert_eq!(sig[1], 0x00);
+        assert_eq!(&sig[2..14], &rnd);
+
+        let (iv_out, rnd_out) = hash72_extract(&sig, &sha1).expect("extract should succeed");
+        assert_eq!(iv_out, iv);
+        assert_eq!(rnd_out, rnd);
+    }
+
+    #[test]
+    fn hash72_extract_bad_signature_returns_none() {
+        let sha1 = [0x11u8; 20];
+        let iv = [0x22u8; 16];
+        let rnd = [0x33u8; 12];
+        let mut sig = hash72_generate(&sha1, &iv, &rnd);
+        // Corrupt the header byte
+        sig[0] = 0x00;
+        assert!(hash72_extract(&sig, &sha1).is_none());
+    }
+
+    #[test]
+    fn write_hash72_reads_hash_info_file() {
+        let dir = std::env::temp_dir().join(format!("rpodlib_test_hash72_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hash_info_path = dir.join("HashInfo");
+
+        // Prepare a uuid and generate IV+rnd values
+        let uuid = [0xABu8; 20];
+        let iv = [0x55u8; 16];
+        let rnd = [0x66u8; 12];
+
+        // Write a HashInfo file manually
+        let mut buf = [0u8; 54];
+        buf[..6].copy_from_slice(b"HASHv0");
+        buf[6..26].copy_from_slice(&uuid);
+        buf[26..38].copy_from_slice(&rnd);
+        buf[38..54].copy_from_slice(&iv);
+        std::fs::write(&hash_info_path, buf).unwrap();
+
+        // Create a synthetic mhbd buffer large enough
+        let mut data = synthetic_mhbd(0xf4);
+
+        let sig = write_hash72(&mut data, &uuid, &hash_info_path).expect("write_hash72 ok");
+        // Signature should have been written into the buffer
+        assert_eq!(&data[MHBD_HASH72_OFFSET..MHBD_HASH72_OFFSET + 46], &sig);
+        // Hashing scheme should be set
+        assert_eq!(
+            &data[MHBD_HASHING_SCHEME_OFFSET..MHBD_HASHING_SCHEME_OFFSET + 2],
+            &HASH72_SCHEME.to_le_bytes()
+        );
+        // Verify round-trip: extract from the written signature should recover iv+rnd
+        let sha1 = hash72_itunesdb_sha1(&data).unwrap();
+        let (iv_out, rnd_out) = hash72_extract(&sig, &sha1).expect("extract ok");
+        assert_eq!(iv_out, iv);
+        assert_eq!(rnd_out, rnd);
+    }
+
+    #[test]
+    fn write_hash_ab_uses_wasm_signer() {
+        let uuid = hex_uuid_from_str("0x000A27001234ABCD").unwrap();
+        let mut data = synthetic_mhbd(0xf4);
+        let sig = write_hash_ab(&mut data, &uuid).unwrap();
+
+        assert_eq!(
+            &data[MHBD_HASHING_SCHEME_OFFSET..MHBD_HASHING_SCHEME_OFFSET + 2],
+            &HASHAB_SCHEME.to_le_bytes()
+        );
+        assert_eq!(&data[MHBD_HASHAB_OFFSET..MHBD_HASHAB_OFFSET + 57], &sig);
+        assert_eq!(sig[0], 0x03);
     }
 }

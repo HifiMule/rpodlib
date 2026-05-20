@@ -6,6 +6,7 @@
  *   - Generation-based device capability queries (mirrors itdb_device_supports_*)
  *   - iPod filesystem path helpers (mirrors itdb_get_*)
  *   - Timezone offset reading from the iPod Preferences binary file
+ *   - Bounded image metadata and iTunesDB checksum helpers
  *
  * ## Ownership
  *
@@ -108,6 +109,36 @@ typedef struct RpodlibOwnedTrack RpodlibOwnedTrack;
  * Do NOT free after rpodlib_itunesdb_playlist_add returns.
  */
 typedef struct RpodlibOwnedPlaylist RpodlibOwnedPlaylist;
+
+/**
+ * Parsed mhni image-item metadata.
+ *
+ * Filled by rpodlib_ipod_image_from_mhni.  The format_* fields mirror the
+ * resolved Itdb_ArtworkFormat; offset/size/width/height/padding mirror the
+ * Itdb_Thumb_Ipod_Item values from the mhni record.
+ */
+typedef struct RpodlibIpodImageItem {
+    int32_t format_id;
+    int32_t format_width;
+    int32_t format_height;
+    int32_t thumb_format;
+    int32_t padding;
+    int32_t crop;
+    int32_t rotation;
+    uint8_t back_color[4];
+    int32_t display_width;
+    int32_t interlaced;
+    int32_t color_adjustment;
+    double gamma;
+    int32_t associated_format;
+    int32_t row_bytes_alignment;
+    uint32_t offset;
+    uint32_t size;
+    int16_t width;
+    int16_t height;
+    int16_t horizontal_padding;
+    int16_t vertical_padding;
+} RpodlibIpodImageItem;
 
 /* -------------------------------------------------------------------------
  * SortOrder constants
@@ -439,6 +470,98 @@ int32_t rpodlib_device_caps_checksum_type(int32_t generation,
                                           const RpodlibSysInfo *sysinfo);
 
 /* -------------------------------------------------------------------------
+ * Image metadata and checksum helpers
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Return G_LITTLE_ENDIAN (1234) or G_BIG_ENDIAN (4321) for a libgpod
+ * ItdbThumbFormat value. Returns -1 for invalid formats.
+ */
+int32_t rpodlib_thumb_format_byte_order(int32_t thumb_format);
+
+/**
+ * Return 1 if thumb_format is one of libgpod's rotated _90 formats,
+ * 0 otherwise. Invalid formats return 0.
+ */
+int32_t rpodlib_thumb_format_is_rotated(int32_t thumb_format);
+
+/**
+ * Parse one mhni record into image item metadata.
+ *
+ * byte_order must be 1234 (G_LITTLE_ENDIAN) or 4321 (G_BIG_ENDIAN).
+ * sysinfo may be NULL; when present its image format lists take precedence
+ * over generation fallbacks.
+ *
+ * Returns 1 when out_item is filled, 0 when the mhni record is valid but its
+ * format ID is unknown, and -1 on NULL input, invalid generation/byte-order,
+ * or parse failure.
+ */
+int32_t rpodlib_ipod_image_from_mhni(int32_t generation,
+                                     const RpodlibSysInfo *sysinfo,
+                                     const uint8_t *mhni,
+                                     size_t len,
+                                     int32_t byte_order,
+                                     RpodlibIpodImageItem *out_item);
+
+/**
+ * Compute a hash58 HMAC-SHA1 digest for already-normalized iTunesDB data.
+ * out_digest20 must point to 20 writable bytes. Returns 1 on success, 0 on
+ * invalid input.
+ */
+int32_t rpodlib_hash58_checksum(const char *firewire_id_hex,
+                                const uint8_t *data,
+                                size_t len,
+                                uint8_t *out_digest20);
+
+/**
+ * Apply libgpod hash58 header mutation and checksum writing to an iTunesDB
+ * buffer. out_digest20 may be NULL; when non-NULL it receives the 20-byte
+ * digest. Returns 1 on success, 0 on invalid input.
+ */
+int32_t rpodlib_write_hash58(uint8_t *data,
+                             size_t len,
+                             const char *firewire_id_hex,
+                             uint8_t *out_digest20);
+
+/**
+ * Compute the normalized iTunesDB SHA-1 input used by hash72 signatures.
+ * out_digest20 must point to 20 writable bytes. Returns 1 on success, 0 on
+ * invalid input.
+ */
+int32_t rpodlib_hash72_itunesdb_sha1(const uint8_t *data,
+                                     size_t len,
+                                     uint8_t *out_digest20);
+
+/**
+ * Compute the normalized iTunesDB SHA-1 input used by hashAB signatures.
+ * out_digest20 must point to 20 writable bytes. Returns 1 on success, 0 on
+ * invalid input.
+ */
+int32_t rpodlib_hashab_itunesdb_sha1(const uint8_t *data,
+                                     size_t len,
+                                     uint8_t *out_digest20);
+
+/**
+ * Recover the 23-byte random component from a 57-byte hashAB signature.
+ * Direct reconstruction of libhashab's get_random_bytes_from_hashAB.
+ * out_random23 must point to 23 writable bytes. Returns 1 on success, 0 on
+ * invalid input.
+ */
+int32_t rpodlib_hash_ab_random_bytes(const uint8_t *hash_ab57,
+                                     uint8_t *out_random23);
+
+/**
+ * Compute and write a hashAB signature into an iTunesDB buffer.
+ * uuid20 must point to exactly 20 bytes of binary UUID. out_sig57 may be NULL;
+ * when non-NULL it receives the 57-byte signature. Returns 1 on success, 0 on
+ * invalid input.
+ */
+int32_t rpodlib_hash_ab_write_hash(uint8_t *data,
+                                   size_t len,
+                                   const uint8_t *uuid20,
+                                   uint8_t *out_sig57);
+
+/* -------------------------------------------------------------------------
  * Generation-based device capability queries
  *
  * These functions mirror itdb_device_supports_* but derive the answer from
@@ -595,6 +718,18 @@ int32_t rpodlib_read_prefs_timezone(const char *prefs_path);
 RpodlibItunesDb *rpodlib_itunesdb_parse(const uint8_t *data, size_t len);
 
 /**
+ * Parse the iTunesDB from a mounted iPod filesystem.
+ *
+ * Mirrors itdb_parse() from itdb_itunesdb.c: searches for iTunesCDB first,
+ * then iTunesDB, parses the database, and stores mountpoint on the returned
+ * handle.
+ *
+ * @param mountpoint  iPod mount point (NUL-terminated UTF-8).
+ * @return            Database handle on success, NULL on error.
+ */
+RpodlibItunesDb *rpodlib_itunesdb_parse_from_mountpoint(const char *mountpoint);
+
+/**
  * Create a new empty RpodlibItunesDb with sensible defaults.
  *
  * Mirrors itdb_new(): version 0x13, random id and pid, language 'en'
@@ -626,6 +761,18 @@ void rpodlib_itunesdb_free(RpodlibItunesDb *db);
  * @return      1 on success, 0 on error (NULL db, NULL path, or I/O failure).
  */
 int rpodlib_itunesdb_write_file(const RpodlibItunesDb *db, const char *path);
+
+/**
+ * Write db to its stored mountpoint.
+ *
+ * Mirrors itdb_write() from itdb_itunesdb.c, without artwork or
+ * libimobiledevice sync hooks.  The handle must have a mountpoint set.
+ *
+ * @param db  Handle produced by rpodlib_itunesdb_parse_from_mountpoint,
+ *            rpodlib_itunesdb_parse, or rpodlib_itunesdb_new.
+ * @return    1 on success, 0 on error.
+ */
+int rpodlib_itunesdb_write_to_mountpoint(const RpodlibItunesDb *db);
 
 /**
  * Rename and remove post-write ancillary files under mountpoint.
@@ -665,6 +812,23 @@ int rpodlib_itunesdb_write_itunessd_file(const RpodlibItunesDb *db,
  */
 int rpodlib_itunesdb_write_shuffle_to_mountpoint(const RpodlibItunesDb *db,
                                                   int is_2g_shuffle);
+
+/**
+ * Copy a host media file to the mounted iPod and finalize the track.
+ *
+ * Mirrors itdb_cp_track_to_ipod() from itdb_itunesdb.c.  If the track is
+ * already marked transferred, this is a successful no-op.  Otherwise the
+ * function selects a libgpod-style destination, copies the file, and updates
+ * transfer metadata on the track in db.
+ *
+ * @param db        Mutable database handle with mountpoint set.
+ * @param track_id  Track ID to copy/finalize.
+ * @param filename  Host source path (NUL-terminated UTF-8).
+ * @return          1 on success, 0 on error.
+ */
+int rpodlib_itunesdb_cp_track_to_ipod(RpodlibItunesDb *db,
+                                      uint32_t track_id,
+                                      const char *filename);
 
 /**
  * Discover and merge an on-device Play Counts file into db.
@@ -1733,6 +1897,380 @@ int32_t rpodlib_itunesdb_playlist_spl_validate_rule(RpodlibItunesDb *db,
  */
 RpodlibOwnedTrack *rpodlib_track_duplicate(const RpodlibItunesDb *db,
                                             uint32_t track_id);
+
+/* -------------------------------------------------------------------------
+ * Artwork metadata  (mirrors itdb_artwork.c)
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Opaque handle for an Artwork record.
+ *
+ * The thumbnail field holds pending-write or already-on-iPod image metadata.
+ * Pixel decode and ArtworkDB read/write are out of scope.
+ *
+ * Free with rpodlib_artwork_free.
+ */
+typedef struct RpodlibArtwork RpodlibArtwork;
+
+/**
+ * Create a new zero-initialised artwork record.
+ *
+ * Returns an owned handle. Free with rpodlib_artwork_free.
+ * Mirrors itdb_artwork_new().
+ */
+RpodlibArtwork *rpodlib_artwork_new(void);
+
+/**
+ * Free an artwork handle.  NULL is a no-op.
+ *
+ * Mirrors itdb_artwork_free().
+ */
+void rpodlib_artwork_free(RpodlibArtwork *artwork);
+
+/**
+ * Deep-clone an artwork record.  Returns a new owned handle or NULL on NULL
+ * input.  Free with rpodlib_artwork_free.
+ *
+ * Mirrors itdb_artwork_duplicate().
+ */
+RpodlibArtwork *rpodlib_artwork_duplicate(const RpodlibArtwork *artwork);
+
+/**
+ * Remove the thumbnail from an artwork record, resetting artwork_size and id
+ * to zero.  NULL is a no-op.
+ *
+ * Mirrors itdb_artwork_remove_thumbnails().
+ */
+void rpodlib_artwork_remove_thumbnails(RpodlibArtwork *artwork);
+
+/** Return the ArtworkDB item ID.  Returns 0 on NULL. */
+uint32_t rpodlib_artwork_id(const RpodlibArtwork *artwork);
+
+/** Return the associated track dbid.  Returns 0 on NULL. */
+uint64_t rpodlib_artwork_dbid(const RpodlibArtwork *artwork);
+
+/**
+ * Return the size in bytes of the original source image (PhotoDB only;
+ * do not modify for ArtworkDB entries).  Returns 0 on NULL.
+ */
+uint32_t rpodlib_artwork_artwork_size(const RpodlibArtwork *artwork);
+
+/**
+ * Return the image creation date as a Unix timestamp (PhotoDB only).
+ * Returns 0 on NULL.
+ */
+int64_t rpodlib_artwork_creation_date(const RpodlibArtwork *artwork);
+
+/**
+ * Return the image digitized date (EXIF, PhotoDB only) as a Unix timestamp.
+ * Returns 0 on NULL.
+ */
+int64_t rpodlib_artwork_digitized_date(const RpodlibArtwork *artwork);
+
+/**
+ * Return the iPhoto rating multiplied by 20 (PhotoDB only).
+ * Returns 0 on NULL.
+ */
+uint32_t rpodlib_artwork_rating(const RpodlibArtwork *artwork);
+
+/**
+ * Return 1 if the artwork has a thumbnail, 0 if not or on NULL input.
+ */
+int rpodlib_artwork_has_thumbnail(const RpodlibArtwork *artwork);
+
+/* -------------------------------------------------------------------------
+ * Thumb lifecycle  (mirrors itdb_thumb.c non-pixbuf API)
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Opaque handle for an owned Thumb value.
+ *
+ * Created by rpodlib_thumb_new_from_file, rpodlib_thumb_new_from_data,
+ * rpodlib_thumb_ipod_new, or rpodlib_thumb_duplicate.
+ * Freed by rpodlib_thumb_free.
+ */
+typedef struct RpodlibThumb RpodlibThumb;
+
+/**
+ * Create a file-backed thumbnail.
+ * Returns an owned handle or NULL on NULL input.
+ * Free with rpodlib_thumb_free.
+ * Mirrors itdb_thumb_new_from_file().
+ */
+RpodlibThumb *rpodlib_thumb_new_from_file(const char *filename);
+
+/**
+ * Create a memory-backed thumbnail from len bytes at data.
+ * Returns an owned handle or NULL on NULL/empty input.
+ * Free with rpodlib_thumb_free.
+ * Mirrors itdb_thumb_new_from_data().
+ */
+RpodlibThumb *rpodlib_thumb_new_from_data(const uint8_t *data, size_t len);
+
+/**
+ * Create an empty on-iPod thumbnail container.
+ * Returns an owned handle or NULL on error.
+ * Free with rpodlib_thumb_free.
+ * Mirrors itdb_thumb_ipod_new().
+ */
+RpodlibThumb *rpodlib_thumb_ipod_new(void);
+
+/**
+ * Free a thumb handle.  NULL is a no-op.
+ * Mirrors itdb_thumb_free().
+ */
+void rpodlib_thumb_free(RpodlibThumb *thumb);
+
+/**
+ * Deep-clone a thumb.  Returns a new owned handle or NULL on NULL input.
+ * Free with rpodlib_thumb_free.
+ * Mirrors itdb_thumb_duplicate().
+ */
+RpodlibThumb *rpodlib_thumb_duplicate(const RpodlibThumb *thumb);
+
+/**
+ * Return the rotation angle stored on a thumb.  Returns 0 on NULL.
+ * Mirrors itdb_thumb_get_rotation().
+ */
+uint32_t rpodlib_thumb_rotation(const RpodlibThumb *thumb);
+
+/**
+ * Set the rotation angle on a thumb.  NULL is a no-op.
+ * Mirrors itdb_thumb_set_rotation().
+ */
+void rpodlib_thumb_set_rotation(RpodlibThumb *thumb, uint32_t rotation);
+
+/**
+ * Return the number of on-iPod thumbnail items.  Returns 0 on NULL or
+ * on a non-Ipod thumb.
+ */
+size_t rpodlib_thumb_ipod_items_count(const RpodlibThumb *thumb);
+
+/**
+ * Return the format_id of the on-iPod item at index, or -1 on error.
+ */
+int32_t rpodlib_thumb_ipod_item_format_id(const RpodlibThumb *thumb, size_t index);
+
+/**
+ * Return the byte offset of the on-iPod item at index, or 0 on error.
+ */
+uint32_t rpodlib_thumb_ipod_item_offset(const RpodlibThumb *thumb, size_t index);
+
+/**
+ * Return the byte size of the on-iPod item at index, or 0 on error.
+ */
+uint32_t rpodlib_thumb_ipod_item_size(const RpodlibThumb *thumb, size_t index);
+
+/**
+ * Return the pixel width of the on-iPod item at index, or 0 on error.
+ */
+int16_t rpodlib_thumb_ipod_item_width(const RpodlibThumb *thumb, size_t index);
+
+/**
+ * Return the pixel height of the on-iPod item at index, or 0 on error.
+ */
+int16_t rpodlib_thumb_ipod_item_height(const RpodlibThumb *thumb, size_t index);
+
+/**
+ * Resolve the filesystem path for the on-iPod item at index.
+ * Returns a newly allocated string (free with rpodlib_string_free) or NULL.
+ * Mirrors itdb_thumb_ipod_get_filename().
+ */
+char *rpodlib_thumb_ipod_get_filename(const RpodlibThumb *thumb,
+                                      const char *mountpoint,
+                                      size_t index);
+
+/**
+ * Set the thumbnail on an artwork record from a file path.
+ * Returns 1 on success, 0 on NULL input.
+ */
+int rpodlib_artwork_set_thumb_from_file(RpodlibArtwork *artwork,
+                                         const char *filename);
+
+/**
+ * Set the thumbnail on an artwork record from raw image bytes.
+ * Returns 1 on success, 0 on NULL input.
+ */
+int rpodlib_artwork_set_thumb_from_data(RpodlibArtwork *artwork,
+                                         const uint8_t *data, size_t len);
+
+/**
+ * Transfer ownership of a thumb handle into an artwork record as its thumbnail.
+ * The thumb handle is consumed after this call and must not be freed separately.
+ * NULL thumb clears the thumbnail.
+ */
+void rpodlib_artwork_set_thumb(RpodlibArtwork *artwork, RpodlibThumb *thumb);
+
+/* -------------------------------------------------------------------------
+ * Track thumbnail helpers  (mirrors itdb_track.c non-pixbuf surface)
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Return 1 if the track has artwork thumbnail metadata present, 0 if not
+ * or on NULL input.
+ *
+ * Mirrors itdb_track_has_thumbnails().
+ */
+int rpodlib_track_has_thumbnails(const RpodlibTrack *track);
+
+/**
+ * Clear artwork thumbnail metadata on the track identified by track_id.
+ * Returns 1 on success, 0 on NULL db or unknown track_id.
+ *
+ * Mirrors itdb_track_remove_thumbnails().
+ */
+int rpodlib_itunesdb_track_remove_thumbnails(RpodlibItunesDb *db,
+                                              uint32_t track_id);
+
+/* -------------------------------------------------------------------------
+ * PhotoDB model and binary parse/serialize
+ * (mirrors itdb_photoalbum.c, db-artwork-parser.c, db-artwork-writer.c)
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Opaque handle for a PhotoDB record.
+ *
+ * Created by rpodlib_photodb_new, rpodlib_photodb_create, or
+ * rpodlib_parse_photo_db; freed by rpodlib_photodb_free.
+ */
+typedef struct RpodlibPhotoDb RpodlibPhotoDb;
+
+/**
+ * Opaque borrowed handle for a PhotoAlbum inside a RpodlibPhotoDb.
+ *
+ * Valid until the owning PhotoDb is mutated or freed.
+ * Do NOT free this pointer.
+ */
+typedef struct RpodlibPhotoAlbum RpodlibPhotoAlbum;
+
+/**
+ * Create an empty PhotoDB with no mountpoint.
+ * Free with rpodlib_photodb_free.
+ * Mirrors itdb_photodb_new().
+ */
+RpodlibPhotoDb *rpodlib_photodb_new(void);
+
+/**
+ * Create a PhotoDB pre-populated with a "Photo Library" master album.
+ * mountpoint may be NULL.
+ * Free with rpodlib_photodb_free.
+ * Mirrors itdb_photodb_create().
+ */
+RpodlibPhotoDb *rpodlib_photodb_create(const char *mountpoint);
+
+/**
+ * Free a PhotoDB handle.  NULL is a no-op.
+ */
+void rpodlib_photodb_free(RpodlibPhotoDb *db);
+
+/**
+ * Parse a PhotoDB binary blob (len bytes at data).
+ * Returns a new owned handle on success, NULL on error.
+ * Free with rpodlib_photodb_free.
+ * Mirrors itdb_photodb_parse() (binary path only).
+ */
+RpodlibPhotoDb *rpodlib_parse_photo_db(const uint8_t *data, size_t len);
+
+/**
+ * Serialize a PhotoDB to a binary blob.
+ * On success writes the byte count to *out_len and returns the buffer.
+ * Free the buffer with rpodlib_photodb_bytes_free(ptr, *out_len).
+ * Returns NULL on NULL input or serialization error.
+ * Mirrors itdb_photodb_write() (binary path only).
+ */
+uint8_t *rpodlib_serialize_photo_db(const RpodlibPhotoDb *db, size_t *out_len);
+
+/**
+ * Free a byte buffer returned by rpodlib_serialize_photo_db.
+ * len must match the value written by the serialize call.  NULL is a no-op.
+ */
+void rpodlib_photodb_bytes_free(uint8_t *ptr, size_t len);
+
+/** Return the number of photos in the PhotoDB.  Returns 0 on NULL. */
+size_t rpodlib_photodb_photo_count(const RpodlibPhotoDb *db);
+
+/**
+ * Return a borrowed pointer to the photo at idx, or NULL on bounds/NULL error.
+ * Do NOT free with rpodlib_artwork_free.
+ */
+const RpodlibArtwork *rpodlib_photodb_photo_at(const RpodlibPhotoDb *db, size_t idx);
+
+/**
+ * Return the maximum photo/album ID in the PhotoDB.  Returns 0 on NULL.
+ * Mirrors itdb_get_max_photo_id().
+ */
+int32_t rpodlib_photodb_max_photo_id(const RpodlibPhotoDb *db);
+
+/** Return the number of albums in the PhotoDB.  Returns 0 on NULL. */
+size_t rpodlib_photodb_album_count(const RpodlibPhotoDb *db);
+
+/**
+ * Return a borrowed pointer to the album at idx, or NULL on error.
+ * Valid until the PhotoDb is mutated or freed.
+ */
+const RpodlibPhotoAlbum *rpodlib_photodb_album_at(const RpodlibPhotoDb *db, size_t idx);
+
+/**
+ * Find the album whose name matches name, or the master album (index 0) when
+ * name is NULL.  Returns a borrowed pointer or NULL when not found.
+ * Mirrors itdb_photodb_photoalbum_by_name().
+ */
+const RpodlibPhotoAlbum *rpodlib_photodb_album_by_name(const RpodlibPhotoDb *db,
+                                                         const char *name);
+
+/**
+ * Create a new album named name and insert it at position pos (-1 to append).
+ * Returns the index of the new album, or SIZE_MAX on error.
+ * Mirrors itdb_photodb_photoalbum_create().
+ */
+size_t rpodlib_photodb_create_album(RpodlibPhotoDb *db, const char *name, int32_t pos);
+
+/**
+ * Remove the album at album_idx.  When remove_pics is non-zero the photos
+ * that are exclusively in this album are also removed from the master list.
+ * Returns 1 on success, 0 on error.
+ * Mirrors itdb_photodb_photoalbum_remove().
+ */
+int rpodlib_photodb_remove_album(RpodlibPhotoDb *db, size_t album_idx, int remove_pics);
+
+/**
+ * Add the photo at photo_idx (in db.photos) to the album at album_idx at
+ * position pos (-1 to append).  Returns 1 on success, 0 on error.
+ * Mirrors itdb_photodb_photoalbum_add_photo().
+ */
+int rpodlib_photodb_album_add_photo(RpodlibPhotoDb *db, size_t album_idx,
+                                     size_t photo_idx, int32_t pos);
+
+/**
+ * Remove the photo at photo_idx from the album at album_idx.  Pass SIZE_MAX
+ * for album_idx to remove from all albums and the master photo list (mirrors
+ * the C NULL-album branch of itdb_photodb_remove_photo()).
+ * Returns 1 on success, 0 on error.
+ */
+int rpodlib_photodb_remove_photo(RpodlibPhotoDb *db, size_t album_idx, size_t photo_idx);
+
+/**
+ * Return the album name as a heap-allocated string.
+ * Free with rpodlib_string_free.  Returns NULL on NULL input.
+ */
+char *rpodlib_photoalbum_name(const RpodlibPhotoAlbum *album);
+
+/**
+ * Return the album type (0x01 = Photo Library master, 0x02 = normal).
+ * Returns 0 on NULL input.
+ */
+uint8_t rpodlib_photoalbum_album_type(const RpodlibPhotoAlbum *album);
+
+/** Return the number of photo members in the album.  Returns 0 on NULL. */
+size_t rpodlib_photoalbum_member_count(const RpodlibPhotoAlbum *album);
+
+/**
+ * Return a borrowed pointer to the photo member at idx, or NULL on error.
+ * Valid until the owning PhotoDb is mutated or freed.
+ * Do NOT free with rpodlib_artwork_free.
+ */
+const RpodlibArtwork *rpodlib_photoalbum_member_at(const RpodlibPhotoAlbum *album,
+                                                     size_t idx);
 
 #ifdef __cplusplus
 }

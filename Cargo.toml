@@ -12,3 +12,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 flate2 = "1"
+wasmi = "0.32"
+
+[dev-dependencies]
+serde_json = "1"

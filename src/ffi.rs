@@ -15,8 +15,18 @@
 use std::ffi::{c_char, CStr, CString};
 use std::panic;
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use crate::artworkdb::{parse_photo_db, serialize_photo_db};
 use crate::device::{DeviceCapabilities, IpodGeneration};
+use crate::hash::{
+    hash58_checksum, hash72_extract_hash_info, hash72_itunesdb_sha1, hash_ab_itunesdb_sha1,
+    hash_ab_random_bytes, hex_uuid_from_str, write_hash58, write_hash72, write_hash_ab,
+};
+use crate::image::{
+    ipod_image_from_mhni, thumb_format_byte_order, thumb_format_is_rotated, ByteOrder,
+    IpodImageItem,
+};
 use crate::ipod_info::{IpodInfo, INVALID_IPOD_INFO, UNKNOWN_IPOD_INFO};
 use crate::itunesdb::{
     cp_file, ItunesDb, Playlist, SortOrder, SplAction, SplActionType, SplField, SplFieldType,
@@ -28,8 +38,9 @@ use crate::paths::{
     get_path, get_photodb_path, get_photos_dir, get_photos_thumb_dir,
     musicdirs_number_by_mountpoint,
 };
+use crate::photodb::{PhotoAlbum, PhotoDb};
 use crate::playcounts::{merge_playcounts_from_dir, PlayCountsSource};
-use crate::sysinfo::SysInfoProperties;
+use crate::sysinfo::{SysInfoProperties, ThumbFormat};
 use crate::tzinfo::read_prefs_timezone;
 use crate::{ipod_info_from_model_number, ipod_info_from_serial, resolve_ipod_info};
 
@@ -113,6 +124,64 @@ fn playcounts_source_to_c(source: Option<PlayCountsSource>) -> i32 {
         Some(PlayCountsSource::PlayCounts) => 1,
         Some(PlayCountsSource::ItunesStats) => 2,
         Some(PlayCountsSource::PlayCountsPlist) => 3,
+    }
+}
+
+unsafe fn bytes_from_raw<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
+    if ptr.is_null() {
+        return (len == 0).then_some(&[]);
+    }
+    Some(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+unsafe fn bytes_from_raw_mut<'a>(ptr: *mut u8, len: usize) -> Option<&'a mut [u8]> {
+    if ptr.is_null() {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts_mut(ptr, len) })
+}
+
+unsafe fn write_digest_out(out: *mut u8, digest: &[u8; 20]) -> Option<()> {
+    if out.is_null() {
+        return None;
+    }
+    unsafe { std::slice::from_raw_parts_mut(out, 20) }.copy_from_slice(digest);
+    Some(())
+}
+
+fn thumb_format_from_c(format: i32) -> Option<ThumbFormat> {
+    match format {
+        0 => Some(ThumbFormat::UyvyLe),
+        1 => Some(ThumbFormat::UyvyBe),
+        2 => Some(ThumbFormat::I420Le),
+        3 => Some(ThumbFormat::I420Be),
+        4 => Some(ThumbFormat::Rgb565Le),
+        5 => Some(ThumbFormat::Rgb565Le90),
+        6 => Some(ThumbFormat::Rgb565Be),
+        7 => Some(ThumbFormat::Rgb565Be90),
+        8 => Some(ThumbFormat::Rgb555Le),
+        9 => Some(ThumbFormat::Rgb555Le90),
+        10 => Some(ThumbFormat::Rgb555Be),
+        11 => Some(ThumbFormat::Rgb555Be90),
+        12 => Some(ThumbFormat::RecRgb555Le),
+        13 => Some(ThumbFormat::RecRgb555Le90),
+        14 => Some(ThumbFormat::RecRgb555Be),
+        15 => Some(ThumbFormat::RecRgb555Be90),
+        16 => Some(ThumbFormat::Rgb888Le),
+        17 => Some(ThumbFormat::Rgb888Le90),
+        18 => Some(ThumbFormat::Rgb888Be),
+        19 => Some(ThumbFormat::Rgb888Be90),
+        20 => Some(ThumbFormat::ExperimentalLe),
+        21 => Some(ThumbFormat::ExperimentalBe),
+        _ => None,
+    }
+}
+
+fn byte_order_from_c(byte_order: i32) -> Option<ByteOrder> {
+    match byte_order {
+        1234 => Some(ByteOrder::Little),
+        4321 => Some(ByteOrder::Big),
+        _ => None,
     }
 }
 
@@ -359,6 +428,92 @@ pub struct RpodlibOwnedPlaylist {
 
 fn owned_playlist_into_ptr(p: Playlist) -> *mut RpodlibOwnedPlaylist {
     Box::into_raw(Box::new(p)).cast()
+}
+
+// ---------------------------------------------------------------------------
+// Image/hash C structs
+// ---------------------------------------------------------------------------
+
+/// Parsed `mhni` image item metadata.
+///
+/// Filled by [`rpodlib_ipod_image_from_mhni`]. The format fields mirror the
+/// resolved `Itdb_ArtworkFormat`; the trailing fields mirror
+/// `Itdb_Thumb_Ipod_Item` values from the `mhni` record.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RpodlibIpodImageItem {
+    pub format_id: i32,
+    pub format_width: i32,
+    pub format_height: i32,
+    pub thumb_format: i32,
+    pub padding: i32,
+    pub crop: i32,
+    pub rotation: i32,
+    pub back_color: [u8; 4],
+    pub display_width: i32,
+    pub interlaced: i32,
+    pub color_adjustment: i32,
+    pub gamma: f64,
+    pub associated_format: i32,
+    pub row_bytes_alignment: i32,
+    pub offset: u32,
+    pub size: u32,
+    pub width: i16,
+    pub height: i16,
+    pub horizontal_padding: i16,
+    pub vertical_padding: i16,
+}
+
+impl Default for RpodlibIpodImageItem {
+    fn default() -> Self {
+        Self {
+            format_id: 0,
+            format_width: 0,
+            format_height: 0,
+            thumb_format: 0,
+            padding: 0,
+            crop: 0,
+            rotation: 0,
+            back_color: [0; 4],
+            display_width: 0,
+            interlaced: 0,
+            color_adjustment: 0,
+            gamma: 0.0,
+            associated_format: 0,
+            row_bytes_alignment: 0,
+            offset: 0,
+            size: 0,
+            width: 0,
+            height: 0,
+            horizontal_padding: 0,
+            vertical_padding: 0,
+        }
+    }
+}
+
+fn image_item_to_c(item: IpodImageItem) -> RpodlibIpodImageItem {
+    RpodlibIpodImageItem {
+        format_id: item.format.format_id,
+        format_width: item.format.width,
+        format_height: item.format.height,
+        thumb_format: item.format.format.as_libgpod_value(),
+        padding: item.format.padding,
+        crop: item.format.crop as i32,
+        rotation: item.format.rotation,
+        back_color: item.format.back_color,
+        display_width: item.format.display_width,
+        interlaced: item.format.interlaced as i32,
+        color_adjustment: item.format.color_adjustment,
+        gamma: item.format.gamma,
+        associated_format: item.format.associated_format,
+        row_bytes_alignment: item.format.row_bytes_alignment,
+        offset: item.offset,
+        size: item.size,
+        width: item.width,
+        height: item.height,
+        horizontal_padding: item.horizontal_padding,
+        vertical_padding: item.vertical_padding,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1233,6 +1388,335 @@ pub extern "C" fn rpodlib_device_caps_checksum_type(
 }
 
 // ---------------------------------------------------------------------------
+// Image and hash helpers
+// ---------------------------------------------------------------------------
+
+/// Return `G_LITTLE_ENDIAN` (1234) or `G_BIG_ENDIAN` (4321) for a libgpod
+/// `ItdbThumbFormat` value. Returns -1 for invalid formats.
+#[no_mangle]
+pub extern "C" fn rpodlib_thumb_format_byte_order(format: i32) -> i32 {
+    catching_opt(-1, || {
+        let format = thumb_format_from_c(format)?;
+        Some(thumb_format_byte_order(format).as_glib_value())
+    })
+}
+
+/// Return 1 when the libgpod `ItdbThumbFormat` represents a rotated `_90`
+/// format, 0 otherwise. Invalid formats return 0.
+#[no_mangle]
+pub extern "C" fn rpodlib_thumb_format_is_rotated(format: i32) -> i32 {
+    catching_opt(0, || {
+        let format = thumb_format_from_c(format)?;
+        Some(thumb_format_is_rotated(format) as i32)
+    })
+}
+
+/// Parse one `mhni` record into image-item metadata.
+///
+/// Returns 1 when `out_item` is filled, 0 when the record is valid but its
+/// format ID is unknown, and -1 on NULL input, invalid generation/byte-order,
+/// or parse failure.
+///
+/// # Safety
+/// `mhni` must point to `len` readable bytes. `sysinfo` may be NULL or a live
+/// handle from `rpodlib_sysinfo_parse`. `out_item` must point to writable
+/// storage for one `RpodlibIpodImageItem`.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_ipod_image_from_mhni(
+    generation: i32,
+    sysinfo: *const RpodlibSysInfo,
+    mhni: *const u8,
+    len: usize,
+    byte_order: i32,
+    out_item: *mut RpodlibIpodImageItem,
+) -> i32 {
+    catching_opt(-1, || {
+        if out_item.is_null() {
+            return None;
+        }
+        let gen = IpodGeneration::from_libgpod_value(generation)?;
+        let byte_order = byte_order_from_c(byte_order)?;
+        // SAFETY: caller supplies `mhni`/`len` for a readable buffer.
+        let mhni = unsafe { bytes_from_raw(mhni, len) }?;
+        // SAFETY: sysinfo is null or from rpodlib_sysinfo_parse and not yet freed.
+        let caps = match unsafe { ptr_to_sysinfo(sysinfo) } {
+            Some(s) => DeviceCapabilities::with_sysinfo(gen, s),
+            None => DeviceCapabilities::new(gen),
+        };
+        let Some(item) = ipod_image_from_mhni(mhni, &caps, byte_order).ok()? else {
+            return Some(0);
+        };
+        // SAFETY: `out_item` is non-null and caller promises writable storage.
+        unsafe { *out_item = image_item_to_c(item) };
+        Some(1)
+    })
+}
+
+/// Compute a hash58 HMAC-SHA1 digest for already-normalized iTunesDB data.
+///
+/// `out_digest20` must point to 20 writable bytes. Returns 1 on success and 0
+/// on NULL input, invalid FireWire GUID, or panic.
+///
+/// # Safety
+/// `data` must point to `len` readable bytes. `firewire_id_hex` must be a
+/// valid NUL-terminated UTF-8 string. `out_digest20` must point to 20 writable
+/// bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_hash58_checksum(
+    firewire_id_hex: *const c_char,
+    data: *const u8,
+    len: usize,
+    out_digest20: *mut u8,
+) -> i32 {
+    catching_opt(0, || {
+        // SAFETY: caller supplies a NUL-terminated GUID string.
+        let firewire_id_hex = unsafe { cstr_to_str(firewire_id_hex) }?;
+        // SAFETY: caller supplies `data`/`len` for a readable buffer.
+        let data = unsafe { bytes_from_raw(data, len) }?;
+        let firewire_id = hex_uuid_from_str(firewire_id_hex).ok()?;
+        let digest = hash58_checksum(&firewire_id, data);
+        // SAFETY: caller supplies 20 writable output bytes.
+        unsafe { write_digest_out(out_digest20, &digest) }?;
+        Some(1)
+    })
+}
+
+/// Apply hash58 header mutation and checksum writing to an iTunesDB buffer.
+///
+/// `out_digest20` may be NULL; when non-NULL it receives the 20-byte digest.
+/// Returns 1 on success and 0 on NULL/invalid input or hash failure.
+///
+/// # Safety
+/// `data` must point to `len` writable bytes. `firewire_id_hex` must be a
+/// valid NUL-terminated UTF-8 string. If non-NULL, `out_digest20` must point
+/// to 20 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_write_hash58(
+    data: *mut u8,
+    len: usize,
+    firewire_id_hex: *const c_char,
+    out_digest20: *mut u8,
+) -> i32 {
+    catching_opt(0, || {
+        // SAFETY: caller supplies a NUL-terminated GUID string.
+        let firewire_id_hex = unsafe { cstr_to_str(firewire_id_hex) }?;
+        // SAFETY: caller supplies `data`/`len` for a writable buffer.
+        let data = unsafe { bytes_from_raw_mut(data, len) }?;
+        let digest = write_hash58(data, firewire_id_hex).ok()?;
+        if !out_digest20.is_null() {
+            // SAFETY: non-null output pointer must reference 20 writable bytes.
+            unsafe { write_digest_out(out_digest20, &digest) }?;
+        }
+        Some(1)
+    })
+}
+
+/// Compute the normalized iTunesDB SHA-1 input used by hash72 signatures.
+///
+/// Returns 1 on success and 0 on NULL/invalid input or parse failure.
+///
+/// # Safety
+/// `data` must point to `len` readable bytes. `out_digest20` must point to 20
+/// writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_hash72_itunesdb_sha1(
+    data: *const u8,
+    len: usize,
+    out_digest20: *mut u8,
+) -> i32 {
+    catching_opt(0, || {
+        // SAFETY: caller supplies `data`/`len` for a readable buffer.
+        let data = unsafe { bytes_from_raw(data, len) }?;
+        let digest = hash72_itunesdb_sha1(data).ok()?;
+        // SAFETY: caller supplies 20 writable output bytes.
+        unsafe { write_digest_out(out_digest20, &digest) }?;
+        Some(1)
+    })
+}
+
+/// Compute the normalized iTunesDB SHA-1 input used by hashAB signatures.
+///
+/// Returns 1 on success and 0 on NULL/invalid input or parse failure.
+///
+/// # Safety
+/// `data` must point to `len` readable bytes. `out_digest20` must point to 20
+/// writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_hashab_itunesdb_sha1(
+    data: *const u8,
+    len: usize,
+    out_digest20: *mut u8,
+) -> i32 {
+    catching_opt(0, || {
+        // SAFETY: caller supplies `data`/`len` for a readable buffer.
+        let data = unsafe { bytes_from_raw(data, len) }?;
+        let digest = hash_ab_itunesdb_sha1(data).ok()?;
+        // SAFETY: caller supplies 20 writable output bytes.
+        unsafe { write_digest_out(out_digest20, &digest) }?;
+        Some(1)
+    })
+}
+
+/// Recover the 23-byte random component from a 57-byte hashAB signature.
+///
+/// Direct reconstruction of `get_random_bytes_from_hashAB` from
+/// `libhashab_original.so`. Returns 1 on success, 0 on NULL input.
+///
+/// # Safety
+/// `hash_ab57` must point to 57 readable bytes. `out_random23` must point to
+/// 23 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_hash_ab_random_bytes(
+    hash_ab57: *const u8,
+    out_random23: *mut u8,
+) -> i32 {
+    catching_opt(0, || {
+        if hash_ab57.is_null() || out_random23.is_null() {
+            return None;
+        }
+        // SAFETY: caller supplies exactly 57 readable bytes.
+        let signature: [u8; 57] = unsafe { std::slice::from_raw_parts(hash_ab57, 57) }
+            .try_into()
+            .ok()?;
+        let random_bytes = hash_ab_random_bytes(&signature);
+        // SAFETY: caller supplies exactly 23 writable bytes.
+        unsafe { std::slice::from_raw_parts_mut(out_random23, 23) }.copy_from_slice(&random_bytes);
+        Some(1)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// hash72 / hashAB write helpers
+// ---------------------------------------------------------------------------
+
+/// Extract IV + random-bytes from a signed device iTunesDB and save a HashInfo
+/// file so future calls to `rpodlib_hash72_write_hash` can sign without the
+/// device being present.
+///
+/// `data` / `len` — readable buffer containing the raw iTunesDB bytes.
+/// `uuid20` — pointer to exactly 20 bytes of binary UUID (output of
+///   `itdb_device_get_hex_uuid`).
+/// `hash_info_path` — NUL-terminated path to write the 54-byte HashInfo file.
+///
+/// Returns 1 if the file was written successfully or already existed, 0 on
+/// any error.
+///
+/// # Safety
+/// `data` must point to `len` readable bytes. `uuid20` must point to 20
+/// readable bytes. `hash_info_path` must be a valid NUL-terminated UTF-8 path.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_hash72_extract_hash_info(
+    data: *const u8,
+    len: usize,
+    uuid20: *const u8,
+    hash_info_path: *const c_char,
+) -> i32 {
+    catching_opt(0, || {
+        // SAFETY: caller supplies readable buffer.
+        let data = unsafe { bytes_from_raw(data, len) }?;
+        // SAFETY: caller supplies 20-byte UUID.
+        let uuid: [u8; 20] = unsafe {
+            if uuid20.is_null() {
+                return None;
+            }
+            std::slice::from_raw_parts(uuid20, 20)
+        }
+        .try_into()
+        .ok()?;
+        // SAFETY: caller supplies NUL-terminated path.
+        let path_str = unsafe { cstr_to_str(hash_info_path) }?;
+        let path = std::path::Path::new(path_str);
+        hash72_extract_hash_info(data, &uuid, path)
+            .ok()
+            .and_then(|ok| if ok { Some(1) } else { None })
+    })
+}
+
+/// Compute and write a hash72 signature into an iTunesDB buffer.
+///
+/// `data` / `len` — writable buffer containing the raw iTunesDB bytes.
+/// `uuid20` — pointer to exactly 20 bytes of binary UUID.
+/// `hash_info_path` — NUL-terminated path to the HashInfo file.
+/// `out_sig46` — if non-NULL, receives the 46-byte signature.
+///
+/// Returns 1 on success, 0 on error.
+///
+/// # Safety
+/// `data` must point to `len` writable bytes. `uuid20` must point to 20
+/// readable bytes. `hash_info_path` must be a valid NUL-terminated UTF-8 path.
+/// If non-NULL, `out_sig46` must point to 46 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_hash72_write_hash(
+    data: *mut u8,
+    len: usize,
+    uuid20: *const u8,
+    hash_info_path: *const c_char,
+    out_sig46: *mut u8,
+) -> i32 {
+    catching_opt(0, || {
+        // SAFETY: caller supplies writable buffer.
+        let data = unsafe { bytes_from_raw_mut(data, len) }?;
+        // SAFETY: caller supplies 20-byte UUID.
+        let uuid: [u8; 20] = unsafe {
+            if uuid20.is_null() {
+                return None;
+            }
+            std::slice::from_raw_parts(uuid20, 20)
+        }
+        .try_into()
+        .ok()?;
+        // SAFETY: caller supplies NUL-terminated path.
+        let path_str = unsafe { cstr_to_str(hash_info_path) }?;
+        let path = std::path::Path::new(path_str);
+        let sig = write_hash72(data, &uuid, path).ok()?;
+        if !out_sig46.is_null() {
+            // SAFETY: non-null output pointer must reference 46 writable bytes.
+            unsafe { std::slice::from_raw_parts_mut(out_sig46, 46) }.copy_from_slice(&sig);
+        }
+        Some(1)
+    })
+}
+
+/// Compute and write a hashAB signature into an iTunesDB buffer.
+///
+/// `data` / `len` — writable buffer containing the raw iTunesDB bytes.
+/// `uuid20` — pointer to exactly 20 bytes of binary UUID.
+/// `out_sig57` — if non-NULL, receives the 57-byte signature.
+///
+/// Returns 1 on success, 0 on error.
+///
+/// # Safety
+/// `data` must point to `len` writable bytes. `uuid20` must point to 20
+/// readable bytes. If non-NULL, `out_sig57` must point to 57 writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_hash_ab_write_hash(
+    data: *mut u8,
+    len: usize,
+    uuid20: *const u8,
+    out_sig57: *mut u8,
+) -> i32 {
+    catching_opt(0, || {
+        // SAFETY: caller supplies writable buffer.
+        let data = unsafe { bytes_from_raw_mut(data, len) }?;
+        // SAFETY: caller supplies 20-byte UUID.
+        let uuid: [u8; 20] = unsafe {
+            if uuid20.is_null() {
+                return None;
+            }
+            std::slice::from_raw_parts(uuid20, 20)
+        }
+        .try_into()
+        .ok()?;
+        let sig = write_hash_ab(data, &uuid).ok()?;
+        if !out_sig57.is_null() {
+            // SAFETY: non-null output pointer must reference 57 writable bytes.
+            unsafe { std::slice::from_raw_parts_mut(out_sig57, 57) }.copy_from_slice(&sig);
+        }
+        Some(1)
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Smart playlist helpers
 // ---------------------------------------------------------------------------
 
@@ -1274,6 +1758,30 @@ pub unsafe extern "C" fn rpodlib_itunesdb_parse(
     })
 }
 
+/// Parse the iTunesDB from a mounted iPod filesystem.
+///
+/// Mirrors `itdb_parse()` from `itdb_itunesdb.c`: searches the mountpoint for
+/// `iTunesCDB` first, then `iTunesDB`, parses the database, and stores the
+/// mountpoint on the returned handle.
+///
+/// Returns NULL when `mountpoint` is NULL, invalid UTF-8, no database is found,
+/// or parsing fails.
+///
+/// # Safety
+/// `mountpoint` must be null or a valid NUL-terminated UTF-8 C string for the
+/// lifetime of this call.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_itunesdb_parse_from_mountpoint(
+    mountpoint: *const c_char,
+) -> *mut RpodlibItunesDb {
+    catching_opt(std::ptr::null_mut(), || {
+        let mp = unsafe { cstr_to_str(mountpoint) }?;
+        ItunesDb::parse_from_mountpoint(PathBuf::from(mp))
+            .ok()
+            .map(itunesdb_into_ptr)
+    })
+}
+
 /// Create a new empty `ItunesDb` with sensible defaults.
 ///
 /// Mirrors `itdb_new()`: version `0x13`, random `id` and `pid`, language
@@ -1310,6 +1818,29 @@ pub unsafe extern "C" fn rpodlib_itunesdb_write_file(
         let path_str = c_str.to_str().ok()?;
         let rust_path = std::path::Path::new(path_str);
         db.write_file(rust_path).ok()?;
+        Some(1)
+    })
+}
+
+/// Write the database to its stored mountpoint.
+///
+/// Mirrors `itdb_write()` from `itdb_itunesdb.c`, omitting artwork and
+/// libimobiledevice sync hooks.  The handle must have a mountpoint set via
+/// [`rpodlib_itunesdb_parse_from_mountpoint`] or
+/// [`rpodlib_itunesdb_set_mountpoint`].
+///
+/// Returns `1` on success and `0` on NULL input, missing mountpoint, missing
+/// iTunes control directory, or I/O failure.
+///
+/// # Safety
+/// `db` must be null or a valid handle returned by this library.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_itunesdb_write_to_mountpoint(
+    db: *const RpodlibItunesDb,
+) -> std::ffi::c_int {
+    catching_opt(0, || {
+        let db = unsafe { ptr_to_itunesdb(db) }?;
+        db.write_to_mountpoint().ok()?;
         Some(1)
     })
 }
@@ -1392,6 +1923,34 @@ pub unsafe extern "C" fn rpodlib_itunesdb_write_shuffle_to_mountpoint(
     catching_opt(0, || {
         let db = unsafe { ptr_to_itunesdb(db) }?;
         db.write_shuffle_to_mountpoint(is_2g_shuffle != 0).ok()?;
+        Some(1)
+    })
+}
+
+/// Copy one host media file to the mounted iPod and finalize the track.
+///
+/// Mirrors `itdb_cp_track_to_ipod()` from `itdb_itunesdb.c`: if the track is
+/// already marked transferred this is a successful no-op; otherwise it chooses
+/// a libgpod-style destination, copies bytes, and updates the track's transfer
+/// metadata.
+///
+/// Returns `1` on success and `0` on NULL input, missing mountpoint, unknown
+/// track ID, invalid UTF-8 filename, or I/O failure.
+///
+/// # Safety
+/// `db` must be null or a valid mutable handle returned by this library.
+/// `filename` must be null or a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_itunesdb_cp_track_to_ipod(
+    db: *mut RpodlibItunesDb,
+    track_id: u32,
+    filename: *const c_char,
+) -> std::ffi::c_int {
+    catching_opt(0, || {
+        let db = unsafe { ptr_to_itunesdb_mut(db) }?;
+        let filename = unsafe { cstr_to_str(filename) }?;
+        db.cp_track_to_ipod(track_id, PathBuf::from(filename))
+            .ok()?;
         Some(1)
     })
 }
@@ -5666,6 +6225,33 @@ mod tests_spl_ffi {
 mod tests_time_mountpoint {
     use super::*;
 
+    fn temp_root(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "rpodlib-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn master_playlist() -> Playlist {
+        Playlist {
+            id: 1,
+            name: "iPod".into(),
+            is_master: true,
+            is_podcast: false,
+            sort_order: 0,
+            timestamp: 0,
+            track_ids: vec![],
+            is_spl: false,
+            spl_pref: None,
+            spl_rules: None,
+            mhsd5_type: None,
+        }
+    }
+
     #[test]
     fn time_get_mac_time_nonzero() {
         let t = rpodlib_time_get_mac_time();
@@ -5742,6 +6328,117 @@ mod tests_time_mountpoint {
     }
 
     #[test]
+    fn parse_from_mountpoint_ffi_sets_mountpoint() {
+        let root = temp_root("ffi-parse-mountpoint");
+        let itunes_dir = root.join("iPod_Control").join("iTunes");
+        std::fs::create_dir_all(&itunes_dir).unwrap();
+
+        let mut db = ItunesDb::new();
+        db.add_playlist(master_playlist(), None);
+        db.write_file(&itunes_dir.join("iTunesDB")).unwrap();
+
+        let mp = std::ffi::CString::new(root.to_str().unwrap()).unwrap();
+        let parsed = unsafe { rpodlib_itunesdb_parse_from_mountpoint(mp.as_ptr()) };
+        assert!(!parsed.is_null());
+        assert_eq!(rpodlib_itunesdb_playlist_count(parsed), 1);
+        let got = unsafe { rpodlib_itunesdb_get_mountpoint(parsed) };
+        assert!(!got.is_null());
+        assert_eq!(
+            unsafe { std::ffi::CStr::from_ptr(got).to_str().unwrap() },
+            root.to_str().unwrap()
+        );
+        unsafe { rpodlib_string_free(got) };
+        unsafe { rpodlib_itunesdb_free(parsed) };
+
+        assert!(unsafe { rpodlib_itunesdb_parse_from_mountpoint(std::ptr::null()) }.is_null());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn write_to_mountpoint_ffi_writes_db_and_renames_playcounts() {
+        let root = temp_root("ffi-write-mountpoint");
+        let itunes_dir = root.join("iPod_Control").join("iTunes");
+        std::fs::create_dir_all(&itunes_dir).unwrap();
+        let play_counts = itunes_dir.join("Play Counts");
+        std::fs::write(&play_counts, b"pending").unwrap();
+
+        let mut db = ItunesDb::new();
+        db.mountpoint = Some(root.clone());
+        db.add_playlist(master_playlist(), None);
+        let handle = itunesdb_into_ptr(db);
+
+        assert_eq!(unsafe { rpodlib_itunesdb_write_to_mountpoint(handle) }, 1);
+        assert!(itunes_dir.join("iTunesDB").exists());
+        assert!(!play_counts.exists());
+        assert!(itunes_dir.join("Play Counts.bak").exists());
+        assert_eq!(
+            ItunesDb::parse_file(&itunes_dir.join("iTunesDB"))
+                .unwrap()
+                .playlists
+                .len(),
+            1
+        );
+        assert_eq!(
+            unsafe { rpodlib_itunesdb_write_to_mountpoint(std::ptr::null()) },
+            0
+        );
+
+        unsafe { rpodlib_itunesdb_free(handle) };
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cp_track_to_ipod_ffi_copies_and_finalizes() {
+        let root = temp_root("ffi-cp-track");
+        let music_f00 = root.join("iPod_Control").join("Music").join("F00");
+        std::fs::create_dir_all(&music_f00).unwrap();
+        let source = root.join("song.MP3");
+        std::fs::write(&source, b"audio bytes").unwrap();
+
+        let db = itunesdb_into_ptr(ItunesDb {
+            mountpoint: Some(root.clone()),
+            tracks: vec![Track {
+                id: 7,
+                title: Some("Track".into()),
+                transferred: false,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let source_c = std::ffi::CString::new(source.to_str().unwrap()).unwrap();
+
+        assert_eq!(
+            unsafe { rpodlib_itunesdb_cp_track_to_ipod(db, 7, source_c.as_ptr()) },
+            1
+        );
+        {
+            let db_ref = unsafe { ptr_to_itunesdb(db) }.unwrap();
+            let track = db_ref.track_by_id(7).unwrap();
+            assert!(track.transferred);
+            assert_eq!(track.size, 11);
+            assert_eq!(track.filetype_marker, 0x4d50_3320); // "MP3 "
+            assert!(track.ipod_path.as_deref().unwrap().ends_with(".mp3"));
+        }
+        assert_eq!(
+            unsafe { rpodlib_itunesdb_cp_track_to_ipod(db, 99, source_c.as_ptr()) },
+            0
+        );
+        assert_eq!(
+            unsafe { rpodlib_itunesdb_cp_track_to_ipod(db, 7, std::ptr::null()) },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                rpodlib_itunesdb_cp_track_to_ipod(std::ptr::null_mut(), 7, source_c.as_ptr())
+            },
+            0
+        );
+
+        unsafe { rpodlib_itunesdb_free(db) };
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn null_db_guards() {
         assert_eq!(
             unsafe { rpodlib_itunesdb_musicdirs_number(std::ptr::null_mut()) },
@@ -5801,18 +6498,18 @@ mod tests_time_mountpoint {
         // Add to DB; returns the assigned id (>0).
         let id = unsafe { rpodlib_itunesdb_add_track(db, t, 0, -1) };
         assert!(id > 0, "add_track should return a positive id");
-        assert_eq!(unsafe { rpodlib_itunesdb_track_count(db) }, 1);
+        assert_eq!(rpodlib_itunesdb_track_count(db), 1);
 
         // Verify fields via getters on the borrowed track.
         let bt = rpodlib_itunesdb_track_at(db, 0);
         assert!(!bt.is_null());
-        assert_eq!(unsafe { rpodlib_track_duration_ms(bt) }, 240_000);
-        assert_eq!(unsafe { rpodlib_track_track_number(bt) }, 3);
-        assert_eq!(unsafe { rpodlib_track_year(bt) }, 2024);
-        assert_eq!(unsafe { rpodlib_track_bitrate(bt) }, 192);
-        assert_eq!(unsafe { rpodlib_track_rating(bt) }, 80);
+        assert_eq!(rpodlib_track_duration_ms(bt), 240_000);
+        assert_eq!(rpodlib_track_track_number(bt), 3);
+        assert_eq!(rpodlib_track_year(bt), 2024);
+        assert_eq!(rpodlib_track_bitrate(bt), 192);
+        assert_eq!(rpodlib_track_rating(bt), 80);
 
-        let got_title = unsafe { rpodlib_track_title(bt) };
+        let got_title = rpodlib_track_title(bt);
         let title_str = unsafe { std::ffi::CStr::from_ptr(got_title).to_str().unwrap() };
         assert_eq!(title_str, "Test Song");
         unsafe { rpodlib_string_free(got_title) };
@@ -5871,8 +6568,8 @@ mod tests_time_mountpoint {
         // Verify playlist has one member.
         let pl_handle = rpodlib_itunesdb_playlist_by_id(db, pl_id);
         assert!(!pl_handle.is_null());
-        assert_eq!(unsafe { rpodlib_playlist_track_count(pl_handle) }, 1);
-        assert_eq!(unsafe { rpodlib_playlist_track_id_at(pl_handle, 0) }, tid);
+        assert_eq!(rpodlib_playlist_track_count(pl_handle), 1);
+        assert_eq!(rpodlib_playlist_track_id_at(pl_handle, 0), tid);
 
         // Missing playlist ID returns 0.
         assert_eq!(
@@ -6357,7 +7054,7 @@ mod tests_playlist_ffi {
         let tid = unsafe { rpodlib_itunesdb_add_track(db, track, 0, -1) };
 
         let orig_handle = rpodlib_itunesdb_track_by_id(db, tid);
-        let orig_title = take_c_string(unsafe { rpodlib_track_title(orig_handle) });
+        let orig_title = take_c_string(rpodlib_track_title(orig_handle));
         assert_eq!(orig_title, "Ode to Joy");
 
         let dup = unsafe { rpodlib_track_duplicate(db, tid) };
@@ -6369,7 +7066,7 @@ mod tests_playlist_ffi {
         let dup_handle = rpodlib_itunesdb_track_by_id(db, dup_id);
         assert!(!dup_handle.is_null());
 
-        let dup_title = take_c_string(unsafe { rpodlib_track_title(dup_handle) });
+        let dup_title = take_c_string(rpodlib_track_title(dup_handle));
         assert_eq!(orig_title, dup_title);
 
         // Unknown track_id → null
@@ -6822,5 +7519,1698 @@ mod tests_sysinfo_property_ffi {
         assert_eq!(unsafe { rpodlib_sysinfo_db_version(si) }, 0);
         assert_eq!(unsafe { rpodlib_sysinfo_shadow_db_version(si) }, 0);
         unsafe { rpodlib_sysinfo_free(si) };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slice 47: Artwork metadata — itdb_artwork.c
+// ---------------------------------------------------------------------------
+
+use crate::artwork::Artwork;
+
+/// Opaque handle for an owned [`Artwork`] record.
+///
+/// Created by [`rpodlib_artwork_new`] or [`rpodlib_artwork_duplicate`];
+/// freed by [`rpodlib_artwork_free`].
+#[repr(C)]
+pub struct RpodlibArtwork {
+    _opaque: [u8; 0],
+}
+
+fn artwork_into_ptr(a: Artwork) -> *mut RpodlibArtwork {
+    Box::into_raw(Box::new(a)).cast()
+}
+
+/// # Safety
+/// `ptr` must be null or produced by `artwork_into_ptr` and not yet freed.
+unsafe fn ptr_to_artwork<'a>(ptr: *const RpodlibArtwork) -> Option<&'a Artwork> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: every non-null RpodlibArtwork pointer originates from
+    // `artwork_into_ptr`, which stores a `Box<Artwork>` raw pointer.
+    Some(unsafe { &*ptr.cast::<Artwork>() })
+}
+
+/// # Safety
+/// `ptr` must be null or produced by `artwork_into_ptr` and not yet freed.
+unsafe fn ptr_to_artwork_mut<'a>(ptr: *mut RpodlibArtwork) -> Option<&'a mut Artwork> {
+    if ptr.is_null() {
+        return None;
+    }
+    Some(unsafe { &mut *ptr.cast::<Artwork>() })
+}
+
+/// Create a new zero-initialised artwork record.
+///
+/// Returns an owned handle. Free with [`rpodlib_artwork_free`].
+/// Mirrors `itdb_artwork_new()`.
+#[no_mangle]
+pub extern "C" fn rpodlib_artwork_new() -> *mut RpodlibArtwork {
+    catching(std::ptr::null_mut(), || artwork_into_ptr(Artwork::new()))
+}
+
+/// Free an artwork handle created by [`rpodlib_artwork_new`] or
+/// [`rpodlib_artwork_duplicate`].  NULL is a no-op.
+///
+/// Mirrors `itdb_artwork_free()`.
+///
+/// # Safety
+/// `artwork` must be null or a valid owned handle not previously freed.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_artwork_free(artwork: *mut RpodlibArtwork) {
+    if artwork.is_null() {
+        return;
+    }
+    catching((), || {
+        // SAFETY: pointer comes from `artwork_into_ptr` (Box::into_raw).
+        drop(unsafe { Box::from_raw(artwork.cast::<Artwork>()) });
+    });
+}
+
+/// Deep-clone an artwork record.  Returns a new owned handle or NULL on NULL
+/// input.  Free with [`rpodlib_artwork_free`].
+///
+/// Mirrors `itdb_artwork_duplicate()`.
+///
+/// # Safety
+/// `artwork` must be null or a valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_artwork_duplicate(
+    artwork: *const RpodlibArtwork,
+) -> *mut RpodlibArtwork {
+    catching_opt(std::ptr::null_mut(), || {
+        // SAFETY: `artwork` is null or from `artwork_into_ptr`, not yet freed.
+        let a = unsafe { ptr_to_artwork(artwork) }?;
+        Some(artwork_into_ptr(a.clone()))
+    })
+}
+
+/// Remove the thumbnail from an artwork record, resetting `artwork_size` and
+/// `id` to zero.  NULL is a no-op.
+///
+/// Mirrors `itdb_artwork_remove_thumbnails()`.
+///
+/// # Safety
+/// `artwork` must be null or a valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_artwork_remove_thumbnails(artwork: *mut RpodlibArtwork) {
+    catching((), || {
+        if let Some(a) = unsafe { ptr_to_artwork_mut(artwork) } {
+            a.remove_thumbnails();
+        }
+    });
+}
+
+/// Return the ArtworkDB item ID.  Returns 0 on NULL.
+///
+/// # Safety
+/// `artwork` must be null or a valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_artwork_id(artwork: *const RpodlibArtwork) -> u32 {
+    catching(0, || unsafe { ptr_to_artwork(artwork) }.map_or(0, |a| a.id))
+}
+
+/// Return the associated track `dbid`.  Returns 0 on NULL.
+///
+/// # Safety
+/// `artwork` must be null or a valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_artwork_dbid(artwork: *const RpodlibArtwork) -> u64 {
+    catching(0, || {
+        unsafe { ptr_to_artwork(artwork) }.map_or(0, |a| a.dbid)
+    })
+}
+
+/// Return the size in bytes of the original source image.  Returns 0 on NULL.
+///
+/// # Safety
+/// `artwork` must be null or a valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_artwork_artwork_size(artwork: *const RpodlibArtwork) -> u32 {
+    catching(0, || {
+        unsafe { ptr_to_artwork(artwork) }.map_or(0, |a| a.artwork_size)
+    })
+}
+
+/// Return the image creation date as a Unix timestamp.  Returns 0 on NULL.
+///
+/// # Safety
+/// `artwork` must be null or a valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_artwork_creation_date(artwork: *const RpodlibArtwork) -> i64 {
+    catching(0, || {
+        unsafe { ptr_to_artwork(artwork) }.map_or(0, |a| a.creation_date)
+    })
+}
+
+/// Return the image digitized date as a Unix timestamp.  Returns 0 on NULL.
+///
+/// # Safety
+/// `artwork` must be null or a valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_artwork_digitized_date(artwork: *const RpodlibArtwork) -> i64 {
+    catching(0, || {
+        unsafe { ptr_to_artwork(artwork) }.map_or(0, |a| a.digitized_date)
+    })
+}
+
+/// Return the iPhoto rating (× 20).  Returns 0 on NULL.
+///
+/// # Safety
+/// `artwork` must be null or a valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_artwork_rating(artwork: *const RpodlibArtwork) -> u32 {
+    catching(0, || {
+        unsafe { ptr_to_artwork(artwork) }.map_or(0, |a| a.rating)
+    })
+}
+
+/// Return 1 if the artwork has a thumbnail, 0 if not or on NULL input.
+///
+/// # Safety
+/// `artwork` must be null or a valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_artwork_has_thumbnail(artwork: *const RpodlibArtwork) -> i32 {
+    catching(0, || {
+        unsafe { ptr_to_artwork(artwork) }.map_or(0, |a| i32::from(a.thumbnail.is_some()))
+    })
+}
+
+#[cfg(test)]
+mod tests_artwork_ffi {
+    use super::*;
+    use crate::artwork::{IpodThumbItem, Thumb};
+
+    #[test]
+    fn artwork_ffi_new_and_free() {
+        let a = rpodlib_artwork_new();
+        assert!(!a.is_null());
+        assert_eq!(unsafe { rpodlib_artwork_id(a) }, 0);
+        assert_eq!(unsafe { rpodlib_artwork_dbid(a) }, 0);
+        assert_eq!(unsafe { rpodlib_artwork_artwork_size(a) }, 0);
+        assert_eq!(unsafe { rpodlib_artwork_creation_date(a) }, 0);
+        assert_eq!(unsafe { rpodlib_artwork_digitized_date(a) }, 0);
+        assert_eq!(unsafe { rpodlib_artwork_rating(a) }, 0);
+        assert_eq!(unsafe { rpodlib_artwork_has_thumbnail(a) }, 0);
+        unsafe { rpodlib_artwork_free(a) };
+    }
+
+    #[test]
+    fn artwork_ffi_null_guards() {
+        assert_eq!(unsafe { rpodlib_artwork_id(std::ptr::null()) }, 0);
+        assert_eq!(unsafe { rpodlib_artwork_dbid(std::ptr::null()) }, 0);
+        assert_eq!(unsafe { rpodlib_artwork_artwork_size(std::ptr::null()) }, 0);
+        assert_eq!(
+            unsafe { rpodlib_artwork_creation_date(std::ptr::null()) },
+            0
+        );
+        assert_eq!(
+            unsafe { rpodlib_artwork_digitized_date(std::ptr::null()) },
+            0
+        );
+        assert_eq!(unsafe { rpodlib_artwork_rating(std::ptr::null()) }, 0);
+        assert_eq!(
+            unsafe { rpodlib_artwork_has_thumbnail(std::ptr::null()) },
+            0
+        );
+        unsafe { rpodlib_artwork_free(std::ptr::null_mut()) }; // must not panic
+        let dup = unsafe { rpodlib_artwork_duplicate(std::ptr::null()) };
+        assert!(dup.is_null());
+    }
+
+    #[test]
+    fn artwork_ffi_field_roundtrip() {
+        let a = rpodlib_artwork_new();
+        let inner = unsafe { &mut *a.cast::<Artwork>() };
+        inner.id = 0x40;
+        inner.dbid = 0xDEAD_BEEF;
+        inner.artwork_size = 8192;
+        inner.creation_date = 1_700_000_000;
+        inner.digitized_date = 1_600_000_000;
+        inner.rating = 80;
+        inner.thumbnail = Some(Thumb::Memory {
+            data: vec![0xff; 16],
+            rotation: 0,
+        });
+
+        assert_eq!(unsafe { rpodlib_artwork_id(a) }, 0x40);
+        assert_eq!(unsafe { rpodlib_artwork_dbid(a) }, 0xDEAD_BEEF);
+        assert_eq!(unsafe { rpodlib_artwork_artwork_size(a) }, 8192);
+        assert_eq!(unsafe { rpodlib_artwork_creation_date(a) }, 1_700_000_000);
+        assert_eq!(unsafe { rpodlib_artwork_digitized_date(a) }, 1_600_000_000);
+        assert_eq!(unsafe { rpodlib_artwork_rating(a) }, 80);
+        assert_eq!(unsafe { rpodlib_artwork_has_thumbnail(a) }, 1);
+
+        unsafe { rpodlib_artwork_free(a) };
+    }
+
+    #[test]
+    fn artwork_ffi_remove_thumbnails_resets_fields() {
+        let a = rpodlib_artwork_new();
+        let inner = unsafe { &mut *a.cast::<Artwork>() };
+        inner.id = 0x42;
+        inner.artwork_size = 4096;
+        inner.thumbnail = Some(Thumb::File {
+            filename: "/tmp/cover.jpg".into(),
+            rotation: 0,
+        });
+
+        unsafe { rpodlib_artwork_remove_thumbnails(a) };
+
+        assert_eq!(unsafe { rpodlib_artwork_id(a) }, 0);
+        assert_eq!(unsafe { rpodlib_artwork_artwork_size(a) }, 0);
+        assert_eq!(unsafe { rpodlib_artwork_has_thumbnail(a) }, 0);
+
+        unsafe { rpodlib_artwork_free(a) };
+    }
+
+    #[test]
+    fn artwork_ffi_duplicate_deep_copies() {
+        let a = rpodlib_artwork_new();
+        let inner = unsafe { &mut *a.cast::<Artwork>() };
+        inner.id = 7;
+        inner.dbid = 0xABCD;
+        inner.thumbnail = Some(Thumb::Ipod {
+            items: vec![IpodThumbItem {
+                filename: "ArtworkDB".into(),
+                format_id: 1,
+                size: 256,
+                ..IpodThumbItem::default()
+            }],
+            rotation: 0,
+        });
+
+        let dup = unsafe { rpodlib_artwork_duplicate(a) };
+        assert!(!dup.is_null());
+
+        // Mutate the duplicate's id; original must be unchanged.
+        let dup_inner = unsafe { &mut *dup.cast::<Artwork>() };
+        dup_inner.id = 99;
+        if let Some(Thumb::Ipod { items, .. }) = dup_inner.thumbnail.as_mut() {
+            items[0].filename = "PhotoDB".into();
+        }
+
+        assert_eq!(unsafe { rpodlib_artwork_id(a) }, 7);
+        let orig_inner = unsafe { &*a.cast::<Artwork>() };
+        if let Some(Thumb::Ipod { items, .. }) = orig_inner.thumbnail.as_ref() {
+            assert_eq!(items[0].filename, "ArtworkDB");
+        } else {
+            panic!("original thumb should still be Ipod");
+        }
+
+        unsafe { rpodlib_artwork_free(a) };
+        unsafe { rpodlib_artwork_free(dup) };
+    }
+}
+
+#[cfg(test)]
+mod tests_image_hash_ffi {
+    use super::*;
+    use std::ffi::CString;
+
+    fn push_u32_le(out: &mut Vec<u8>, value: u32) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn push_i16_le(out: &mut Vec<u8>, value: i16) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    fn mhni(format_id: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"mhni");
+        push_u32_le(&mut out, 36);
+        push_u32_le(&mut out, 36);
+        push_u32_le(&mut out, 0);
+        push_u32_le(&mut out, format_id);
+        push_u32_le(&mut out, 0x1020_3040);
+        push_u32_le(&mut out, 4096);
+        push_i16_le(&mut out, 3);
+        push_i16_le(&mut out, 5);
+        push_i16_le(&mut out, 56);
+        push_i16_le(&mut out, 56);
+        out
+    }
+
+    fn synthetic_mhbd(len: usize) -> Vec<u8> {
+        let mut data = vec![0u8; len];
+        data[..4].copy_from_slice(b"mhbd");
+        data[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        data[8..12].copy_from_slice(&(len as u32).to_le_bytes());
+        data[0x18..0x20].copy_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+        for (idx, byte) in data[0x32..0x32 + 20].iter_mut().enumerate() {
+            *byte = 0xa0 + idx as u8;
+        }
+        for (idx, byte) in data[0x58..0x58 + 20].iter_mut().enumerate() {
+            *byte = 0xc0 + idx as u8;
+        }
+        for (idx, byte) in data[0x72..0x72 + 46].iter_mut().enumerate() {
+            *byte = 0x20 + idx as u8;
+        }
+        for (idx, byte) in data[0xab..0xab + 57].iter_mut().enumerate() {
+            *byte = 0x60 + idx as u8;
+        }
+        data
+    }
+
+    #[test]
+    fn thumb_format_helpers_return_libgpod_values() {
+        assert_eq!(rpodlib_thumb_format_byte_order(4), 1234);
+        assert_eq!(rpodlib_thumb_format_byte_order(7), 4321);
+        assert_eq!(rpodlib_thumb_format_byte_order(99), -1);
+        assert_eq!(rpodlib_thumb_format_is_rotated(17), 1);
+        assert_eq!(rpodlib_thumb_format_is_rotated(16), 0);
+        assert_eq!(rpodlib_thumb_format_is_rotated(99), 0);
+    }
+
+    #[test]
+    fn ipod_image_from_mhni_ffi_fills_item() {
+        let data = mhni(1017);
+        let mut item = RpodlibIpodImageItem::default();
+
+        let rc = unsafe {
+            rpodlib_ipod_image_from_mhni(
+                5,
+                std::ptr::null(),
+                data.as_ptr(),
+                data.len(),
+                1234,
+                &mut item,
+            )
+        };
+
+        assert_eq!(rc, 1);
+        assert_eq!(item.format_id, 1017);
+        assert_eq!(item.offset, 0x1020_3040);
+        assert_eq!(item.size, 4096);
+        assert_eq!(item.width, 56);
+        assert_eq!(item.height, 56);
+        assert_eq!(item.horizontal_padding, 5);
+        assert_eq!(item.vertical_padding, 3);
+    }
+
+    #[test]
+    fn ipod_image_from_mhni_ffi_distinguishes_unknown_and_errors() {
+        let data = mhni(9999);
+        let mut item = RpodlibIpodImageItem::default();
+        let unknown = unsafe {
+            rpodlib_ipod_image_from_mhni(
+                5,
+                std::ptr::null(),
+                data.as_ptr(),
+                data.len(),
+                1234,
+                &mut item,
+            )
+        };
+        assert_eq!(unknown, 0);
+
+        let invalid = unsafe {
+            rpodlib_ipod_image_from_mhni(
+                5,
+                std::ptr::null(),
+                data.as_ptr(),
+                data.len(),
+                777,
+                &mut item,
+            )
+        };
+        assert_eq!(invalid, -1);
+    }
+
+    #[test]
+    fn hash58_checksum_ffi_writes_digest() {
+        let guid = CString::new("0x000A27001234ABCD").unwrap();
+        let data = b"hello world";
+        let mut digest = [0u8; 20];
+
+        let rc = unsafe {
+            rpodlib_hash58_checksum(
+                guid.as_ptr(),
+                data.as_ptr(),
+                data.len(),
+                digest.as_mut_ptr(),
+            )
+        };
+
+        assert_eq!(rc, 1);
+        assert_eq!(
+            digest,
+            [
+                0x47, 0x75, 0x6e, 0x04, 0xba, 0x12, 0x36, 0x97, 0x6b, 0xcc, 0xd4, 0xcf, 0xbc, 0x43,
+                0x74, 0xeb, 0x47, 0x5f, 0xb8, 0x4d,
+            ]
+        );
+    }
+
+    #[test]
+    fn write_hash58_ffi_mutates_header_and_returns_digest() {
+        let guid = CString::new("0x000A27001234ABCD").unwrap();
+        let mut data = synthetic_mhbd(0xf4);
+        let original_db_id = data[0x18..0x20].to_vec();
+        let original_unk = data[0x32..0x32 + 20].to_vec();
+        let mut digest = [0u8; 20];
+
+        let rc = unsafe {
+            rpodlib_write_hash58(
+                data.as_mut_ptr(),
+                data.len(),
+                guid.as_ptr(),
+                digest.as_mut_ptr(),
+            )
+        };
+
+        assert_eq!(rc, 1);
+        assert_eq!(&data[0x30..0x32], &1u16.to_le_bytes());
+        assert_eq!(&data[0x18..0x20], original_db_id.as_slice());
+        assert_eq!(&data[0x32..0x32 + 20], original_unk.as_slice());
+        assert_eq!(&data[0x58..0x58 + 20], &digest);
+    }
+
+    #[test]
+    fn hash72_and_hashab_ffi_write_distinct_digests() {
+        let data = synthetic_mhbd(0xf4);
+        let mut hash72 = [0u8; 20];
+        let mut hashab = [0u8; 20];
+
+        let rc72 =
+            unsafe { rpodlib_hash72_itunesdb_sha1(data.as_ptr(), data.len(), hash72.as_mut_ptr()) };
+        let rcab =
+            unsafe { rpodlib_hashab_itunesdb_sha1(data.as_ptr(), data.len(), hashab.as_mut_ptr()) };
+
+        assert_eq!(rc72, 1);
+        assert_eq!(rcab, 1);
+        assert_ne!(hash72, hashab);
+        assert_eq!(
+            unsafe {
+                rpodlib_hash72_itunesdb_sha1(data.as_ptr(), data.len(), std::ptr::null_mut())
+            },
+            0
+        );
+    }
+
+    #[test]
+    fn hash_ab_random_bytes_ffi_matches_decompiled_permutation() {
+        let signature = core::array::from_fn::<_, 57, _>(|idx| idx as u8);
+        let mut random_bytes = [0u8; 23];
+
+        let rc =
+            unsafe { rpodlib_hash_ab_random_bytes(signature.as_ptr(), random_bytes.as_mut_ptr()) };
+
+        assert_eq!(rc, 1);
+        assert_eq!(
+            random_bytes,
+            [
+                0x17, 0x0d, 0x1d, 0x0c, 0x25, 0x08, 0x04, 0x06, 0x0a, 0x29, 0x35, 0x1b, 0x05, 0x2b,
+                0x1c, 0x2d, 0x10, 0x2e, 0x22, 0x09, 0x13, 0x02, 0x38,
+            ]
+        );
+        assert_eq!(
+            unsafe { rpodlib_hash_ab_random_bytes(signature.as_ptr(), std::ptr::null_mut()) },
+            0
+        );
+    }
+
+    #[test]
+    fn hash_ab_write_hash_ffi_mutates_header_and_returns_signature() {
+        let uuid = hex_uuid_from_str("0x000A27001234ABCD").unwrap();
+        let mut data = synthetic_mhbd(0xf4);
+        let mut sig = [0u8; 57];
+
+        let rc = unsafe {
+            rpodlib_hash_ab_write_hash(
+                data.as_mut_ptr(),
+                data.len(),
+                uuid.as_ptr(),
+                sig.as_mut_ptr(),
+            )
+        };
+
+        assert_eq!(rc, 1);
+        assert_eq!(&data[0x30..0x32], &3u16.to_le_bytes());
+        assert_eq!(&data[0xab..0xab + 57], &sig);
+        assert_eq!(
+            unsafe {
+                rpodlib_hash_ab_write_hash(
+                    data.as_mut_ptr(),
+                    data.len(),
+                    std::ptr::null(),
+                    sig.as_mut_ptr(),
+                )
+            },
+            0
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slice 48: Thumb lifecycle helpers — itdb_thumb.c (non-pixbuf API)
+// ---------------------------------------------------------------------------
+
+use crate::artwork::Thumb;
+
+/// Opaque handle for an owned [`Thumb`] value.
+///
+/// Created by [`rpodlib_thumb_new_from_file`], [`rpodlib_thumb_new_from_data`],
+/// [`rpodlib_thumb_ipod_new`], or [`rpodlib_thumb_duplicate`]; freed by
+/// [`rpodlib_thumb_free`].
+#[repr(C)]
+pub struct RpodlibThumb {
+    _opaque: [u8; 0],
+}
+
+fn thumb_into_ptr(t: Thumb) -> *mut RpodlibThumb {
+    Box::into_raw(Box::new(t)).cast()
+}
+
+/// # Safety
+/// `ptr` must be null or produced by `thumb_into_ptr` and not yet freed.
+unsafe fn ptr_to_thumb<'a>(ptr: *const RpodlibThumb) -> Option<&'a Thumb> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: non-null pointers originate from `thumb_into_ptr` (Box::into_raw).
+    Some(unsafe { &*ptr.cast::<Thumb>() })
+}
+
+/// # Safety
+/// `ptr` must be null or produced by `thumb_into_ptr` and not yet freed.
+unsafe fn ptr_to_thumb_mut<'a>(ptr: *mut RpodlibThumb) -> Option<&'a mut Thumb> {
+    if ptr.is_null() {
+        return None;
+    }
+    Some(unsafe { &mut *ptr.cast::<Thumb>() })
+}
+
+/// Create a file-backed thumbnail.  Returns an owned handle to free with
+/// [`rpodlib_thumb_free`], or NULL on error.
+///
+/// Mirrors `itdb_thumb_new_from_file()`.
+///
+/// # Safety
+/// `filename` must be a valid, non-null UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_thumb_new_from_file(filename: *const c_char) -> *mut RpodlibThumb {
+    catching(std::ptr::null_mut(), || {
+        if filename.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: caller guarantees a valid C string.
+        let s = unsafe { std::ffi::CStr::from_ptr(filename) }.to_string_lossy();
+        thumb_into_ptr(Thumb::new_from_file(s.as_ref()))
+    })
+}
+
+/// Create a memory-backed thumbnail from `len` bytes at `data`.  Returns an
+/// owned handle or NULL on error / NULL input.
+///
+/// Mirrors `itdb_thumb_new_from_data()`.
+///
+/// # Safety
+/// `data` must point to at least `len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_thumb_new_from_data(
+    data: *const u8,
+    len: usize,
+) -> *mut RpodlibThumb {
+    catching(std::ptr::null_mut(), || {
+        if data.is_null() {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: caller guarantees `data` is valid for `len` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
+        thumb_into_ptr(Thumb::new_from_data(bytes))
+    })
+}
+
+/// Create an empty on-iPod thumbnail container.  Returns an owned handle or
+/// NULL on error.
+///
+/// Mirrors `itdb_thumb_ipod_new()`.
+#[no_mangle]
+pub extern "C" fn rpodlib_thumb_ipod_new() -> *mut RpodlibThumb {
+    catching(std::ptr::null_mut(), || thumb_into_ptr(Thumb::ipod_new()))
+}
+
+/// Free a thumb handle.  NULL is a no-op.
+///
+/// Mirrors `itdb_thumb_free()`.
+///
+/// # Safety
+/// `thumb` must be null or a valid owned handle not previously freed.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_thumb_free(thumb: *mut RpodlibThumb) {
+    if thumb.is_null() {
+        return;
+    }
+    catching((), || {
+        // SAFETY: pointer comes from `thumb_into_ptr` (Box::into_raw).
+        drop(unsafe { Box::from_raw(thumb.cast::<Thumb>()) });
+    });
+}
+
+/// Deep-clone a thumb.  Returns a new owned handle or NULL on NULL input.
+/// Free with [`rpodlib_thumb_free`].
+///
+/// Mirrors `itdb_thumb_duplicate()`.
+///
+/// # Safety
+/// `thumb` must be null or a valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_thumb_duplicate(thumb: *const RpodlibThumb) -> *mut RpodlibThumb {
+    catching_opt(std::ptr::null_mut(), || {
+        // SAFETY: `thumb` is null or from `thumb_into_ptr`, not yet freed.
+        let t = unsafe { ptr_to_thumb(thumb) }?;
+        Some(thumb_into_ptr(t.clone()))
+    })
+}
+
+/// Return the rotation angle stored on a thumb.  Returns 0 on NULL.
+///
+/// Mirrors `itdb_thumb_get_rotation()`.
+///
+/// # Safety
+/// `thumb` must be null or a valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_thumb_rotation(thumb: *const RpodlibThumb) -> u32 {
+    catching(0, || {
+        unsafe { ptr_to_thumb(thumb) }.map_or(0, |t| t.rotation())
+    })
+}
+
+/// Set the rotation angle on a thumb.  NULL is a no-op.
+///
+/// Mirrors `itdb_thumb_set_rotation()`.
+///
+/// # Safety
+/// `thumb` must be null or a valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_thumb_set_rotation(thumb: *mut RpodlibThumb, rotation: u32) {
+    catching((), || {
+        if let Some(t) = unsafe { ptr_to_thumb_mut(thumb) } {
+            t.set_rotation(rotation);
+        }
+    });
+}
+
+/// Return the number of on-iPod thumbnail items.  Returns 0 on NULL or on a
+/// non-`Ipod` thumb.
+///
+/// Mirrors the length of `itdb_thumb_ipod_get_thumbs()`.
+///
+/// # Safety
+/// `thumb` must be null or a valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_thumb_ipod_items_count(thumb: *const RpodlibThumb) -> usize {
+    catching(0, || {
+        unsafe { ptr_to_thumb(thumb) }.map_or(0, |t| t.ipod_items().len())
+    })
+}
+
+/// Return the `format_id` of the on-iPod item at `index`, or `-1` on invalid
+/// input / out-of-bounds index.
+///
+/// # Safety
+/// `thumb` must be null or a valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_thumb_ipod_item_format_id(
+    thumb: *const RpodlibThumb,
+    index: usize,
+) -> i32 {
+    catching(-1, || {
+        unsafe { ptr_to_thumb(thumb) }
+            .and_then(|t| t.ipod_items().get(index))
+            .map_or(-1, |item| item.format_id)
+    })
+}
+
+/// Return the byte offset of the on-iPod item at `index`, or `0` on error.
+///
+/// # Safety
+/// `thumb` must be null or a valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_thumb_ipod_item_offset(
+    thumb: *const RpodlibThumb,
+    index: usize,
+) -> u32 {
+    catching(0, || {
+        unsafe { ptr_to_thumb(thumb) }
+            .and_then(|t| t.ipod_items().get(index))
+            .map_or(0, |item| item.offset)
+    })
+}
+
+/// Return the byte size of the on-iPod item at `index`, or `0` on error.
+///
+/// # Safety
+/// `thumb` must be null or a valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_thumb_ipod_item_size(
+    thumb: *const RpodlibThumb,
+    index: usize,
+) -> u32 {
+    catching(0, || {
+        unsafe { ptr_to_thumb(thumb) }
+            .and_then(|t| t.ipod_items().get(index))
+            .map_or(0, |item| item.size)
+    })
+}
+
+/// Return the pixel width of the on-iPod item at `index`, or `0` on error.
+///
+/// # Safety
+/// `thumb` must be null or a valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_thumb_ipod_item_width(
+    thumb: *const RpodlibThumb,
+    index: usize,
+) -> i16 {
+    catching(0, || {
+        unsafe { ptr_to_thumb(thumb) }
+            .and_then(|t| t.ipod_items().get(index))
+            .map_or(0, |item| item.width)
+    })
+}
+
+/// Return the pixel height of the on-iPod item at `index`, or `0` on error.
+///
+/// # Safety
+/// `thumb` must be null or a valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_thumb_ipod_item_height(
+    thumb: *const RpodlibThumb,
+    index: usize,
+) -> i16 {
+    catching(0, || {
+        unsafe { ptr_to_thumb(thumb) }
+            .and_then(|t| t.ipod_items().get(index))
+            .map_or(0, |item| item.height)
+    })
+}
+
+/// Resolve the filesystem path for the on-iPod item at `index`.  Returns a
+/// newly allocated C string that the caller must free with
+/// [`rpodlib_free_string`], or NULL if the file is not found or inputs are
+/// invalid.
+///
+/// Mirrors `itdb_thumb_ipod_get_filename()`.
+///
+/// # Safety
+/// `thumb` must be null or a valid handle.  `mountpoint` must be a valid
+/// UTF-8 C string or NULL.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_thumb_ipod_get_filename(
+    thumb: *const RpodlibThumb,
+    mountpoint: *const c_char,
+    index: usize,
+) -> *mut c_char {
+    catching_opt(std::ptr::null_mut(), || {
+        if mountpoint.is_null() {
+            return None;
+        }
+        let t = unsafe { ptr_to_thumb(thumb) }?;
+        let item = t.ipod_items().get(index)?;
+        // SAFETY: caller guarantees a valid C string.
+        let mp_str = unsafe { std::ffi::CStr::from_ptr(mountpoint) }.to_string_lossy();
+        let path = Thumb::ipod_get_filename(std::path::Path::new(mp_str.as_ref()), item)?;
+        let s = path.to_str()?;
+        let cs = std::ffi::CString::new(s).ok()?;
+        Some(cs.into_raw())
+    })
+}
+
+/// Set the thumbnail on an artwork record from a file path.  Replaces any
+/// existing thumbnail.  Returns 1 on success, 0 on NULL input or error.
+///
+/// # Safety
+/// `artwork` must be null or a valid handle.  `filename` must be a valid
+/// UTF-8 C string or NULL.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_artwork_set_thumb_from_file(
+    artwork: *mut RpodlibArtwork,
+    filename: *const c_char,
+) -> i32 {
+    catching(0, || {
+        if filename.is_null() {
+            return 0;
+        }
+        let a = match unsafe { ptr_to_artwork_mut(artwork) } {
+            Some(a) => a,
+            None => return 0,
+        };
+        let s = unsafe { std::ffi::CStr::from_ptr(filename) }.to_string_lossy();
+        a.thumbnail = Some(Thumb::new_from_file(s.as_ref()));
+        1
+    })
+}
+
+/// Set the thumbnail on an artwork record from raw image bytes.  Replaces any
+/// existing thumbnail.  Returns 1 on success, 0 on NULL input or error.
+///
+/// # Safety
+/// `artwork` must be null or a valid handle.  `data` must point to at least
+/// `len` readable bytes, or be NULL.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_artwork_set_thumb_from_data(
+    artwork: *mut RpodlibArtwork,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    catching(0, || {
+        if data.is_null() {
+            return 0;
+        }
+        let a = match unsafe { ptr_to_artwork_mut(artwork) } {
+            Some(a) => a,
+            None => return 0,
+        };
+        // SAFETY: caller guarantees `data` valid for `len` bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
+        a.thumbnail = Some(Thumb::new_from_data(bytes));
+        1
+    })
+}
+
+/// Transfer ownership of a [`RpodlibThumb`] handle into an artwork record as
+/// its thumbnail.  Any previous thumbnail is dropped.  The thumb handle is
+/// consumed and must not be used or freed by the caller afterwards.  NULL
+/// `thumb` clears the thumbnail.
+///
+/// # Safety
+/// `artwork` must be null or a valid handle.  `thumb` must be null or a valid
+/// owned handle not previously freed.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_artwork_set_thumb(
+    artwork: *mut RpodlibArtwork,
+    thumb: *mut RpodlibThumb,
+) {
+    catching((), || {
+        let a = match unsafe { ptr_to_artwork_mut(artwork) } {
+            Some(a) => a,
+            None => {
+                // Artwork is null; still consume thumb to avoid a leak.
+                if !thumb.is_null() {
+                    // SAFETY: thumb comes from thumb_into_ptr, not yet freed.
+                    drop(unsafe { Box::from_raw(thumb.cast::<Thumb>()) });
+                }
+                return;
+            }
+        };
+        if thumb.is_null() {
+            a.thumbnail = None;
+        } else {
+            // SAFETY: thumb comes from thumb_into_ptr, not yet freed.
+            let t = *unsafe { Box::from_raw(thumb.cast::<Thumb>()) };
+            a.thumbnail = Some(t);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests_thumb_ffi {
+    use super::*;
+    use crate::artwork::IpodThumbItem;
+    use std::ffi::CString;
+
+    #[test]
+    fn thumb_new_from_file_and_free() {
+        let fname = CString::new("/tmp/cover.jpg").unwrap();
+        let t = unsafe { rpodlib_thumb_new_from_file(fname.as_ptr()) };
+        assert!(!t.is_null());
+        assert_eq!(unsafe { rpodlib_thumb_rotation(t) }, 0);
+        unsafe { rpodlib_thumb_free(t) };
+    }
+
+    #[test]
+    fn thumb_new_from_data_and_free() {
+        let data = vec![0xDE, 0xAD, 0xBE, 0xEF];
+        let t = unsafe { rpodlib_thumb_new_from_data(data.as_ptr(), data.len()) };
+        assert!(!t.is_null());
+        assert_eq!(unsafe { rpodlib_thumb_rotation(t) }, 0);
+        unsafe { rpodlib_thumb_free(t) };
+    }
+
+    #[test]
+    fn thumb_ipod_new_and_free() {
+        let t = rpodlib_thumb_ipod_new();
+        assert!(!t.is_null());
+        assert_eq!(unsafe { rpodlib_thumb_ipod_items_count(t) }, 0);
+        unsafe { rpodlib_thumb_free(t) };
+    }
+
+    #[test]
+    fn thumb_null_guards() {
+        assert_eq!(unsafe { rpodlib_thumb_rotation(std::ptr::null()) }, 0);
+        assert_eq!(
+            unsafe { rpodlib_thumb_ipod_items_count(std::ptr::null()) },
+            0
+        );
+        assert_eq!(
+            unsafe { rpodlib_thumb_ipod_item_format_id(std::ptr::null(), 0) },
+            -1
+        );
+        unsafe { rpodlib_thumb_free(std::ptr::null_mut()) }; // must not panic
+        let dup = unsafe { rpodlib_thumb_duplicate(std::ptr::null()) };
+        assert!(dup.is_null());
+    }
+
+    #[test]
+    fn thumb_rotation_roundtrip() {
+        let fname = CString::new("/tmp/a.jpg").unwrap();
+        let t = unsafe { rpodlib_thumb_new_from_file(fname.as_ptr()) };
+        unsafe { rpodlib_thumb_set_rotation(t, 90) };
+        assert_eq!(unsafe { rpodlib_thumb_rotation(t) }, 90);
+        unsafe { rpodlib_thumb_free(t) };
+    }
+
+    #[test]
+    fn thumb_duplicate_deep_copies() {
+        let fname = CString::new("/tmp/b.jpg").unwrap();
+        let t = unsafe { rpodlib_thumb_new_from_file(fname.as_ptr()) };
+        unsafe { rpodlib_thumb_set_rotation(t, 180) };
+        let dup = unsafe { rpodlib_thumb_duplicate(t) };
+        assert!(!dup.is_null());
+        unsafe { rpodlib_thumb_set_rotation(dup, 0) };
+        // Original must still have rotation 180.
+        assert_eq!(unsafe { rpodlib_thumb_rotation(t) }, 180);
+        unsafe { rpodlib_thumb_free(t) };
+        unsafe { rpodlib_thumb_free(dup) };
+    }
+
+    #[test]
+    fn thumb_ipod_item_accessors() {
+        let t = rpodlib_thumb_ipod_new();
+        // Inject an item directly via the Rust API.
+        let inner = unsafe { &mut *t.cast::<Thumb>() };
+        inner.ipod_add_item(IpodThumbItem {
+            format_id: 5,
+            offset: 1024,
+            size: 512,
+            width: 80,
+            height: 60,
+            ..IpodThumbItem::default()
+        });
+        assert_eq!(unsafe { rpodlib_thumb_ipod_items_count(t) }, 1);
+        assert_eq!(unsafe { rpodlib_thumb_ipod_item_format_id(t, 0) }, 5);
+        assert_eq!(unsafe { rpodlib_thumb_ipod_item_offset(t, 0) }, 1024);
+        assert_eq!(unsafe { rpodlib_thumb_ipod_item_size(t, 0) }, 512);
+        assert_eq!(unsafe { rpodlib_thumb_ipod_item_width(t, 0) }, 80);
+        assert_eq!(unsafe { rpodlib_thumb_ipod_item_height(t, 0) }, 60);
+        // Out-of-bounds.
+        assert_eq!(unsafe { rpodlib_thumb_ipod_item_format_id(t, 1) }, -1);
+        unsafe { rpodlib_thumb_free(t) };
+    }
+
+    #[test]
+    fn artwork_set_thumb_from_file_roundtrip() {
+        let a = rpodlib_artwork_new();
+        assert_eq!(unsafe { rpodlib_artwork_has_thumbnail(a) }, 0);
+        let fname = CString::new("/tmp/cover.jpg").unwrap();
+        let rc = unsafe { rpodlib_artwork_set_thumb_from_file(a, fname.as_ptr()) };
+        assert_eq!(rc, 1);
+        assert_eq!(unsafe { rpodlib_artwork_has_thumbnail(a) }, 1);
+        unsafe { rpodlib_artwork_free(a) };
+    }
+
+    #[test]
+    fn artwork_set_thumb_from_data_roundtrip() {
+        let a = rpodlib_artwork_new();
+        let data = vec![0xAA, 0xBB, 0xCC];
+        let rc = unsafe { rpodlib_artwork_set_thumb_from_data(a, data.as_ptr(), data.len()) };
+        assert_eq!(rc, 1);
+        assert_eq!(unsafe { rpodlib_artwork_has_thumbnail(a) }, 1);
+        unsafe { rpodlib_artwork_free(a) };
+    }
+
+    #[test]
+    fn artwork_set_thumb_transfers_ownership() {
+        let a = rpodlib_artwork_new();
+        let fname = CString::new("/tmp/img.jpg").unwrap();
+        let t = unsafe { rpodlib_thumb_new_from_file(fname.as_ptr()) };
+        unsafe { rpodlib_artwork_set_thumb(a, t) }; // consumes t
+        assert_eq!(unsafe { rpodlib_artwork_has_thumbnail(a) }, 1);
+        // Clear by passing NULL.
+        unsafe { rpodlib_artwork_set_thumb(a, std::ptr::null_mut()) };
+        assert_eq!(unsafe { rpodlib_artwork_has_thumbnail(a) }, 0);
+        unsafe { rpodlib_artwork_free(a) };
+    }
+
+    #[test]
+    fn artwork_set_thumb_null_artwork_consumes_thumb() {
+        let fname = CString::new("/tmp/leak.jpg").unwrap();
+        let t = unsafe { rpodlib_thumb_new_from_file(fname.as_ptr()) };
+        // Must not leak even when artwork is null.
+        unsafe { rpodlib_artwork_set_thumb(std::ptr::null_mut(), t) };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Track thumbnail query helpers  (mirrors itdb_track.c non-pixbuf surface)
+// ---------------------------------------------------------------------------
+
+/// Return 1 if the track has artwork thumbnail metadata present (`has_artwork == 0x01`),
+/// 0 if not or on NULL input.
+///
+/// Mirrors `itdb_track_has_thumbnails()` in `itdb_track.c`.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_track_has_thumbnails(
+    track: *const RpodlibTrack,
+) -> std::ffi::c_int {
+    catching_opt(0, || {
+        let t = unsafe { ptr_to_track(track) }?;
+        Some(if t.has_thumbnails() { 1 } else { 0 })
+    })
+}
+
+/// Clear artwork thumbnail metadata on the track identified by `track_id`.
+///
+/// Zeros `artwork_size`, `artwork_count`, `mhii_link`, and sets `has_artwork = 0x02`
+/// (no artwork present).
+///
+/// Mirrors `itdb_track_remove_thumbnails()` in `itdb_track.c`.
+/// Returns 1 on success, 0 on NULL db or unknown track_id.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_itunesdb_track_remove_thumbnails(
+    db: *mut RpodlibItunesDb,
+    track_id: u32,
+) -> std::ffi::c_int {
+    catching_opt(0, || {
+        let db = unsafe { ptr_to_itunesdb_mut(db) }?;
+        let track = db.tracks.iter_mut().find(|t| t.id == track_id)?;
+        track.remove_thumbnails();
+        Some(1)
+    })
+}
+
+#[cfg(test)]
+mod tests_track_thumbnail {
+    use super::*;
+
+    #[test]
+    fn track_has_thumbnails_new_track_false() {
+        let db = Box::into_raw(Box::new(ItunesDb::new())).cast::<RpodlibItunesDb>();
+        let track = Box::into_raw(Box::new(Track::new())).cast::<RpodlibOwnedTrack>();
+        let track_id = unsafe { rpodlib_itunesdb_add_track(db, track, 0, -1) };
+        let borrowed = unsafe { rpodlib_itunesdb_track_at(db, 0) };
+        // Default Track::new() has has_artwork == 0.
+        assert_eq!(unsafe { rpodlib_track_has_thumbnails(borrowed) }, 0);
+        unsafe { drop(Box::from_raw(db.cast::<ItunesDb>())) };
+        let _ = track_id;
+    }
+
+    #[test]
+    fn track_remove_thumbnails_clears_fields() {
+        let db = Box::into_raw(Box::new(ItunesDb::new())).cast::<RpodlibItunesDb>();
+        // Add a track with has_artwork == 0x01.
+        let mut t = Track::new();
+        t.has_artwork = 0x01;
+        t.artwork_size = 1024;
+        t.artwork_count = 2;
+        t.mhii_link = 42;
+        let raw = Box::into_raw(Box::new(t)).cast::<RpodlibOwnedTrack>();
+        let track_id = unsafe { rpodlib_itunesdb_add_track(db, raw, 0, -1) };
+        assert!(track_id > 0);
+
+        let borrowed = unsafe { rpodlib_itunesdb_track_at(db, 0) };
+        assert_eq!(unsafe { rpodlib_track_has_thumbnails(borrowed) }, 1);
+
+        let rc = unsafe { rpodlib_itunesdb_track_remove_thumbnails(db, track_id) };
+        assert_eq!(rc, 1);
+        assert_eq!(unsafe { rpodlib_track_has_thumbnails(borrowed) }, 0);
+        // Verify the individual fields via getters.
+        assert_eq!(unsafe { rpodlib_track_size(borrowed) }, 0);
+
+        unsafe { drop(Box::from_raw(db.cast::<ItunesDb>())) };
+    }
+
+    #[test]
+    fn track_thumbnail_null_guards() {
+        assert_eq!(unsafe { rpodlib_track_has_thumbnails(std::ptr::null()) }, 0);
+        let db = std::ptr::null_mut::<RpodlibItunesDb>();
+        assert_eq!(
+            unsafe { rpodlib_itunesdb_track_remove_thumbnails(db, 1) },
+            0
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PhotoDB opaque handle types and helpers
+// ---------------------------------------------------------------------------
+
+/// Opaque handle for a PhotoDB record.
+///
+/// Owns the [`PhotoDb`] allocation.
+/// Created by [`rpodlib_photodb_new`], [`rpodlib_photodb_create`], or
+/// [`rpodlib_parse_photo_db`]; freed by [`rpodlib_photodb_free`].
+#[repr(C)]
+pub struct RpodlibPhotoDb {
+    _opaque: [u8; 0],
+}
+
+fn photodb_into_ptr(db: PhotoDb) -> *mut RpodlibPhotoDb {
+    Box::into_raw(Box::new(db)).cast()
+}
+
+/// # Safety
+/// `ptr` must be null or have been produced by `photodb_into_ptr` and not yet freed.
+unsafe fn ptr_to_photodb<'a>(ptr: *const RpodlibPhotoDb) -> Option<&'a PhotoDb> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: non-null pointers originate from Box::into_raw(Box::new(PhotoDb)).
+    Some(unsafe { &*ptr.cast::<PhotoDb>() })
+}
+
+/// # Safety
+/// `ptr` must be null or have been produced by `photodb_into_ptr` and not yet freed.
+unsafe fn ptr_to_photodb_mut<'a>(ptr: *mut RpodlibPhotoDb) -> Option<&'a mut PhotoDb> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: same origin as above; caller ensures exclusive access.
+    Some(unsafe { &mut *ptr.cast::<PhotoDb>() })
+}
+
+/// Opaque borrowed handle for a PhotoAlbum inside a [`RpodlibPhotoDb`].
+///
+/// The lifetime is bounded by the owning `RpodlibPhotoDb`.  Do **not** free
+/// this pointer; it is invalidated when the PhotoDb is mutated or freed.
+#[repr(C)]
+pub struct RpodlibPhotoAlbum {
+    _opaque: [u8; 0],
+}
+
+fn album_to_ptr(album: &PhotoAlbum) -> *const RpodlibPhotoAlbum {
+    (album as *const PhotoAlbum).cast()
+}
+
+/// # Safety
+/// `ptr` must be null or a pointer to a `PhotoAlbum` inside a live `RpodlibPhotoDb`.
+unsafe fn ptr_to_album<'a>(ptr: *const RpodlibPhotoAlbum) -> Option<&'a PhotoAlbum> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: the pointer was produced by `album_to_ptr`, which casts a
+    // `&PhotoAlbum` from inside a live `RpodlibPhotoDb`.
+    Some(unsafe { &*ptr.cast::<PhotoAlbum>() })
+}
+
+// ---------------------------------------------------------------------------
+// PhotoDB lifecycle
+// ---------------------------------------------------------------------------
+
+/// Create an empty PhotoDB with no mountpoint.
+///
+/// Mirrors `itdb_photodb_new()`.
+/// Free with [`rpodlib_photodb_free`].
+#[no_mangle]
+pub extern "C" fn rpodlib_photodb_new() -> *mut RpodlibPhotoDb {
+    catching_opt(std::ptr::null_mut(), || {
+        Some(photodb_into_ptr(PhotoDb::new()))
+    })
+}
+
+/// Create a PhotoDB pre-populated with a "Photo Library" master album.
+///
+/// `mountpoint` may be NULL (produces a PhotoDB without a stored path).
+///
+/// Mirrors `itdb_photodb_create()`.
+/// Free with [`rpodlib_photodb_free`].
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_create(mountpoint: *const c_char) -> *mut RpodlibPhotoDb {
+    catching_opt(std::ptr::null_mut(), || {
+        let mp = unsafe { cstr_to_str(mountpoint) }.map(PathBuf::from);
+        Some(photodb_into_ptr(PhotoDb::create(mp)))
+    })
+}
+
+/// Free a PhotoDB handle.  NULL is a no-op.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_free(db: *mut RpodlibPhotoDb) {
+    if !db.is_null() {
+        // SAFETY: `db` was produced by `photodb_into_ptr` (Box::into_raw).
+        drop(unsafe { Box::from_raw(db.cast::<PhotoDb>()) });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PhotoDB binary parse / serialize
+// ---------------------------------------------------------------------------
+
+/// Parse a PhotoDB binary blob.
+///
+/// `data` must point to `len` bytes of a valid PhotoDB binary (starting with
+/// the `mhfd` magic).
+///
+/// Returns a new owned handle on success, NULL on parse error or NULL input.
+/// Free with [`rpodlib_photodb_free`].
+///
+/// Mirrors `itdb_photodb_parse()` (binary path only; the mountpoint-based
+/// discovery and write are separate — see [`rpodlib_photodb_create`] and
+/// [`rpodlib_serialize_photo_db`]).
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_parse_photo_db(
+    data: *const u8,
+    len: usize,
+) -> *mut RpodlibPhotoDb {
+    catching_opt(std::ptr::null_mut(), || {
+        let bytes = unsafe { bytes_from_raw(data, len) }?;
+        parse_photo_db(bytes).ok().map(photodb_into_ptr)
+    })
+}
+
+/// Serialize a PhotoDB to a binary blob.
+///
+/// On success writes the number of bytes to `*out_len` and returns a
+/// heap-allocated buffer.  Free the buffer with [`rpodlib_photodb_bytes_free`].
+///
+/// Returns NULL on NULL input or serialization error.
+///
+/// Mirrors `itdb_photodb_write()` (binary path only).
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_serialize_photo_db(
+    db: *const RpodlibPhotoDb,
+    out_len: *mut usize,
+) -> *mut u8 {
+    catching_opt(std::ptr::null_mut(), || {
+        let db = unsafe { ptr_to_photodb(db) }?;
+        if out_len.is_null() {
+            return None;
+        }
+        let bytes = serialize_photo_db(db).ok()?;
+        let len = bytes.len();
+        let mut boxed = bytes.into_boxed_slice();
+        let ptr = boxed.as_mut_ptr();
+        std::mem::forget(boxed);
+        // SAFETY: `out_len` is non-null (checked above).
+        unsafe { *out_len = len };
+        Some(ptr)
+    })
+}
+
+/// Free a byte buffer returned by [`rpodlib_serialize_photo_db`].
+///
+/// `len` must match the value written to `*out_len` by `rpodlib_serialize_photo_db`.
+/// NULL is a no-op.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_bytes_free(ptr: *mut u8, len: usize) {
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: `ptr` was produced by `rpodlib_serialize_photo_db` via
+    // `Box::into_raw(bytes.into_boxed_slice())`.
+    drop(unsafe { Box::from_raw(std::slice::from_raw_parts_mut(ptr, len)) });
+}
+
+// ---------------------------------------------------------------------------
+// PhotoDB field accessors
+// ---------------------------------------------------------------------------
+
+/// Return the number of photos in the PhotoDB.  Returns 0 on NULL.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_photo_count(db: *const RpodlibPhotoDb) -> usize {
+    catching_opt(0usize, || Some(unsafe { ptr_to_photodb(db) }?.photos.len()))
+}
+
+/// Return a borrowed pointer to the photo at `idx`, or NULL if out of bounds or
+/// on NULL input.  The pointer is valid until the PhotoDb is mutated or freed.
+///
+/// Do **not** free this pointer with [`rpodlib_artwork_free`].
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_photo_at(
+    db: *const RpodlibPhotoDb,
+    idx: usize,
+) -> *const RpodlibArtwork {
+    catching_opt(std::ptr::null(), || {
+        let db = unsafe { ptr_to_photodb(db) }?;
+        let arc = db.photos.get(idx)?;
+        // Return a raw pointer into the Arc's allocation.
+        Some((Arc::as_ptr(arc) as *const RpodlibArtwork))
+    })
+}
+
+/// Return the maximum photo/album ID in the PhotoDB.  Returns 0 on NULL.
+///
+/// Mirrors `itdb_get_max_photo_id()`.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_max_photo_id(db: *const RpodlibPhotoDb) -> i32 {
+    catching_opt(0i32, || Some(unsafe { ptr_to_photodb(db) }?.max_photo_id()))
+}
+
+// ---------------------------------------------------------------------------
+// PhotoDB album operations
+// ---------------------------------------------------------------------------
+
+/// Return the number of albums in the PhotoDB.  Returns 0 on NULL.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_album_count(db: *const RpodlibPhotoDb) -> usize {
+    catching_opt(0usize, || {
+        Some(unsafe { ptr_to_photodb(db) }?.photo_albums.len())
+    })
+}
+
+/// Return a borrowed pointer to the album at `idx`, or NULL if out of bounds or
+/// on NULL input.  The pointer is valid until the PhotoDb is mutated or freed.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_album_at(
+    db: *const RpodlibPhotoDb,
+    idx: usize,
+) -> *const RpodlibPhotoAlbum {
+    catching_opt(std::ptr::null(), || {
+        let db = unsafe { ptr_to_photodb(db) }?;
+        db.photo_albums.get(idx).map(album_to_ptr)
+    })
+}
+
+/// Find the first album whose name matches `name`, or the master album (index 0)
+/// when `name` is NULL.  Returns a borrowed pointer or NULL when not found.
+///
+/// Mirrors `itdb_photodb_photoalbum_by_name()`.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_album_by_name(
+    db: *const RpodlibPhotoDb,
+    name: *const c_char,
+) -> *const RpodlibPhotoAlbum {
+    catching_opt(std::ptr::null(), || {
+        let db = unsafe { ptr_to_photodb(db) }?;
+        let name_str = unsafe { cstr_to_str(name) };
+        let idx = db.album_by_name(name_str)?;
+        db.photo_albums.get(idx).map(album_to_ptr)
+    })
+}
+
+/// Create a new album named `name` and insert it at position `pos` (use -1
+/// to append).  Returns the index of the new album, or `usize::MAX` on error.
+///
+/// Mirrors `itdb_photodb_photoalbum_create()`.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_create_album(
+    db: *mut RpodlibPhotoDb,
+    name: *const c_char,
+    pos: i32,
+) -> usize {
+    catching_opt(usize::MAX, || {
+        let db = unsafe { ptr_to_photodb_mut(db) }?;
+        let name_str = unsafe { cstr_to_str(name) }.unwrap_or("");
+        Some(db.create_album(name_str, pos))
+    })
+}
+
+/// Remove the album at `album_idx`.  When `remove_pics` is non-zero the photos
+/// that are members of that album (and no other album) are removed from the
+/// master photo list as well.  Returns 1 on success, 0 on error.
+///
+/// Mirrors `itdb_photodb_photoalbum_remove()`.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_remove_album(
+    db: *mut RpodlibPhotoDb,
+    album_idx: usize,
+    remove_pics: std::ffi::c_int,
+) -> std::ffi::c_int {
+    catching_opt(0, || {
+        let db = unsafe { ptr_to_photodb_mut(db) }?;
+        if album_idx >= db.photo_albums.len() {
+            return None;
+        }
+        db.remove_album(album_idx, remove_pics != 0);
+        Some(1)
+    })
+}
+
+/// Add the photo at `photo_idx` (in `db.photos`) to the album at `album_idx`
+/// at position `pos` (use -1 to append).  Returns 1 on success, 0 on error.
+///
+/// Mirrors `itdb_photodb_photoalbum_add_photo()`.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_album_add_photo(
+    db: *mut RpodlibPhotoDb,
+    album_idx: usize,
+    photo_idx: usize,
+    pos: i32,
+) -> std::ffi::c_int {
+    catching_opt(0, || {
+        let db = unsafe { ptr_to_photodb_mut(db) }?;
+        let photo = Arc::clone(db.photos.get(photo_idx)?);
+        if album_idx >= db.photo_albums.len() {
+            return None;
+        }
+        db.album_add_photo(album_idx, photo, pos);
+        Some(1)
+    })
+}
+
+/// Remove the photo at `photo_idx` (in `db.photos`) from the album at
+/// `album_idx`.  When `album_idx` equals `usize::MAX` the photo is removed
+/// from all albums and the master photo list, matching the C NULL-album branch.
+/// Returns 1 on success, 0 on error.
+///
+/// Mirrors `itdb_photodb_remove_photo()`.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_remove_photo(
+    db: *mut RpodlibPhotoDb,
+    album_idx: usize,
+    photo_idx: usize,
+) -> std::ffi::c_int {
+    catching_opt(0, || {
+        let db = unsafe { ptr_to_photodb_mut(db) }?;
+        let photo = Arc::clone(db.photos.get(photo_idx)?);
+        let album_arg = if album_idx == usize::MAX {
+            None
+        } else {
+            if album_idx >= db.photo_albums.len() {
+                return None;
+            }
+            Some(album_idx)
+        };
+        db.remove_photo(album_arg, &photo);
+        Some(1)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// PhotoAlbum field accessors
+// ---------------------------------------------------------------------------
+
+/// Return the album name as a heap-allocated string.  Free with
+/// [`rpodlib_string_free`].  Returns NULL on NULL input.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photoalbum_name(album: *const RpodlibPhotoAlbum) -> *mut c_char {
+    catching_opt(std::ptr::null_mut(), || {
+        let a = unsafe { ptr_to_album(album) }?;
+        CString::new(a.name.as_str()).ok().map(CString::into_raw)
+    })
+}
+
+/// Return the album type (`0x01` = Photo Library master, `0x02` = normal).
+/// Returns 0 on NULL input.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photoalbum_album_type(album: *const RpodlibPhotoAlbum) -> u8 {
+    catching_opt(0u8, || Some(unsafe { ptr_to_album(album) }?.album_type))
+}
+
+/// Return the number of photo members in the album.  Returns 0 on NULL input.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photoalbum_member_count(album: *const RpodlibPhotoAlbum) -> usize {
+    catching_opt(0usize, || {
+        Some(unsafe { ptr_to_album(album) }?.members.len())
+    })
+}
+
+/// Return a borrowed pointer to the photo member at `idx`, or NULL if out of
+/// bounds or on NULL input.  The pointer is valid until the owning PhotoDb is
+/// mutated or freed.  Do **not** free with [`rpodlib_artwork_free`].
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photoalbum_member_at(
+    album: *const RpodlibPhotoAlbum,
+    idx: usize,
+) -> *const RpodlibArtwork {
+    catching_opt(std::ptr::null(), || {
+        let a = unsafe { ptr_to_album(album) }?;
+        a.members
+            .get(idx)
+            .map(|arc| Arc::as_ptr(arc) as *const RpodlibArtwork)
+    })
+}
+
+#[cfg(test)]
+mod tests_photodb_ffi {
+    use super::*;
+    use std::ffi::CString;
+
+    fn make_minimal_photodb_bytes() -> Vec<u8> {
+        // Build the simplest valid mhfd: 3 empty mhsd children.
+        // We use serialize_photo_db on an empty PhotoDb to get valid bytes.
+        let db = PhotoDb::new();
+        serialize_photo_db(&db).unwrap()
+    }
+
+    #[test]
+    fn photodb_new_and_free() {
+        let db = rpodlib_photodb_new();
+        assert!(!db.is_null());
+        unsafe { rpodlib_photodb_free(db) };
+    }
+
+    #[test]
+    fn photodb_free_null_noop() {
+        unsafe { rpodlib_photodb_free(std::ptr::null_mut()) };
+    }
+
+    #[test]
+    fn photodb_create_adds_master_album() {
+        let mp = CString::new("/mnt/ipod").unwrap();
+        let db = unsafe { rpodlib_photodb_create(mp.as_ptr()) };
+        assert!(!db.is_null());
+        assert_eq!(unsafe { rpodlib_photodb_album_count(db) }, 1);
+        let album = unsafe { rpodlib_photodb_album_at(db, 0) };
+        assert_eq!(unsafe { rpodlib_photoalbum_album_type(album) }, 1);
+        let name_ptr = unsafe { rpodlib_photoalbum_name(album) };
+        let name = unsafe { CStr::from_ptr(name_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { rpodlib_string_free(name_ptr) };
+        assert_eq!(name, "Photo Library");
+        unsafe { rpodlib_photodb_free(db) };
+    }
+
+    #[test]
+    fn photodb_create_null_mountpoint() {
+        let db = unsafe { rpodlib_photodb_create(std::ptr::null()) };
+        assert!(!db.is_null());
+        unsafe { rpodlib_photodb_free(db) };
+    }
+
+    #[test]
+    fn parse_and_serialize_roundtrip() {
+        let bytes = make_minimal_photodb_bytes();
+        let db = unsafe { rpodlib_parse_photo_db(bytes.as_ptr(), bytes.len()) };
+        assert!(!db.is_null());
+
+        let mut out_len: usize = 0;
+        let out_ptr = unsafe { rpodlib_serialize_photo_db(db, &mut out_len) };
+        assert!(!out_ptr.is_null());
+        assert_eq!(out_len, bytes.len());
+        let out_bytes = unsafe { std::slice::from_raw_parts(out_ptr, out_len) };
+        assert_eq!(out_bytes, bytes.as_slice());
+        unsafe { rpodlib_photodb_bytes_free(out_ptr, out_len) };
+        unsafe { rpodlib_photodb_free(db) };
+    }
+
+    #[test]
+    fn parse_photo_db_null_returns_null() {
+        let db = unsafe { rpodlib_parse_photo_db(std::ptr::null(), 0) };
+        assert!(db.is_null());
+    }
+
+    #[test]
+    fn serialize_photo_db_null_returns_null() {
+        let mut out_len: usize = 0;
+        let ptr = unsafe { rpodlib_serialize_photo_db(std::ptr::null(), &mut out_len) };
+        assert!(ptr.is_null());
+    }
+
+    #[test]
+    fn photodb_create_album_and_accessors() {
+        let db = unsafe { rpodlib_photodb_create(std::ptr::null()) };
+        // master album at index 0; create a new normal album at index 1
+        let idx = unsafe {
+            let name = CString::new("Vacation").unwrap();
+            rpodlib_photodb_create_album(db, name.as_ptr(), -1)
+        };
+        assert_eq!(idx, 1);
+        assert_eq!(unsafe { rpodlib_photodb_album_count(db) }, 2);
+        let album = unsafe { rpodlib_photodb_album_at(db, 1) };
+        assert_eq!(unsafe { rpodlib_photoalbum_album_type(album) }, 2);
+        let name_ptr = unsafe { rpodlib_photoalbum_name(album) };
+        let name = unsafe { CStr::from_ptr(name_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { rpodlib_string_free(name_ptr) };
+        assert_eq!(name, "Vacation");
+        unsafe { rpodlib_photodb_free(db) };
+    }
+
+    #[test]
+    fn photodb_album_by_name_lookup() {
+        let db = unsafe { rpodlib_photodb_create(std::ptr::null()) };
+        let name = CString::new("Photo Library").unwrap();
+        let album = unsafe { rpodlib_photodb_album_by_name(db, name.as_ptr()) };
+        assert!(!album.is_null());
+        // NULL name returns master album (index 0).
+        let master = unsafe { rpodlib_photodb_album_by_name(db, std::ptr::null()) };
+        assert!(!master.is_null());
+        assert_eq!(album, master);
+        // Unknown name returns null.
+        let missing = CString::new("Nope").unwrap();
+        let not_found = unsafe { rpodlib_photodb_album_by_name(db, missing.as_ptr()) };
+        assert!(not_found.is_null());
+        unsafe { rpodlib_photodb_free(db) };
+    }
+
+    #[test]
+    fn photodb_remove_album_success_and_bounds() {
+        let db = unsafe { rpodlib_photodb_create(std::ptr::null()) };
+        let name = CString::new("ToDelete").unwrap();
+        unsafe { rpodlib_photodb_create_album(db, name.as_ptr(), -1) };
+        assert_eq!(unsafe { rpodlib_photodb_album_count(db) }, 2);
+        let rc = unsafe { rpodlib_photodb_remove_album(db, 1, 0) };
+        assert_eq!(rc, 1);
+        assert_eq!(unsafe { rpodlib_photodb_album_count(db) }, 1);
+        // Out-of-bounds.
+        let rc2 = unsafe { rpodlib_photodb_remove_album(db, 5, 0) };
+        assert_eq!(rc2, 0);
+        unsafe { rpodlib_photodb_free(db) };
+    }
+
+    #[test]
+    fn photodb_max_photo_id_empty() {
+        let db = rpodlib_photodb_new();
+        assert_eq!(unsafe { rpodlib_photodb_max_photo_id(db) }, 0);
+        unsafe { rpodlib_photodb_free(db) };
+    }
+
+    #[test]
+    fn photodb_photo_count_empty() {
+        let db = rpodlib_photodb_new();
+        assert_eq!(unsafe { rpodlib_photodb_photo_count(db) }, 0);
+        assert!(unsafe { rpodlib_photodb_photo_at(db, 0) }.is_null());
+        unsafe { rpodlib_photodb_free(db) };
+    }
+
+    #[test]
+    fn photodb_null_guards() {
+        assert_eq!(unsafe { rpodlib_photodb_photo_count(std::ptr::null()) }, 0);
+        assert!(unsafe { rpodlib_photodb_photo_at(std::ptr::null(), 0) }.is_null());
+        assert_eq!(unsafe { rpodlib_photodb_max_photo_id(std::ptr::null()) }, 0);
+        assert_eq!(unsafe { rpodlib_photodb_album_count(std::ptr::null()) }, 0);
+        assert!(unsafe { rpodlib_photodb_album_at(std::ptr::null(), 0) }.is_null());
+        assert!(
+            unsafe { rpodlib_photodb_album_by_name(std::ptr::null(), std::ptr::null()) }.is_null()
+        );
+        assert_eq!(
+            unsafe {
+                let name = CString::new("x").unwrap();
+                rpodlib_photodb_create_album(std::ptr::null_mut(), name.as_ptr(), -1)
+            },
+            usize::MAX
+        );
+        assert_eq!(
+            unsafe { rpodlib_photodb_remove_album(std::ptr::null_mut(), 0, 0) },
+            0
+        );
+        assert!(unsafe { rpodlib_photoalbum_name(std::ptr::null()) }.is_null());
+        assert_eq!(
+            unsafe { rpodlib_photoalbum_album_type(std::ptr::null()) },
+            0
+        );
+        assert_eq!(
+            unsafe { rpodlib_photoalbum_member_count(std::ptr::null()) },
+            0
+        );
+        assert!(unsafe { rpodlib_photoalbum_member_at(std::ptr::null(), 0) }.is_null());
     }
 }
