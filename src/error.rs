@@ -9,6 +9,8 @@ pub enum ErrorKind {
     SysInfo,
     ItunesDb,
     PlayCounts,
+    Image,
+    Hash,
 }
 
 /// Crate-wide error type.

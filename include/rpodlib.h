@@ -311,6 +311,51 @@ RpodlibSysInfo *rpodlib_sysinfo_parse(const char *xml, size_t len);
 void rpodlib_sysinfo_free(RpodlibSysInfo *sysinfo);
 
 /* -------------------------------------------------------------------------
+ * SysInfo property accessors
+ *
+ * These mirror itdb_sysinfo_properties_get_* from itdb_sysinfo_extended_parser.c.
+ * String-returning functions return a heap-allocated copy; free with
+ * rpodlib_string_free.  NULL input always returns NULL / 0.
+ * -------------------------------------------------------------------------*/
+
+/**
+ * Returns the iPod serial number from sysinfo, or NULL.
+ * Free the returned string with rpodlib_string_free.
+ */
+char *rpodlib_sysinfo_serial_number(const RpodlibSysInfo *sysinfo);
+
+/**
+ * Returns the iPod FireWire / device GUID from sysinfo, or NULL.
+ * Also set on USB iPods; needed for Classic/Nano Video DB checksums.
+ * Free the returned string with rpodlib_string_free.
+ */
+char *rpodlib_sysinfo_firewire_id(const RpodlibSysInfo *sysinfo);
+
+/**
+ * Returns the iPod firmware version string (VisibleBuildID) from sysinfo,
+ * or NULL.  Free the returned string with rpodlib_string_free.
+ */
+char *rpodlib_sysinfo_firmware_version(const RpodlibSysInfo *sysinfo);
+
+/**
+ * Returns the FamilyID integer from sysinfo, or 0 on NULL input.
+ */
+int32_t rpodlib_sysinfo_family_id(const RpodlibSysInfo *sysinfo);
+
+/**
+ * Returns the DBVersion integer from sysinfo, or 0 on NULL input.
+ */
+int32_t rpodlib_sysinfo_db_version(const RpodlibSysInfo *sysinfo);
+
+/**
+ * Returns the shadow DB version integer from sysinfo, or 0 on NULL input.
+ *
+ * Unlike rpodlib_device_caps_shadow_db_version this is a direct field read
+ * with no generation fallback.
+ */
+int32_t rpodlib_sysinfo_shadow_db_version(const RpodlibSysInfo *sysinfo);
+
+/* -------------------------------------------------------------------------
  * SysInfo-aware device capability queries
  *
  * These mirror the rpodlib_generation_* family but accept an optional parsed
@@ -947,6 +992,51 @@ uint32_t rpodlib_track_track_number(const RpodlibTrack *track);
 /** Return 1 if the track's media file is already transferred, 0 otherwise. */
 int rpodlib_track_transferred(const RpodlibTrack *track);
 
+/** Return the total number of tracks on the album.  Returns 0 on NULL. */
+uint32_t rpodlib_track_track_count(const RpodlibTrack *track);
+
+/** Return the disc number.  Returns 0 on NULL. */
+uint32_t rpodlib_track_disc_number(const RpodlibTrack *track);
+
+/** Return the total disc count.  Returns 0 on NULL. */
+uint32_t rpodlib_track_disc_count(const RpodlibTrack *track);
+
+/** Return the sample rate in Hz.  Returns 0 on NULL. */
+uint16_t rpodlib_track_sample_rate(const RpodlibTrack *track);
+
+/** Return the file size in bytes.  Returns 0 on NULL. */
+uint32_t rpodlib_track_size(const RpodlibTrack *track);
+
+/** Return the BPM.  Returns 0 on NULL. */
+uint16_t rpodlib_track_bpm(const RpodlibTrack *track);
+
+/** Return the media type flags.  Returns 0 on NULL. */
+uint32_t rpodlib_track_media_type(const RpodlibTrack *track);
+
+/** Return the volume adjustment.  Returns 0 on NULL. */
+int32_t rpodlib_track_volume(const RpodlibTrack *track);
+
+/** Return the last-modified timestamp (seconds since Unix epoch).  Returns 0 on NULL. */
+int64_t rpodlib_track_time_modified(const RpodlibTrack *track);
+
+/** Return the 64-bit database ID.  Returns 0 on NULL. */
+uint64_t rpodlib_track_dbid(const RpodlibTrack *track);
+
+/** Return 1 if this is a compilation track, 0 otherwise.  Returns 0 on NULL. */
+int rpodlib_track_compilation(const RpodlibTrack *track);
+
+/** Return 1 if this track is visible in the library, 0 otherwise.  Returns 0 on NULL. */
+int rpodlib_track_visible(const RpodlibTrack *track);
+
+/** Return 1 if this track is checked (enabled), 0 otherwise.  Returns 0 on NULL. */
+int rpodlib_track_checked(const RpodlibTrack *track);
+
+/** Return the filetype string, or NULL if absent.  Free with rpodlib_string_free(). */
+char *rpodlib_track_filetype(const RpodlibTrack *track);
+
+/** Return the comment string, or NULL if absent.  Free with rpodlib_string_free(). */
+char *rpodlib_track_comment(const RpodlibTrack *track);
+
 /* -------------------------------------------------------------------------
  * Owned Track lifecycle — mirrors itdb_track_new / itdb_track_add
  *
@@ -1447,6 +1537,50 @@ uint64_t rpodlib_playlist_spl_rule_tounits(const RpodlibPlaylist *playlist, uint
  *  C string.  Caller must free with rpodlib_string_free().
  *  Returns NULL on NULL input, absent rules, out-of-bounds, or Numeric rules. */
 char *rpodlib_playlist_spl_rule_string(const RpodlibPlaylist *playlist, uint32_t idx);
+
+/* -------------------------------------------------------------------------
+ * SPL rule field setters (slice 42) — build rules programmatically from C
+ * -------------------------------------------------------------------------
+ * All setters return 1 on success, 0 on NULL db / missing playlist /
+ * non-smart playlist / out-of-range rule_idx.
+ * Numeric setters (set_fromvalue … set_tounits) switch the rule value to
+ * Numeric type if it is currently a String rule. */
+
+/** Set the raw field code (ITDB_SPLFIELD_*) for rule rule_idx.
+ *  Mirrors writing Itdb_SPLRule::field. */
+int rpodlib_itunesdb_playlist_spl_rule_set_field(RpodlibItunesDb *db, uint64_t playlist_id, uint32_t rule_idx, uint32_t field);
+
+/** Set the raw action code (ITDB_SPLACTION_*) for rule rule_idx.
+ *  Mirrors writing Itdb_SPLRule::action. */
+int rpodlib_itunesdb_playlist_spl_rule_set_action(RpodlibItunesDb *db, uint64_t playlist_id, uint32_t rule_idx, uint32_t action);
+
+/** Set the string value for rule rule_idx, switching to String-type.
+ *  Pass NULL to set an empty string.
+ *  Mirrors writing Itdb_SPLRule::string. */
+int rpodlib_itunesdb_playlist_spl_rule_set_string(RpodlibItunesDb *db, uint64_t playlist_id, uint32_t rule_idx, const char *value);
+
+/** Set fromvalue for rule rule_idx; switches to Numeric-type if needed. */
+int rpodlib_itunesdb_playlist_spl_rule_set_fromvalue(RpodlibItunesDb *db, uint64_t playlist_id, uint32_t rule_idx, uint64_t value);
+
+/** Set tovalue for rule rule_idx; switches to Numeric-type if needed. */
+int rpodlib_itunesdb_playlist_spl_rule_set_tovalue(RpodlibItunesDb *db, uint64_t playlist_id, uint32_t rule_idx, uint64_t value);
+
+/** Set fromdate for rule rule_idx; switches to Numeric-type if needed. */
+int rpodlib_itunesdb_playlist_spl_rule_set_fromdate(RpodlibItunesDb *db, uint64_t playlist_id, uint32_t rule_idx, int64_t value);
+
+/** Set todate for rule rule_idx; switches to Numeric-type if needed. */
+int rpodlib_itunesdb_playlist_spl_rule_set_todate(RpodlibItunesDb *db, uint64_t playlist_id, uint32_t rule_idx, int64_t value);
+
+/** Set fromunits for rule rule_idx; switches to Numeric-type if needed. */
+int rpodlib_itunesdb_playlist_spl_rule_set_fromunits(RpodlibItunesDb *db, uint64_t playlist_id, uint32_t rule_idx, uint64_t value);
+
+/** Set tounits for rule rule_idx; switches to Numeric-type if needed. */
+int rpodlib_itunesdb_playlist_spl_rule_set_tounits(RpodlibItunesDb *db, uint64_t playlist_id, uint32_t rule_idx, uint64_t value);
+
+/** Return 1 if playlist playlist_id contains track_id, 0 otherwise.
+ *  Returns 0 on NULL db or missing playlist.
+ *  Mirrors itdb_playlist_contains_track() in itdb_playlist.c. */
+int rpodlib_itunesdb_playlist_contains_track(const RpodlibItunesDb *db, uint64_t playlist_id, uint32_t track_id);
 
 /* -------------------------------------------------------------------------
  * Owned-playlist lifecycle  (mirrors itdb_playlist_new/free/add/duplicate)

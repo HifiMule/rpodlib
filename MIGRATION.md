@@ -2,25 +2,31 @@
 
 ## Scope
 
-This Rust project starts with device capability discovery because it has a
-bounded surface and feeds several higher-risk decisions in libgpod:
+This Rust project started with device capability discovery because it has a
+bounded surface and feeds several higher-risk decisions in libgpod.  The active
+migration scope now includes:
 
 - serial and FireWire GUID discovery
 - firmware, family, DB, and shadow DB version discovery
 - SQLite and podcast capability checks
 - cover art, photo, and chapter image format discovery
+- thumbnail image record interpretation (`mhni`) and thumbnail byte-order helpers
+- iTunesDB checksum primitives, starting with hash58 write support
 - fallback artwork/photo/chapter-image tables when `SysInfoExtended` is absent
 - model-number and serial-number identity lookup
 - device path discovery under mounted iPod filesystems
+- iTunesDB binary read/write, playlist/track helpers, copy/finalize flows,
+  shuffle database writing, play-count merging, and chapter data
+- C ABI wrappers for the migrated Rust surface
 
-Out of scope for the current slices:
+Remaining out of scope:
 
-- iTunesDB binary read/write
-- artwork thumbnail packing and decoding
-- hash58/hash72/hashAB generation
+- full ArtworkDB/PhotoDB parse/write and thumbnail pixel packing/decoding
+- hash72/hashAB device-specific signature generation beyond shared SHA-1
+  normalization
 - SQLite database generation
 - device I/O, callouts, and libimobiledevice integration
-- C ABI compatibility wrappers
+- complete libgpod C ABI parity beyond the explicitly migrated wrappers
 
 ## Source Map
 
@@ -59,6 +65,11 @@ Out of scope for the current slices:
 | `gtkpod-libgpod/src/itdb_itunesdb.c` `itdb_rename_files` | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb_itunesdb.c` `itdb_cp_get_dest_filename`, `itdb_cp`, `itdb_cp_finalize` | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb_device.c` `itdb_device_get_checksum_type` | `src/device.rs` |
+| `gtkpod-libgpod/src/db-image-parser.c` `ipod_image_new_from_mhni`, image format lookup | `src/image.rs` |
+| `gtkpod-libgpod/src/itdb_thumb.c` `itdb_thumb_get_byteorder` | `src/image.rs` |
+| `gtkpod-libgpod/src/itdb_hash58.c` hash58 key/HMAC/write path | `src/hash.rs` |
+| `gtkpod-libgpod/src/itdb_hash72.c` iTunesDB SHA-1 normalization | `src/hash.rs` |
+| `gtkpod-libgpod/src/itdb_hashAB.c` iTunesDB SHA-1 normalization | `src/hash.rs` |
 | `gtkpod-libgpod/src/itdb_itunesdb.c` `itdb_parse` (mountpoint entry point) | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb_itunesdb.c` `itdb_write` (mountpoint write entry point) | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb_itunesdb.c` `itdb_cp_track_to_ipod` | `src/itunesdb.rs` |
@@ -975,3 +986,111 @@ chapter data duplication.
     SPL copy rules between smart playlists + non-smart guards,
     SPL validate-rule success + out-of-range + null guard, and
     track-duplicate title round-trip + unknown-ID + null-DB guards.
+
+42. ~~Track field getter symmetry, playlist_contains_track, SPL rule field
+    setters~~ — **done** (`src/ffi.rs`, `include/rpodlib.h`).
+    Completes the FFI API surface by adding the three remaining gaps:
+
+    *Track field getters* — 15 new `rpodlib_track_*` getters symmetric with
+    the owned-track setters added in slice 39: `track_count`, `disc_number`,
+    `disc_count`, `sample_rate`, `size`, `bpm`, `media_type`, `volume`,
+    `time_modified`, `dbid`, `compilation`, `visible`, `checked`, `filetype`,
+    `comment`.  All return a safe sentinel (0 / NULL) on NULL input.
+
+    *`rpodlib_itunesdb_playlist_contains_track`* — mirrors
+    `itdb_playlist_contains_track()`: returns 1 if the given playlist contains
+    the given track ID, 0 otherwise; 0 on NULL db or missing playlist.
+
+    *SPL rule field setters* — 9 new `rpodlib_itunesdb_playlist_spl_rule_set_*`
+    functions: `set_field`, `set_action`, `set_string`, `set_fromvalue`,
+    `set_tovalue`, `set_fromdate`, `set_todate`, `set_fromunits`, `set_tounits`.
+    Numeric setters (`set_fromvalue` … `set_tounits`) switch a String-typed rule
+    to Numeric type on first call (all other numeric fields default to 0) and
+    mutate the specific sub-field on subsequent calls, preserving the rest.
+    `set_string` switches a Numeric-typed rule back to String type.  Together
+    these let C callers build complete SPL rules programmatically after
+    `rpodlib_itunesdb_playlist_spl_add_rule` without needing a round-trip parse.
+
+    Five FFI unit tests cover: track getter round-trip for all 15 fields plus
+    NULL-guard for each; playlist_contains_track membership / not-a-member /
+    missing-playlist / NULL-db; SPL set_field + set_action success, out-of-range,
+    non-smart, and NULL-db guards; SPL set_string round-trip and NULL→empty-string;
+    SPL numeric setter chain (fromvalue→Numeric conversion, tovalue preserves
+    fromvalue, fromdate, todate, fromunits, tounits, out-of-range guard).
+
+    **Parity decisions:**
+    - Numeric setters convert `String("")` to `Numeric{…}` on first use, matching
+      the C struct layout where both string and numeric fields coexist in every
+      `Itdb_SPLRule`; this is the only way to build numeric rules from scratch.
+    - `set_string` unconditionally replaces the value with `String(…)` regardless
+      of previous type, matching `itdb_splr_add_new` which always starts with a
+      string value and C callers who set the string field directly.
+    - NULL `value` in `set_string` maps to empty string `""`, matching libgpod's
+      implicit default for new rules.
+
+43. ~~SysInfo property accessor FFI~~ — **done** (`src/ffi.rs`, `include/rpodlib.h`).
+    Adds 6 new `rpodlib_sysinfo_*` property getter functions, completing the
+    `RpodlibSysInfo` handle API to mirror every `itdb_sysinfo_properties_get_*`
+    function declared in `itdb_sysinfo_extended_parser.h`:
+
+    - `rpodlib_sysinfo_serial_number` — mirrors `itdb_sysinfo_properties_get_serial_number`; returns owned string, free with `rpodlib_string_free`
+    - `rpodlib_sysinfo_firewire_id` — mirrors `itdb_sysinfo_properties_get_firewire_id`; also set on USB iPods, needed for Classic/Nano Video DB checksums; returns owned string
+    - `rpodlib_sysinfo_firmware_version` — mirrors `itdb_sysinfo_properties_get_firmware_version` (`VisibleBuildID`); returns owned string
+    - `rpodlib_sysinfo_family_id` — mirrors `itdb_sysinfo_properties_get_family_id`; returns `int32_t`, 0 on NULL
+    - `rpodlib_sysinfo_db_version` — mirrors `itdb_sysinfo_properties_get_db_version`; returns `int32_t`, 0 on NULL
+    - `rpodlib_sysinfo_shadow_db_version` — mirrors `itdb_sysinfo_properties_get_shadow_db_version`; direct field read with no generation fallback, unlike `rpodlib_device_caps_shadow_db_version`; returns `int32_t`, 0 on NULL
+
+    13 FFI unit tests cover: each string getter's round-trip and NULL-guard;
+    each integer getter's round-trip and NULL-guard; and a compound test that
+    verifies absent optional string fields return NULL while present integer
+    fields return their parsed value.
+
+    **Parity decisions:**
+    - String getters return a heap-allocated copy (via `CString::into_raw`) that
+      callers must free with `rpodlib_string_free`, matching the pattern of all
+      other string-returning `rpodlib_*` functions; the C originals return a
+      `const char *` borrowed from the struct which is not safe to model over FFI.
+    - `rpodlib_sysinfo_shadow_db_version` is a direct read of
+      `SysInfoProperties::shadowdb_version` with no generation fallback.
+      `rpodlib_device_caps_shadow_db_version(generation, sysinfo)` still exists
+      for callers that need the libgpod-compatible combined answer.
+    - All 6 functions follow the null-input convention used throughout `ffi.rs`:
+      NULL → NULL (string functions) or 0 (integer functions), matching
+      `g_return_val_if_fail (props != NULL, NULL/FALSE)` in the C originals.
+
+44. ~~Image/hash scope expansion: mhni image items and hash58 primitives~~
+    — **done** (`src/image.rs`, `src/hash.rs`, `src/lib.rs`, `src/error.rs`).
+    Expands the migration scope to include bounded image and hash work without
+    taking on full ArtworkDB/PhotoDB writing yet.
+
+    *Image slice* — adds `ByteOrder`, `IpodImageItem`,
+    `thumb_format_byte_order`, `thumb_format_is_rotated`,
+    `image_format_from_id`, and `ipod_image_from_mhni`.  This ports
+    `itdb_thumb_get_byteorder`, the cover-art-first/photo-second lookup from
+    `db-image-parser.c`, and the field extraction done by
+    `ipod_image_new_from_mhni`.
+
+    *Hash slice* — adds `hex_uuid_from_str`, `hash58_checksum`,
+    `write_hash58`, `hash72_itunesdb_sha1`, and `hash_ab_itunesdb_sha1`.
+    `write_hash58` mirrors `itdb_hash58_write_hash`: validates `mhbd`, parses
+    the FireWire GUID with optional `0x` prefix, zeroes the same header fields
+    for the HMAC input, writes hashing scheme `1`, stores the 20-byte digest at
+    `mhbd+0x58`, and restores `db_id` plus `unk_0x32`.
+
+    Unit tests cover thumbnail byte order, rotated format detection, `mhni`
+    parse/unknown/truncated cases, SHA-1 baseline behavior, FireWire GUID
+    parsing failures, hash58 header mutation/restoration, and non-mutating
+    hash72/hashAB SHA-1 normalization.
+
+    **Parity decisions:**
+    - `ipod_image_from_mhni` returns `Ok(None)` for unknown image format IDs,
+      matching libgpod's warning-plus-NULL behavior.
+    - Format ID lookup intentionally searches cover-art formats before photo
+      formats and does not include chapter-image formats, matching
+      `image_format_from_id`.
+    - `mhni.format_id` is narrowed through `i16`, preserving libgpod's
+      `gint32` to `gint16` assignment before lookup.
+    - Hash58 is fully implemented without new dependencies.  Hash72/hashAB
+      currently expose only the shared SHA-1 normalization; hash72 still needs
+      AES/HashInfo signature generation and hashAB still depends on the
+      libgpod blob-backed `calcHashAB` behavior.

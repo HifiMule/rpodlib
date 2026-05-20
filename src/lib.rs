@@ -12,6 +12,8 @@ pub mod chapterdata;
 pub mod device;
 #[allow(unsafe_code)]
 pub mod ffi;
+pub mod hash;
+pub mod image;
 pub mod ipod_info;
 pub mod itunesdb;
 pub mod paths;
@@ -26,14 +28,21 @@ mod zlib;
 pub use chapterdata::{Chapter, ChapterData};
 pub use device::{ChecksumType, DeviceCapabilities, IpodGeneration, ShadowDbVersion};
 pub use error::{Error, ErrorKind, Result};
+pub use hash::{
+    hash58_checksum, hash72_itunesdb_sha1, hash_ab_itunesdb_sha1, hex_uuid_from_str, write_hash58,
+};
+pub use image::{
+    image_format_from_id, ipod_image_from_mhni, thumb_format_byte_order, thumb_format_is_rotated,
+    ByteOrder, IpodImageItem,
+};
 pub use ipod_info::{
     ipod_info_from_model_number, ipod_info_from_serial, ipod_info_table, model_number_from_serial,
     resolve_ipod_info, IpodInfo, IpodModel, INVALID_IPOD_INFO, UNKNOWN_IPOD_INFO,
 };
 pub use itunesdb::{
-    cp_file, time_get_mac_time, time_host_to_mac, time_mac_to_host, ItunesDb, LimitSort,
-    LimitType, Playlist, SortOrder, SplAction, SplActionType, SplField, SplFieldType, SplMatch,
-    SplPref, SplRule, SplRuleValue, SplRules, Track, MEDIA_TYPE_AUDIOBOOK, MEDIA_TYPE_PODCAST,
+    cp_file, time_get_mac_time, time_host_to_mac, time_mac_to_host, ItunesDb, LimitSort, LimitType,
+    Playlist, SortOrder, SplAction, SplActionType, SplField, SplFieldType, SplMatch, SplPref,
+    SplRule, SplRuleValue, SplRules, Track, MEDIA_TYPE_AUDIOBOOK, MEDIA_TYPE_PODCAST,
 };
 pub use paths::{
     filename_fs_to_ipod, filename_ipod_to_fs, get_artwork_dir, get_artworkdb_path, get_control_dir,

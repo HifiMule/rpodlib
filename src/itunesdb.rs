@@ -3,7 +3,8 @@
 //! Ports the read path from `gtkpod-libgpod/src/itdb_itunesdb.c`.
 //! Handles the `mhbd` → `mhsd` → `mhlt`/`mhlp` → `mhit`/`mhyp`/`mhip` chain.
 //!
-//! Out of scope: artwork thumbnails, hash58/hash72/hashAB checksum generation.
+//! Artwork thumbnail item helpers and hash primitives live in `image` and `hash`.
+//! Full ArtworkDB parse/write and hash72/hashAB device signing are still separate slices.
 
 use crate::paths::{
     filename_fs_to_ipod, filename_ipod_to_fs, get_itunes_dir, get_itunesdb_path, get_music_dir,
@@ -1397,8 +1398,8 @@ impl ItunesDb {
     /// The output is suitable for round-tripping through [`ItunesDb::parse`].
     /// Mirrors `itdb_write_file_internal` from `itdb_itunesdb.c`.
     ///
-    /// Hash72/hashAB checksums and zlib compression are NOT written; callers
-    /// that need those must layer them on top of the returned bytes.
+    /// Checksums and zlib compression are NOT written here; callers that need
+    /// hash58 can apply [`crate::hash::write_hash58`] to the returned bytes.
     pub fn serialize(&self) -> crate::Result<Vec<u8>> {
         use std::collections::HashMap;
 
@@ -2133,7 +2134,7 @@ impl ItunesDb {
         w.put_u32_le(0); // +36: track_hdr_offset — filled later by write_hths
         w.put_u32_le(0); // +40: playlist_hdr_offset — filled later by write_hphs
         w.put_zeros(20); // +44..+64: unknown (5 × u32)
-        // fix_header: write (pos − bdhs_pos) at bdhs_pos+8; bdhs_pos = 0.
+                         // fix_header: write (pos − bdhs_pos) at bdhs_pos+8; bdhs_pos = 0.
         let bdhs_size = w.pos() as u32; // = 64
         w.fill_u32_le_at(8, bdhs_size);
 
@@ -2149,7 +2150,7 @@ impl ItunesDb {
         w.put_zeros(8); // unknown (2 × u32)
         let track_offsets_pos = w.pos();
         w.put_zeros(trackcnt as usize * 4); // reserved: one u32 offset per track
-        // fix_short_header for hths.
+                                            // fix_short_header for hths.
         let hths_size = (w.pos() - hths_pos) as u32;
         w.fill_u32_le_at(hths_pos + 4, hths_size);
 
@@ -2196,7 +2197,7 @@ impl ItunesDb {
             w.put_u64_le(track.dbid);
             w.put_u32_le(track_artist[i]);
             w.put_zeros(32); // unknown (8 × u32)
-            // fix_short_header for rths.
+                             // fix_short_header for rths.
             let rths_size = (w.pos() - rths_pos) as u32;
             w.fill_u32_le_at(rths_pos + 4, rths_size);
 
@@ -2241,7 +2242,7 @@ impl ItunesDb {
         w.put_u16_le(0); // unknown
         let pl_offsets_pos = w.pos();
         w.put_zeros(playlistcnt as usize * 4); // reserved: one u32 offset per playlist
-        // fix_short_header for hphs.
+                                               // fix_short_header for hphs.
         let hphs_size = (w.pos() - hphs_pos) as u32;
         w.fill_u32_le_at(hphs_pos + 4, hphs_size);
 
@@ -2420,16 +2421,18 @@ impl ItunesDb {
         let mountpoint = self
             .mountpoint
             .as_deref()
-            .ok_or_else(|| itunes_err("ItunesDb::cp_track_to_ipod requires a mountpoint to be set"))?
+            .ok_or_else(|| {
+                itunes_err("ItunesDb::cp_track_to_ipod requires a mountpoint to be set")
+            })?
             .to_owned();
 
         if self.track_by_id(track_id).is_some_and(|t| t.transferred) {
             return Ok(());
         }
 
-        let track = self.track_by_id(track_id).ok_or_else(|| {
-            itunes_err(format!("Track ID {track_id} not found"))
-        })?;
+        let track = self
+            .track_by_id(track_id)
+            .ok_or_else(|| itunes_err(format!("Track ID {track_id} not found")))?;
         let dest = Self::cp_get_dest_filename(Some(track), &mountpoint, filename)?;
         cp_file(filename, &dest)?;
 
@@ -3555,10 +3558,7 @@ fn write_mhod_chapterdata(w: &mut Writer, cd: &ChapterData) {
     w.put_u32_be(0);
     for chapter in &cd.chapters {
         let title = chapter.chaptertitle.as_deref().unwrap_or("");
-        let utf16_be: Vec<u8> = title
-            .encode_utf16()
-            .flat_map(|c| c.to_be_bytes())
-            .collect();
+        let utf16_be: Vec<u8> = title.encode_utf16().flat_map(|c| c.to_be_bytes()).collect();
         let len = (utf16_be.len() / 2) as u32; // code unit count
         w.put_u32_be(42 + utf16_be.len() as u32); // chap total_len
         w.put_header(b"chap");
@@ -6161,14 +6161,18 @@ mod tests {
             },
             None,
         );
-        db.write_to_mountpoint().expect("write_to_mountpoint should succeed");
+        db.write_to_mountpoint()
+            .expect("write_to_mountpoint should succeed");
 
         let db_path = itunes_dir.join("iTunesDB");
         assert!(db_path.exists(), "iTunesDB should have been written");
         let parsed = ItunesDb::parse_file(&db_path).expect("should parse the written DB");
         assert_eq!(parsed.playlists.len(), 1);
         // Play Counts should have been renamed.
-        assert!(!plc.exists(), "Play Counts should have been renamed to .bak");
+        assert!(
+            !plc.exists(),
+            "Play Counts should have been renamed to .bak"
+        );
         assert!(itunes_dir.join("Play Counts.bak").exists());
     }
 
@@ -6186,11 +6190,7 @@ mod tests {
     #[test]
     fn cp_track_to_ipod_copies_and_finalizes() {
         let dir = tempdir_fixture();
-        let music_dir = dir
-            .path()
-            .join("iPod_Control")
-            .join("Music")
-            .join("F00");
+        let music_dir = dir.path().join("iPod_Control").join("Music").join("F00");
         std::fs::create_dir_all(&music_dir).unwrap();
 
         // Write a tiny source file.
@@ -6291,12 +6291,18 @@ mod tests {
         let parsed = ItunesDb::parse(&bytes).expect("parse should succeed");
 
         let t = &parsed.tracks[0];
-        let parsed_cd = t.chapterdata.as_ref().expect("chapterdata should survive round-trip");
+        let parsed_cd = t
+            .chapterdata
+            .as_ref()
+            .expect("chapterdata should survive round-trip");
         assert_eq!(parsed_cd.chapters.len(), 2);
         assert_eq!(parsed_cd.chapters[0].startpos, 1000);
         assert_eq!(parsed_cd.chapters[0].chaptertitle.as_deref(), Some("Intro"));
         assert_eq!(parsed_cd.chapters[1].startpos, 60_000);
-        assert_eq!(parsed_cd.chapters[1].chaptertitle.as_deref(), Some("Chapter 1"));
+        assert_eq!(
+            parsed_cd.chapters[1].chaptertitle.as_deref(),
+            Some("Chapter 1")
+        );
     }
 
     #[test]
@@ -6382,7 +6388,9 @@ mod tests {
     #[test]
     fn itunessd_new_format_has_bdhs_magic() {
         let db = minimal_shuffle_db();
-        let bytes = db.serialize_itunessd(false).expect("serialize should succeed");
+        let bytes = db
+            .serialize_itunessd(false)
+            .expect("serialize should succeed");
         assert_eq!(&bytes[0..4], b"bdhs", "file must start with bdhs magic");
     }
 
@@ -6420,17 +6428,23 @@ mod tests {
         // hths header: 4 magic + 4 size + 4 trackcnt + 8 unknown + 4 track[0] offset = 24 bytes.
         // hths starts at 64, so first track offset field is at 64 + 20 = 84.
         let track0_off = u32::from_le_bytes(bytes[84..88].try_into().unwrap()) as usize;
-        assert_eq!(&bytes[track0_off..track0_off + 4], b"rths", "first track must have rths magic");
+        assert_eq!(
+            &bytes[track0_off..track0_off + 4],
+            b"rths",
+            "first track must have rths magic"
+        );
         // Path starts at rths + 4 magic + 4 size + 4 start + 4 stop + 4 volume + 4 filetype = rths+24.
         let path_start = track0_off + 24;
         let path_bytes = &bytes[path_start..path_start + 22]; // ":Music:F00:track1.mp3" → "/Music/F00/track1.mp3" = 21 chars
-        // The ':' characters should have been replaced by '/'.
+                                                              // The ':' characters should have been replaced by '/'.
         assert!(
             !path_bytes.contains(&b':'),
             "iPod path colons must be replaced with slashes in rths"
         );
-        assert!(path_bytes.starts_with(b"/Music/F00/track1.mp3"),
-            "rths path must match ipod_path with colons converted to slashes");
+        assert!(
+            path_bytes.starts_with(b"/Music/F00/track1.mp3"),
+            "rths path must match ipod_path with colons converted to slashes"
+        );
     }
 
     #[test]
@@ -6443,18 +6457,26 @@ mod tests {
         // skip_when_shuffling byte is at rths + 4 + 4*5 + 256 + 4 = rths + 284.
         let skip_byte = bytes[track0_off + 284];
         // skip_when_shuffling=true → byte 0 (inverted: "don't skip" = false in iTunesSD).
-        assert_eq!(skip_byte, 0, "skip=true in Track must write 0 in iTunesSD (inverted)");
+        assert_eq!(
+            skip_byte, 0,
+            "skip=true in Track must write 0 in iTunesSD (inverted)"
+        );
 
         db.tracks[0].skip_when_shuffling = false;
         let bytes2 = db.serialize_itunessd(false).unwrap();
         let skip_byte2 = bytes2[track0_off + 284];
-        assert_eq!(skip_byte2, 1, "skip=false in Track must write 1 in iTunesSD (inverted)");
+        assert_eq!(
+            skip_byte2, 1,
+            "skip=false in Track must write 1 in iTunesSD (inverted)"
+        );
     }
 
     #[test]
     fn itunessd_2g_format_starts_with_track_count() {
         let db = minimal_shuffle_db();
-        let bytes = db.serialize_itunessd(true).expect("2G serialize should succeed");
+        let bytes = db
+            .serialize_itunessd(true)
+            .expect("2G serialize should succeed");
         // First 3 bytes = track count as 24-bit BE.
         let count = ((bytes[0] as u32) << 16) | ((bytes[1] as u32) << 8) | bytes[2] as u32;
         assert_eq!(count, 1, "2G header track count must be 1");
@@ -6477,7 +6499,11 @@ mod tests {
 
         assert!(sd_path.exists(), "iTunesSD must exist after write");
         let bytes = std::fs::read(&sd_path).unwrap();
-        assert_eq!(&bytes[0..4], b"bdhs", "written iTunesSD must start with bdhs");
+        assert_eq!(
+            &bytes[0..4],
+            b"bdhs",
+            "written iTunesSD must start with bdhs"
+        );
     }
 
     fn tempdir_fixture() -> std::sync::Arc<TempDirGuard> {
