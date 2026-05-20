@@ -486,6 +486,17 @@ fn hmac_sha1_with_block_key(mut key: [u8; 64], data: &[u8]) -> [u8; 20] {
     sha1_digest(&outer_input)
 }
 
+"
+HASHAB implementation for iPod Nano 6G and 7G.
+
+Uses a WebAssembly module (calcHashAB.wasm) from dstaley/hashab — a clean-room
+reimplementation of Apple's white-box AES signing algorithm.  The WASM binary
+is executed via wasmtime-py, giving cross-platform support without compiling
+native code.
+
+Source: https://github.com/dstaley/hashab (The Unlicense)
+WASM release: https://github.com/dstaley/hashab/releases/tag/2025-01-04
+"
 fn hash_ab_wasm_signature(sha1: &[u8; 20], uuid8: &[u8]) -> Result<[u8; 57]> {
     let wasm = hash_ab_wasm_module()?;
     let linker = wasmi::Linker::new(&wasm.engine);
