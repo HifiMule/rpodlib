@@ -18,6 +18,9 @@ pub mod hash;
 pub mod image;
 pub mod ipod_info;
 pub mod itunesdb;
+#[cfg(feature = "iphone")]
+#[allow(unsafe_code)]
+pub mod iphone;
 pub mod paths;
 pub mod photodb;
 pub mod playcounts;
@@ -32,7 +35,7 @@ mod zlib;
 pub use artwork::{Artwork, IpodThumbItem, Thumb};
 pub use artworkdb::{parse_photo_db, serialize_photo_db};
 pub use chapterdata::{Chapter, ChapterData};
-pub use device::{ChecksumType, DeviceCapabilities, IpodGeneration, ShadowDbVersion};
+pub use device::{ChecksumType, DeviceCapabilities, FlatSysInfo, IpodGeneration, ShadowDbVersion};
 pub use error::{Error, ErrorKind, Result};
 pub use hash::{
     hash58_checksum, hash72_compute_hash_for_sha1, hash72_extract, hash72_extract_hash_info,

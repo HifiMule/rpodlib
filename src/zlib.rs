@@ -1,7 +1,8 @@
-//! iTunesCDB zlib decompression.
+//! iTunesCDB zlib decompression and compression.
 //!
-//! Ports the inflate path of `itdb_zlib_check_decompress_fimp` from
-//! `gtkpod-libgpod/src/itdb_zlib.c`.  The write/compress path is out of scope.
+//! Ports both halves of `gtkpod-libgpod/src/itdb_zlib.c`:
+//! - inflate path: `itdb_zlib_check_decompress_fimp`
+//! - deflate path: `itdb_zlib_check_compress_fexp`
 //!
 //! # iTunesCDB layout
 //!
@@ -18,7 +19,7 @@
 //! Decompression produces `header[0..header_size] + inflate(payload)`.
 
 use crate::{ErrorKind, Result};
-use std::io::Read;
+use std::io::{Read, Write};
 
 /// Minimum mhbd header length required for a compressed iTunesCDB file.
 /// Offset 0xa8 (168) must exist, so the header must be at least 169 bytes.
@@ -78,6 +79,71 @@ pub(crate) fn decompress_itunesdb(data: &[u8]) -> Result<Vec<u8>> {
     out.extend_from_slice(&decompressed_payload);
     // Clear the compression flag in the output, matching the C in-place update.
     out[0xa8] = 0;
+
+    Ok(out)
+}
+
+/// Compress an iTunesCDB buffer by zlib-deflating the payload beyond the header.
+///
+/// - If the flag at offset 0xa8 is already `1`, returns a clone unchanged.
+/// - Otherwise, zlib-deflates `data[header_size..total_size]` at level 1,
+///   prepends the verbatim header, sets the flag to `1`, and updates the
+///   total_size field at offset 8 to `header_size + compressed_len`.
+///
+/// Mirrors `itdb_zlib_check_compress_fexp` from `gtkpod-libgpod/src/itdb_zlib.c`.
+pub(crate) fn compress_itunescdb(data: &[u8]) -> Result<Vec<u8>> {
+    if data.len() < MIN_CDB_HEADER {
+        return Err(crate::Error::parse(
+            ErrorKind::ItunesDb,
+            "mhbd too short for iTunesCDB header",
+        ));
+    }
+
+    let flag = data[0xa8];
+    if flag == 1 {
+        return Ok(data.to_vec());
+    }
+
+    let header_size = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+    let total_size = u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+
+    if header_size < MIN_CDB_HEADER {
+        return Err(crate::Error::parse(
+            ErrorKind::ItunesDb,
+            "iTunesCDB header_size too small",
+        ));
+    }
+    if total_size < header_size || total_size > data.len() {
+        return Err(crate::Error::parse(
+            ErrorKind::ItunesDb,
+            "iTunesCDB total_size out of range",
+        ));
+    }
+
+    let body = &data[header_size..total_size];
+    let mut encoder = flate2::write::ZlibEncoder::new(
+        Vec::with_capacity(body.len()),
+        flate2::Compression::new(1),
+    );
+    encoder.write_all(body).map_err(|e| {
+        crate::Error::parse(
+            ErrorKind::ItunesDb,
+            format!("iTunesCDB compression failed: {e}"),
+        )
+    })?;
+    let compressed = encoder.finish().map_err(|e| {
+        crate::Error::parse(
+            ErrorKind::ItunesDb,
+            format!("iTunesCDB compression failed: {e}"),
+        )
+    })?;
+
+    let mut out = Vec::with_capacity(header_size + compressed.len());
+    out.extend_from_slice(&data[..header_size]);
+    out.extend_from_slice(&compressed);
+    out[0xa8] = 1;
+    let new_total = (out.len() as u32).to_le_bytes();
+    out[8..12].copy_from_slice(&new_total);
 
     Ok(out)
 }

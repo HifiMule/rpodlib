@@ -1288,6 +1288,12 @@ pub struct ItunesDb {
     /// [`set_mountpoint`][Self::set_mountpoint] also resets the cached music
     /// directory count.
     pub mountpoint: Option<PathBuf>,
+    /// Flat key/value sysinfo store loaded from `/iPod_Control/Device/SysInfo`.
+    ///
+    /// Populated by [`parse_from_mountpoint`][Self::parse_from_mountpoint];
+    /// `None` when the database was opened without a mountpoint or the
+    /// `SysInfo` file is absent.  Mirrors `Itdb_Device::sysinfo` in libgpod.
+    pub sysinfo: Option<crate::device::FlatSysInfo>,
 }
 
 impl ItunesDb {
@@ -1317,6 +1323,7 @@ impl ItunesDb {
             playlists: Vec::new(),
             mhsd5_playlists: Vec::new(),
             mountpoint: None,
+            sysinfo: None,
         }
     }
 
@@ -1390,6 +1397,10 @@ impl ItunesDb {
         })?;
         let mut itdb = Self::parse_file(&db_path)?;
         itdb.mountpoint = Some(mountpoint.to_owned());
+        itdb.sysinfo = crate::device::FlatSysInfo::read(mountpoint);
+        if let Some(itunes_dir) = get_itunes_dir(mountpoint) {
+            let _ = crate::playcounts::merge_playcounts_from_dir(&mut itdb.tracks, itunes_dir);
+        }
         Ok(itdb)
     }
 
@@ -3344,6 +3355,45 @@ impl Track {
         self.has_artwork = 0x02; // 0x02 = "no artwork present"
     }
 
+    /// Associate artwork with this track from a local file path.
+    ///
+    /// Stats `filename` to obtain its size, then sets `artwork_size`,
+    /// `artwork_count = 1`, and `has_artwork = 0x01`.  Returns `true` on
+    /// success.  If the file cannot be stat-ed the track metadata is cleared
+    /// via [`Self::remove_thumbnails`] and `false` is returned.
+    ///
+    /// Mirrors the track-metadata side of `itdb_track_set_thumbnails()` from
+    /// `itdb_track.c`.  Pixel decoding and ArtworkDB write are out of scope.
+    pub fn set_thumbnails_from_file(&mut self, filename: &str) -> bool {
+        match std::fs::metadata(filename) {
+            Ok(m) => {
+                self.artwork_size = m.len() as u32;
+                self.artwork_count = 1;
+                self.has_artwork = 0x01;
+                true
+            }
+            Err(_) => {
+                self.remove_thumbnails();
+                false
+            }
+        }
+    }
+
+    /// Associate artwork with this track from raw image bytes.
+    ///
+    /// Sets `artwork_size` to `data.len()`, `artwork_count = 1`, and
+    /// `has_artwork = 0x01`.  Always returns `true`.
+    ///
+    /// Mirrors the track-metadata side of
+    /// `itdb_track_set_thumbnails_from_data()` from `itdb_track.c`.
+    /// Pixel decoding and ArtworkDB write are out of scope.
+    pub fn set_thumbnails_from_data(&mut self, data: &[u8]) -> bool {
+        self.artwork_size = data.len() as u32;
+        self.artwork_count = 1;
+        self.has_artwork = 0x01;
+        true
+    }
+
     /// Return this track's full filename below `mountpoint`, if it exists.
     ///
     /// Mirrors `itdb_filename_on_ipod()` in `itdb_itunesdb.c`: first try the
@@ -3900,6 +3950,7 @@ fn parse_mhbd(r: &Reader<'_>) -> Result<ItunesDb> {
         playlists,
         mhsd5_playlists,
         mountpoint: None,
+        sysinfo: None,
     })
 }
 
@@ -5093,6 +5144,50 @@ mod tests {
         assert_eq!(t.artwork_size, 0);
         assert_eq!(t.artwork_count, 0);
         assert_eq!(t.mhii_link, 0);
+        assert_eq!(t.has_artwork, 0x02);
+    }
+
+    #[test]
+    fn set_thumbnails_from_data_sets_fields() {
+        let mut t = Track::default();
+        let data = [0u8; 2048];
+        let ok = t.set_thumbnails_from_data(&data);
+        assert!(ok);
+        assert_eq!(t.artwork_size, 2048);
+        assert_eq!(t.artwork_count, 1);
+        assert_eq!(t.has_artwork, 0x01);
+        assert!(t.has_thumbnails());
+    }
+
+    #[test]
+    fn set_thumbnails_from_file_existing_file() {
+        let path = std::env::temp_dir().join(format!(
+            "rpodlib-thumb-test-{}.jpg",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"fakeimage").unwrap();
+        let mut t = Track::default();
+        let ok = t.set_thumbnails_from_file(path.to_str().unwrap());
+        assert!(ok);
+        assert_eq!(t.artwork_size, 9); // len("fakeimage")
+        assert_eq!(t.artwork_count, 1);
+        assert_eq!(t.has_artwork, 0x01);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn set_thumbnails_from_file_missing_file_calls_remove() {
+        let mut t = Track {
+            artwork_size: 999,
+            artwork_count: 3,
+            mhii_link: 5,
+            has_artwork: 0x01,
+            ..Default::default()
+        };
+        let ok = t.set_thumbnails_from_file("/does/not/exist.jpg");
+        assert!(!ok);
+        assert_eq!(t.artwork_size, 0);
+        assert_eq!(t.artwork_count, 0);
         assert_eq!(t.has_artwork, 0x02);
     }
 

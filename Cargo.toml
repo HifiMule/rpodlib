@@ -10,9 +10,14 @@ name = "rpodlib"
 path = "src/lib.rs"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+iphone = ["dep:idevice", "dep:tokio"]
+
 [dependencies]
 flate2 = "1"
 wasmi = "0.32"
+idevice = { git = "https://github.com/jkcoxson/idevice", features = ["afc", "notification_proxy", "usbmuxd"], optional = true }
+tokio = { version = "1", features = ["rt", "rt-multi-thread"], optional = true }
 
 [dev-dependencies]
 serde_json = "1"

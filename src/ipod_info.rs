@@ -102,6 +102,55 @@ impl IpodModel {
     pub fn as_libgpod_value(self) -> i32 {
         self as i32
     }
+
+    /// Human-readable model name, matching `itdb_info_get_ipod_model_name_string`.
+    pub fn name_string(self) -> &'static str {
+        match self {
+            Self::Invalid => "Invalid",
+            Self::Unknown => "Unknown",
+            Self::Color => "Color",
+            Self::ColorU2 => "Color U2",
+            Self::Regular => "Grayscale",
+            Self::RegularU2 => "Grayscale U2",
+            Self::Mini => "Mini (Silver)",
+            Self::MiniBlue => "Mini (Blue)",
+            Self::MiniPink => "Mini (Pink)",
+            Self::MiniGreen => "Mini (Green)",
+            Self::MiniGold => "Mini (Gold)",
+            Self::Shuffle => "Shuffle",
+            Self::NanoWhite => "Nano (White)",
+            Self::NanoBlack => "Nano (Black)",
+            Self::VideoWhite => "Video (White)",
+            Self::VideoBlack => "Video (Black)",
+            Self::Mobile1 => "Mobile (1)",
+            Self::VideoU2 => "Video U2",
+            Self::NanoSilver => "Nano (Silver)",
+            Self::NanoBlue => "Nano (Blue)",
+            Self::NanoGreen => "Nano (Green)",
+            Self::NanoPink => "Nano (Pink)",
+            Self::NanoRed => "Nano (Red)",
+            Self::NanoYellow => "Nano (Yellow)",
+            Self::NanoPurple => "Nano (Purple)",
+            Self::NanoOrange => "Nano (Orange)",
+            Self::Iphone1 => "iPhone (1)",
+            Self::ShuffleSilver => "Shuffle (Silver)",
+            Self::ShufflePink => "Shuffle (Pink)",
+            Self::ShuffleBlue => "Shuffle (Blue)",
+            Self::ShuffleGreen => "Shuffle (Green)",
+            Self::ShuffleOrange => "Shuffle (Orange)",
+            Self::ShufflePurple => "Shuffle (Purple)",
+            Self::ShuffleRed => "Shuffle (Red)",
+            Self::ClassicSilver => "Classic (Silver)",
+            Self::ClassicBlack => "Classic (Black)",
+            Self::TouchSilver => "Touch (Silver)",
+            Self::ShuffleBlack => "Shuffle (Black)",
+            Self::IphoneWhite => "iPhone (White)",
+            Self::IphoneBlack => "iPhone (Black)",
+            Self::ShuffleGold => "Shuffle (Gold)",
+            Self::ShuffleStainless => "Shuffle (Stainless)",
+            Self::Ipad => "iPad",
+        }
+    }
 }
 
 /// Static model information from libgpod's `Itdb_IpodInfo` table.

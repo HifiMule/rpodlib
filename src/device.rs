@@ -83,6 +83,45 @@ impl IpodGeneration {
         self as i32
     }
 
+    /// Human-readable generation name, matching `itdb_info_get_ipod_generation_string`.
+    pub fn name_string(self) -> &'static str {
+        match self {
+            Self::Unknown => "Unknown",
+            Self::First => "Regular (1st Gen.)",
+            Self::Second => "Regular (2nd Gen.)",
+            Self::Third => "Regular (3rd Gen.)",
+            Self::Fourth => "Regular (4th Gen.)",
+            Self::Photo => "Photo",
+            Self::Mobile => "Mobile Phones",
+            Self::Mini1 => "Mini (1st Gen.)",
+            Self::Mini2 => "Mini (2nd Gen.)",
+            Self::Shuffle1 => "Shuffle (1st Gen.)",
+            Self::Shuffle2 => "Shuffle (2nd Gen.)",
+            Self::Shuffle3 => "Shuffle (3rd Gen.)",
+            Self::Nano1 => "Nano (1st Gen.)",
+            Self::Nano2 => "Nano (2nd Gen.)",
+            Self::Nano3 => "Nano Video (3rd Gen.)",
+            Self::Nano4 => "Nano Video (4th Gen.)",
+            Self::Video1 => "Video (1st Gen.)",
+            Self::Video2 => "Video (2nd Gen.)",
+            Self::Classic1 => "Classic",
+            Self::Classic2 => "Classic",
+            Self::Touch1 => "Touch",
+            Self::Iphone1 => "iPhone",
+            Self::Shuffle4 => "Shuffle (4th Gen.)",
+            Self::Touch2 => "Touch (2nd Gen.)",
+            Self::Iphone2 => "iPhone 3G",
+            Self::Iphone3 => "iPhone 3GS",
+            Self::Classic3 => "Classic",
+            Self::Nano5 => "Nano with camera (5th Gen.)",
+            Self::Touch3 => "Touch (3rd Gen.)",
+            Self::Ipad1 => "iPad",
+            Self::Iphone4 => "iPhone 4",
+            Self::Touch4 => "Touch (4th Gen.)",
+            Self::Nano6 => "Nano touch (6th Gen.)",
+        }
+    }
+
     /// libgpod's generation-only SQLite fallback when `SysInfoExtended` is absent.
     pub fn supports_sqlite_without_sysinfo(self) -> bool {
         matches!(
@@ -679,11 +718,143 @@ const IPOD_CLASSIC_1_CHAPTER_IMAGE_INFO: &[ArtworkFormat] = &[
     artwork(1055, 128, 128, ThumbFormat::Rgb565Le),
 ];
 
+// ---------------------------------------------------------------------------
+// FlatSysInfo
+// ---------------------------------------------------------------------------
+
+/// Flat key/value sysinfo store loaded from `/iPod_Control/Device/SysInfo`.
+///
+/// Mirrors `Itdb_Device::sysinfo` (a `GHashTable`) from `itdb_device.c`.
+/// The file format is one `Key: Value` pair per line.  After loading the flat
+/// file, [`FlatSysInfo::read`] cross-populates `FirewireGuid` from
+/// `SysInfoExtended` when it is missing from the flat file, exactly as
+/// `itdb_device_read_sysinfo_extended` does in C.
+#[derive(Debug, Clone, Default)]
+pub struct FlatSysInfo {
+    entries: std::collections::HashMap<String, String>,
+}
+
+impl FlatSysInfo {
+    /// Parse a SysInfo file from raw bytes.
+    ///
+    /// Mirrors the body of `itdb_device_read_sysinfo` in `itdb_device.c`.
+    pub fn from_bytes(data: &[u8]) -> Self {
+        let mut entries = std::collections::HashMap::new();
+        for raw_line in data.split(|&b| b == b'\n') {
+            let line = std::str::from_utf8(raw_line)
+                .unwrap_or("")
+                .trim_end_matches('\r');
+            if let Some(colon) = line.find(':') {
+                if colon > 0 {
+                    let key = line[..colon].to_string();
+                    let value = line[colon + 1..].trim().to_string();
+                    entries.insert(key, value);
+                }
+            }
+        }
+        FlatSysInfo { entries }
+    }
+
+    /// Read the `SysInfo` file from a mountpoint and return a populated store.
+    ///
+    /// Mirrors `itdb_device_read_sysinfo` + `itdb_device_read_sysinfo_extended`
+    /// in `itdb_device.c`.  Returns `None` when the device directory or
+    /// `SysInfo` file cannot be found.  If `SysInfoExtended` is present and
+    /// `FirewireGuid` is absent from the flat file, it is populated from the
+    /// XML plist (`itdb_device_read_sysinfo_extended` cross-populate logic).
+    pub fn read(mountpoint: impl AsRef<std::path::Path>) -> Option<Self> {
+        use crate::paths::{get_device_dir, resolve_path};
+
+        let dev_dir = get_device_dir(mountpoint.as_ref())?;
+        let sysinfo_path = resolve_path(&dev_dir, ["SysInfo"])?;
+        let data = std::fs::read(sysinfo_path).ok()?;
+        let mut info = Self::from_bytes(&data);
+
+        // Cross-populate FirewireGuid from SysInfoExtended when missing.
+        if !info.entries.contains_key("FirewireGuid") {
+            if let Some(ex_path) = resolve_path(&dev_dir, ["SysInfoExtended"]) {
+                if let Ok(props) = crate::sysinfo::SysInfoProperties::from_file(&ex_path) {
+                    if let Some(fwid) = props.firewire_id() {
+                        info.entries
+                            .insert("FirewireGuid".to_string(), fwid.to_string());
+                    }
+                }
+            }
+        }
+
+        Some(info)
+    }
+
+    /// Serialize to the on-disk `SysInfo` format (`Key: Value\n` lines).
+    ///
+    /// Mirrors `write_sysinfo_entry` + `g_hash_table_foreach` in
+    /// `itdb_device_write_sysinfo` in `itdb_device.c`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = String::new();
+        for (k, v) in &self.entries {
+            out.push_str(k);
+            out.push_str(": ");
+            out.push_str(v);
+            out.push('\n');
+        }
+        out.into_bytes()
+    }
+
+    /// Write the `SysInfo` file into the device directory on the mountpoint.
+    ///
+    /// Mirrors `itdb_device_write_sysinfo` in `itdb_device.c`.
+    pub fn write(&self, mountpoint: impl AsRef<std::path::Path>) -> crate::Result<()> {
+        let dev_dir =
+            crate::paths::get_device_dir(mountpoint.as_ref()).ok_or_else(|| {
+                crate::Error::from(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "Device directory not found",
+                ))
+            })?;
+        std::fs::write(dev_dir.join("SysInfo"), self.to_bytes()).map_err(crate::Error::from)
+    }
+
+    /// Look up a field by name.
+    ///
+    /// Mirrors `itdb_device_get_sysinfo` in `itdb_device.c`.
+    pub fn get(&self, field: &str) -> Option<&str> {
+        self.entries.get(field).map(String::as_str)
+    }
+
+    /// Insert or remove a field.  Pass `None` as `value` to remove.
+    ///
+    /// Mirrors `itdb_device_set_sysinfo` in `itdb_device.c`.
+    pub fn set(&mut self, field: &str, value: Option<&str>) {
+        match value {
+            Some(v) => {
+                self.entries.insert(field.to_string(), v.to_string());
+            }
+            None => {
+                self.entries.remove(field);
+            }
+        }
+    }
+
+    /// The FireWire GUID string stored under `FirewireGuid`.
+    ///
+    /// Mirrors `itdb_device_get_uuid` in `itdb_device.c`.
+    pub fn get_uuid(&self) -> Option<&str> {
+        self.get("FirewireGuid")
+    }
+
+    /// Decode `FirewireGuid` as a 20-byte binary array.
+    ///
+    /// Mirrors `itdb_device_get_hex_uuid` in `itdb_device.c`.
+    pub fn get_hex_uuid(&self) -> Option<[u8; 20]> {
+        crate::hash::hex_uuid_from_str(self.get_uuid()?).ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         fallback_chapter_image_formats, fallback_cover_art_formats, ChecksumType,
-        DeviceCapabilities, IpodGeneration, ShadowDbVersion,
+        DeviceCapabilities, FlatSysInfo, IpodGeneration, ShadowDbVersion,
     };
     use crate::{ArtworkFormat, SysInfoProperties, ThumbFormat};
 
@@ -896,5 +1067,83 @@ mod tests {
         };
         let capabilities = DeviceCapabilities::with_sysinfo(IpodGeneration::Nano3, &sysinfo);
         assert_eq!(capabilities.checksum_type(), ChecksumType::Unknown);
+    }
+
+    // FlatSysInfo tests — mirrors itdb_device_read/write/get/set_sysinfo and
+    // itdb_device_get_uuid / itdb_device_get_hex_uuid behaviour.
+
+    #[test]
+    fn flat_sysinfo_parse_key_value_lines() {
+        let data = b"ModelNumStr: MA146LL\nBoardHwName: iPad\nFirewireGuid: 0x0011223344556677\n";
+        let info = FlatSysInfo::from_bytes(data);
+        assert_eq!(info.get("ModelNumStr"), Some("MA146LL"));
+        assert_eq!(info.get("BoardHwName"), Some("iPad"));
+        assert_eq!(info.get("FirewireGuid"), Some("0x0011223344556677"));
+    }
+
+    #[test]
+    fn flat_sysinfo_ignores_lines_without_colon() {
+        let data = b"NoColon\nKey: value\n";
+        let info = FlatSysInfo::from_bytes(data);
+        assert_eq!(info.get("NoColon"), None);
+        assert_eq!(info.get("Key"), Some("value"));
+    }
+
+    #[test]
+    fn flat_sysinfo_strips_leading_whitespace_from_value() {
+        let data = b"Key:   spaced value\n";
+        let info = FlatSysInfo::from_bytes(data);
+        assert_eq!(info.get("Key"), Some("spaced value"));
+    }
+
+    #[test]
+    fn flat_sysinfo_round_trips_via_to_bytes() {
+        let mut info = FlatSysInfo::default();
+        info.set("ModelNumStr", Some("MA146LL"));
+        let bytes = info.to_bytes();
+        let reparsed = FlatSysInfo::from_bytes(&bytes);
+        assert_eq!(reparsed.get("ModelNumStr"), Some("MA146LL"));
+    }
+
+    #[test]
+    fn flat_sysinfo_set_none_removes_field() {
+        let mut info = FlatSysInfo::from_bytes(b"Key: val\n");
+        assert_eq!(info.get("Key"), Some("val"));
+        info.set("Key", None);
+        assert_eq!(info.get("Key"), None);
+    }
+
+    #[test]
+    fn flat_sysinfo_get_uuid_returns_firewire_guid() {
+        let info = FlatSysInfo::from_bytes(b"FirewireGuid: 0x00112233445566778899aabbccddeeff00112233\n");
+        assert_eq!(
+            info.get_uuid(),
+            Some("0x00112233445566778899aabbccddeeff00112233")
+        );
+    }
+
+    #[test]
+    fn flat_sysinfo_get_hex_uuid_decodes_correctly() {
+        // 40 hex chars = 20 bytes; same test vector as hex_uuid_from_str.
+        let info = FlatSysInfo::from_bytes(
+            b"FirewireGuid: 00112233445566778899aabbccddeeff00112233\n",
+        );
+        let expected: [u8; 20] = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99,
+            0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33,
+        ];
+        assert_eq!(info.get_hex_uuid(), Some(expected));
+    }
+
+    #[test]
+    fn flat_sysinfo_get_hex_uuid_none_when_absent() {
+        let info = FlatSysInfo::default();
+        assert_eq!(info.get_hex_uuid(), None);
+    }
+
+    #[test]
+    fn flat_sysinfo_get_hex_uuid_none_on_invalid_hex() {
+        let info = FlatSysInfo::from_bytes(b"FirewireGuid: not-valid-hex\n");
+        assert_eq!(info.get_hex_uuid(), None);
     }
 }

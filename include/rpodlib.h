@@ -307,6 +307,30 @@ int32_t rpodlib_ipod_info_model(const RpodlibIpodInfo *info);
 int32_t rpodlib_ipod_info_generation(const RpodlibIpodInfo *info);
 
 /**
+ * Return the human-readable model name for an IpodModel discriminant.
+ *
+ * Mirrors itdb_info_get_ipod_model_name_string() from itdb_device.c.
+ * The returned string is heap-allocated; free with rpodlib_string_free.
+ * Returns NULL for unrecognised discriminants.
+ *
+ * @param model  IpodModel discriminant (libgpod Itdb_IpodModel value).
+ * @return       Heap-allocated name string, or NULL.
+ */
+char *rpodlib_ipod_info_model_name_string(int32_t model);
+
+/**
+ * Return the human-readable generation name for an IpodGeneration discriminant.
+ *
+ * Mirrors itdb_info_get_ipod_generation_string() from itdb_device.c.
+ * The returned string is heap-allocated; free with rpodlib_string_free.
+ * Returns NULL for unrecognised discriminants.
+ *
+ * @param generation  IpodGeneration discriminant (libgpod Itdb_IpodGeneration value).
+ * @return            Heap-allocated name string, or NULL.
+ */
+char *rpodlib_ipod_info_generation_name_string(int32_t generation);
+
+/**
  * Return the number of Fnn music subdirectories for this model.
  *
  * @param info  Handle from a lookup function, or NULL.
@@ -533,6 +557,30 @@ int32_t rpodlib_hash72_itunesdb_sha1(const uint8_t *data,
                                      uint8_t *out_digest20);
 
 /**
+ * Extract and persist the hash72 signing key from an iTunesDB buffer.
+ * uuid20 must point to exactly 20 bytes of binary UUID.
+ * hash_info_path is the path where the HashInfo file will be written.
+ * Returns 1 on success, 0 on invalid input or I/O failure.
+ */
+int32_t rpodlib_hash72_extract_hash_info(const uint8_t *data,
+                                         size_t len,
+                                         const uint8_t *uuid20,
+                                         const char *hash_info_path);
+
+/**
+ * Compute and write a hash72 signature into an iTunesDB buffer.
+ * uuid20 must point to exactly 20 bytes of binary UUID.
+ * hash_info_path is the path to the HashInfo file.
+ * out_sig46 may be NULL; when non-NULL it receives the 46-byte signature.
+ * Returns 1 on success, 0 on invalid input or I/O failure.
+ */
+int32_t rpodlib_hash72_write_hash(uint8_t *data,
+                                  size_t len,
+                                  const uint8_t *uuid20,
+                                  const char *hash_info_path,
+                                  uint8_t *out_sig46);
+
+/**
  * Compute the normalized iTunesDB SHA-1 input used by hashAB signatures.
  * out_digest20 must point to 20 writable bytes. Returns 1 on success, 0 on
  * invalid input.
@@ -635,6 +683,9 @@ char *rpodlib_get_itunes_dir(const char *mountpoint);
 /** Return the Music subdirectory under the control directory. */
 char *rpodlib_get_music_dir(const char *mountpoint);
 
+/** Return the Device subdirectory under the control directory. Mirrors itdb_get_device_dir(). */
+char *rpodlib_get_device_dir(const char *mountpoint);
+
 /** Return the Artwork subdirectory under the control directory. */
 char *rpodlib_get_artwork_dir(const char *mountpoint);
 
@@ -697,6 +748,26 @@ uint32_t rpodlib_musicdirs_number_by_mountpoint(const char *mountpoint);
  *                    The caller is responsible for any host-timezone fallback.
  */
 int32_t rpodlib_read_prefs_timezone(const char *prefs_path);
+
+/* -------------------------------------------------------------------------
+ * iTunesCDB compression
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Compress an uncompressed iTunesCDB buffer using zlib deflate (level 1).
+ *
+ * If the compression flag at offset 0xa8 is already set the input is returned
+ * unchanged.  On success writes the compressed length to *out_len and returns
+ * a heap buffer.  Free the returned buffer with rpodlib_photodb_bytes_free.
+ *
+ * Mirrors itdb_zlib_check_compress_fexp() from itdb_zlib.c.
+ *
+ * @param data     Pointer to uncompressed iTunesCDB bytes.
+ * @param len      Number of bytes in data.
+ * @param out_len  Written with the byte count of the returned buffer.
+ * @return         Heap buffer, or NULL on error or NULL input.
+ */
+uint8_t *rpodlib_compress_itunescdb(const uint8_t *data, size_t len, size_t *out_len);
 
 /* -------------------------------------------------------------------------
  * iTunesDB lifecycle
@@ -977,6 +1048,15 @@ const RpodlibPlaylist *rpodlib_itunesdb_playlist_by_name(
     const char *name);
 
 /**
+ * Return a borrowed pointer to the playlist at position num (0-based), or
+ * NULL if num is out of range or db is NULL.
+ *
+ * Mirrors itdb_playlist_by_nr.  Do NOT free the returned pointer.
+ */
+const RpodlibPlaylist *rpodlib_itunesdb_playlist_by_nr(const RpodlibItunesDb *db,
+                                                        uint32_t num);
+
+/**
  * Return the master playlist (index 0 and marked master), or NULL.
  *
  * Mirrors itdb_playlist_mpl.  Do NOT free the returned pointer.
@@ -1005,6 +1085,31 @@ size_t rpodlib_itunesdb_track_playlist_count(const RpodlibItunesDb *db, uint32_t
 int rpodlib_itunesdb_playlist_is_audiobooks(
     const RpodlibItunesDb *db,
     const RpodlibPlaylist *playlist);
+
+/**
+ * Move the playlist with playlist_id to position pos.
+ *
+ * Pass a negative pos to move to the end of the list.
+ * Returns 1 on success, 0 when no playlist with that ID exists or db is NULL.
+ * Mirrors itdb_playlist_move() from itdb_playlist.c.
+ */
+int rpodlib_itunesdb_playlist_move(RpodlibItunesDb *db, uint64_t playlist_id, int32_t pos);
+
+/**
+ * Mark the playlist with playlist_id as the master playlist.
+ *
+ * Returns 1 on success, 0 when no playlist with that ID exists or db is NULL.
+ * Mirrors itdb_playlist_set_mpl() from itdb_playlist.c.
+ */
+int rpodlib_itunesdb_playlist_set_mpl(RpodlibItunesDb *db, uint64_t playlist_id);
+
+/**
+ * Mark the playlist with playlist_id as the Podcasts special playlist.
+ *
+ * Returns 1 on success, 0 when no playlist with that ID exists or db is NULL.
+ * Mirrors itdb_playlist_set_podcasts() from itdb_playlist.c.
+ */
+int rpodlib_itunesdb_playlist_set_podcasts(RpodlibItunesDb *db, uint64_t playlist_id);
 
 /**
  * Set the master-playlist flag on the playlist with id.
@@ -2122,6 +2227,32 @@ int rpodlib_track_has_thumbnails(const RpodlibTrack *track);
 int rpodlib_itunesdb_track_remove_thumbnails(RpodlibItunesDb *db,
                                               uint32_t track_id);
 
+/**
+ * Associate artwork with track_id from a local file.  Stats filename for the
+ * artwork_size; sets artwork_count = 1 and has_artwork = 0x01.
+ * Returns 1 on success, 0 on NULL db, unknown track, NULL filename, or
+ * missing file.
+ *
+ * Mirrors the track-metadata side of itdb_track_set_thumbnails().
+ * Pixel decoding and ArtworkDB write are out of scope.
+ */
+int rpodlib_itunesdb_track_set_thumbnails_from_file(RpodlibItunesDb *db,
+                                                     uint32_t track_id,
+                                                     const char *filename);
+
+/**
+ * Associate artwork with track_id from raw image bytes.
+ * Sets artwork_size = len, artwork_count = 1, has_artwork = 0x01.
+ * Returns 1 on success, 0 on NULL db, unknown track, or NULL data.
+ *
+ * Mirrors the track-metadata side of itdb_track_set_thumbnails_from_data().
+ * Pixel decoding and ArtworkDB write are out of scope.
+ */
+int rpodlib_itunesdb_track_set_thumbnails_from_data(RpodlibItunesDb *db,
+                                                     uint32_t track_id,
+                                                     const uint8_t *data,
+                                                     size_t len);
+
 /* -------------------------------------------------------------------------
  * PhotoDB model and binary parse/serialize
  * (mirrors itdb_photoalbum.c, db-artwork-parser.c, db-artwork-writer.c)
@@ -2271,6 +2402,59 @@ size_t rpodlib_photoalbum_member_count(const RpodlibPhotoAlbum *album);
  */
 const RpodlibArtwork *rpodlib_photoalbum_member_at(const RpodlibPhotoAlbum *album,
                                                      size_t idx);
+
+/* -------------------------------------------------------------------------
+ * PhotoAlbum owned-handle lifecycle (two-step create + add pattern)
+ * (mirrors itdb_photodb_photoalbum_new / _add / _unlink / _free)
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Opaque owned handle for a standalone PhotoAlbum not yet attached to a
+ * RpodlibPhotoDb.
+ *
+ * Created by rpodlib_photodb_photoalbum_new; consumed by
+ * rpodlib_photodb_album_add or freed by rpodlib_photodb_photoalbum_free.
+ */
+typedef struct RpodlibOwnedPhotoAlbum RpodlibOwnedPhotoAlbum;
+
+/**
+ * Create a standalone album named name with album_type = 2 (normal).
+ * Returns NULL on NULL or invalid name.
+ * Free with rpodlib_photodb_photoalbum_free or transfer ownership via
+ * rpodlib_photodb_album_add.
+ *
+ * Mirrors itdb_photodb_photoalbum_new().
+ */
+RpodlibOwnedPhotoAlbum *rpodlib_photodb_photoalbum_new(const char *name);
+
+/**
+ * Free a standalone RpodlibOwnedPhotoAlbum handle.  NULL is a no-op.
+ *
+ * Mirrors itdb_photodb_photoalbum_free().
+ */
+void rpodlib_photodb_photoalbum_free(RpodlibOwnedPhotoAlbum *album);
+
+/**
+ * Add album to db at position pos (0-based).  Pass pos = -1 to append.
+ * Ownership of album is transferred; do not use or free it afterwards.
+ * Returns the resulting album index on success, SIZE_MAX on NULL input.
+ *
+ * Mirrors itdb_photodb_photoalbum_add().
+ */
+size_t rpodlib_photodb_album_add(RpodlibPhotoDb *db,
+                                  RpodlibOwnedPhotoAlbum *album,
+                                  int pos);
+
+/**
+ * Remove the album at index album_idx from db without freeing it.
+ * Returns an owned RpodlibOwnedPhotoAlbum handle the caller must later free
+ * with rpodlib_photodb_photoalbum_free, or NULL on error.
+ * All borrowed RpodlibPhotoAlbum pointers derived from db are invalidated.
+ *
+ * Mirrors itdb_photodb_photoalbum_unlink().
+ */
+RpodlibOwnedPhotoAlbum *rpodlib_photodb_album_unlink(RpodlibPhotoDb *db,
+                                                       size_t album_idx);
 
 #ifdef __cplusplus
 }

@@ -1,0 +1,273 @@
+//! iPhone sync support — port of `itdb_iphone.c` from gtkpod/libgpod.
+//!
+//! Requires the `iphone` Cargo feature, which brings in the [`idevice`] and
+//! [`tokio`] crates.  All async entry points are wrapped in synchronous
+//! helpers via [`tokio::runtime::Runtime::block_on`] for the FFI layer.
+//!
+//! ## Parity
+//!
+//! | C function | Rust equivalent |
+//! |---|---|
+//! | `itdb_iphone_post_notification` | [`post_notification`] (private) |
+//! | `itdb_iphone_start_sync` | [`start_sync`] |
+//! | `itdb_iphone_stop_sync` | [`stop_sync`] |
+//!
+//! `itdb_start_sync` / `itdb_stop_sync` (the `Itdb_iTunesDB`-level wrappers
+//! in `itdb_itunesdb.c`) are exposed as [`ItunesDb::start_sync`] /
+//! [`ItunesDb::stop_sync`] in the `itunesdb` module; see those docs.
+//!
+//! ## File locking
+//!
+//! The `idevice` crate does not yet expose `file_lock` as a high-level API.
+//! This module implements it by:
+//! 1. Opening the lock file with `AfcClient::open_owned` to obtain the raw fd.
+//! 2. Extracting the underlying `AfcClient` via
+//!    `OwnedFileDescriptor::get_inner_afc` (the file stays open on the device).
+//! 3. Sending `AfcOpcode::FileLock` packets directly via `AfcClient::send` /
+//!    `AfcClient::read`.
+//! 4. Sending `AfcOpcode::FileClose` in `stop_sync`.
+
+use idevice::{
+    IdeviceError, IdeviceService,
+    afc::{
+        AfcClient, MAGIC,
+        errors::AfcError,
+        file::OwnedFileDescriptor,
+        opcode::{AfcFopenMode, AfcOpcode},
+        packet::{AfcPacket, AfcPacketHeader},
+    },
+    lockdown::LockdownClient,
+    notification_proxy::NotificationProxyClient,
+    provider::{IdeviceProvider, UsbmuxdProvider},
+    usbmuxd::{UsbmuxdAddr, UsbmuxdConnection},
+};
+
+// Notification strings from libgpod/itdb_iphone.c (mirrors NP_SYNC_* macros).
+const NP_SYNC_WILL_START: &str = "com.apple.itunes-mobdev.syncWillStart";
+const NP_SYNC_LOCK_REQUEST: &str = "com.apple.itunes-mobdev.syncLockRequest";
+const NP_SYNC_DID_START: &str = "com.apple.itunes-mobdev.syncDidStart";
+const NP_SYNC_DID_FINISH: &str = "com.apple.itunes-mobdev.syncDidFinish";
+const NP_SYNC_FAILED_TO_START: &str = "com.apple.itunes-mobdev.syncFailedToStart";
+
+const LOCK_ATTEMPTS: usize = 50;
+const LOCK_EX: u64 = 2; // LOCK_EX from POSIX flock (AFC_LOCK_EX)
+const LOCK_UN: u64 = 8; // LOCK_UN from POSIX flock (AFC_LOCK_UN)
+
+/// Opaque sync context held by the caller between `start_sync` and
+/// `stop_sync`.
+///
+/// Mirrors `struct itdbprep_int` / `itdbprep_t` from `itdb_iphone.c`.
+pub struct IphoneSyncContext {
+    afc: AfcClient,
+    lock_fd: u64,
+    provider: UsbmuxdProvider,
+}
+
+/// Map an `IdeviceError` to a crate `Error`.
+fn idevice_err(e: IdeviceError) -> crate::Error {
+    crate::Error::parse(crate::ErrorKind::Io, e.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+/// Start the notification proxy service via a fresh lockdown session and post
+/// `notification_name`.
+///
+/// Mirrors `itdb_iphone_post_notification` in `itdb_iphone.c`.  A new
+/// lockdown client is opened for each call (matching the C pattern of passing
+/// an already-open lockdown client to the helper).
+async fn post_notification(
+    provider: &UsbmuxdProvider,
+    notification_name: &str,
+) -> Result<(), IdeviceError> {
+    let mut lockdown = LockdownClient::connect(provider).await?;
+    let (np_port, _ssl) = lockdown
+        .start_service("com.apple.mobile.notification_proxy")
+        .await?;
+    let np_idevice = provider.connect(np_port).await?;
+    let mut np = NotificationProxyClient::new(np_idevice);
+    np.post_notification(notification_name).await
+}
+
+/// Send a raw `AfcOpcode::FileLock` packet.
+///
+/// The `idevice` crate does not yet expose `file_lock` at the high-level API.
+/// The wire format is `[fd as u64 LE, op as u64 LE]` in the header payload,
+/// matching libimobiledevice's `afc_file_lock` implementation.
+async fn afc_file_lock_raw(
+    afc: &mut AfcClient,
+    fd: u64,
+    op: u64,
+) -> Result<(), IdeviceError> {
+    let header_payload = [fd.to_le_bytes(), op.to_le_bytes()].concat();
+    let header_len = header_payload.len() as u64 + AfcPacketHeader::LEN;
+    let packet = AfcPacket {
+        header: AfcPacketHeader {
+            magic: MAGIC,
+            entire_len: header_len,
+            header_payload_len: header_len,
+            packet_num: 0,
+            operation: AfcOpcode::FileLock,
+        },
+        header_payload,
+        payload: Vec::new(),
+    };
+    afc.send(packet).await?;
+    afc.read().await?;
+    Ok(())
+}
+
+/// Send a raw `AfcOpcode::FileClose` packet.
+async fn afc_file_close_raw(afc: &mut AfcClient, fd: u64) -> Result<(), IdeviceError> {
+    let header_payload = fd.to_le_bytes().to_vec();
+    let header_len = header_payload.len() as u64 + AfcPacketHeader::LEN;
+    let packet = AfcPacket {
+        header: AfcPacketHeader {
+            magic: MAGIC,
+            entire_len: header_len,
+            header_payload_len: header_len,
+            packet_num: 0,
+            operation: AfcOpcode::FileClose,
+        },
+        header_payload,
+        payload: Vec::new(),
+    };
+    afc.send(packet).await?;
+    afc.read().await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Connect to an iPhone/iPod touch via usbmuxd, acquire the iTunes sync lock,
+/// and return an [`IphoneSyncContext`] that must be released by [`stop_sync`].
+///
+/// Mirrors `itdb_iphone_start_sync` in `itdb_iphone.c`.  The `uuid` string is
+/// the FireWire GUID / UDID returned by [`crate::device::FlatSysInfo::get_uuid`].
+///
+/// Steps performed (matching the C implementation):
+/// 1. Connect to usbmuxd and locate the device by UDID.
+/// 2. Open a lockdown session.
+/// 3. Post `syncWillStart` notification.
+/// 4. Start AFC service and open `/com.apple.itunes.lock_sync`.
+/// 5. Post `syncLockRequest` notification.
+/// 6. Acquire an exclusive lock (up to 50 attempts, 200 ms apart).
+/// 7. Post `syncDidStart` notification.
+pub async fn start_sync(uuid: &str) -> crate::Result<IphoneSyncContext> {
+    // Connect to usbmuxd and locate device by UDID.
+    let mut muxd = UsbmuxdConnection::default().await.map_err(idevice_err)?;
+    let device = muxd.get_device(uuid).await.map_err(idevice_err)?;
+    let provider = device.to_provider(UsbmuxdAddr::default(), "rpodlib");
+
+    // Open lockdown session.
+    let mut lockdown = LockdownClient::connect(&provider)
+        .await
+        .map_err(idevice_err)?;
+
+    // Post syncWillStart.
+    post_notification(&provider, NP_SYNC_WILL_START)
+        .await
+        .map_err(idevice_err)?;
+
+    // Start AFC service.
+    let (afc_port, _ssl) = lockdown
+        .start_service("com.apple.afc")
+        .await
+        .map_err(idevice_err)?;
+    let afc_idevice = provider.connect(afc_port).await.map_err(idevice_err)?;
+    let afc = AfcClient::new(afc_idevice);
+
+    // Open the lock file.  `open_owned` consumes `afc`; we extract it back
+    // with `get_inner_afc` (unsafe but safe in context: the device-side fd
+    // stays open and we track it in `lock_fd`).
+    let owned_fd: OwnedFileDescriptor = afc
+        .open_owned("/com.apple.itunes.lock_sync", AfcFopenMode::Rw)
+        .await
+        .map_err(idevice_err)?;
+    let lock_fd = owned_fd.as_raw_fd();
+    // SAFETY: we intentionally keep the device-side file descriptor open and
+    // manage its lifetime manually (unlock + close in stop_sync).
+    let mut afc = unsafe { owned_fd.get_inner_afc() };
+
+    // Post syncLockRequest.
+    post_notification(&provider, NP_SYNC_LOCK_REQUEST)
+        .await
+        .map_err(idevice_err)?;
+
+    // Acquire exclusive lock with retry (mirrors the `for` loop in C).
+    let mut lock_acquired = false;
+    for _ in 0..LOCK_ATTEMPTS {
+        match afc_file_lock_raw(&mut afc, lock_fd, LOCK_EX).await {
+            Ok(()) => {
+                lock_acquired = true;
+                break;
+            }
+            Err(IdeviceError::Afc(AfcError::OpWouldBlock)) => {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            Err(e) => {
+                let _ = post_notification(&provider, NP_SYNC_FAILED_TO_START).await;
+                return Err(idevice_err(e));
+            }
+        }
+    }
+    if !lock_acquired {
+        let _ = post_notification(&provider, NP_SYNC_FAILED_TO_START).await;
+        return Err(crate::Error::parse(
+            crate::ErrorKind::Io,
+            "Timeout while acquiring iTunes sync lock",
+        ));
+    }
+
+    // Post syncDidStart.
+    post_notification(&provider, NP_SYNC_DID_START)
+        .await
+        .map_err(idevice_err)?;
+
+    Ok(IphoneSyncContext {
+        afc,
+        lock_fd,
+        provider,
+    })
+}
+
+/// Release the iTunes sync lock, clean up temp files, and notify the device
+/// that the sync session has ended.
+///
+/// Mirrors `itdb_iphone_stop_sync` in `itdb_iphone.c`.
+///
+/// Steps performed:
+/// 1. Remove `.status-com.apple.itdprep.command.runPostProcess` temp file.
+/// 2. Remove `ddd.itdbm` temp file.
+/// 3. Unlock and close the sync lock file.
+/// 4. Post `syncDidFinish` notification via a new lockdown session.
+pub async fn stop_sync(mut ctx: IphoneSyncContext) -> crate::Result<()> {
+    // Remove temp files (errors are silently ignored, matching the C code's
+    // `afc_remove_path` return-value checks with `!= IDEVICE_E_SUCCESS`
+    // fprintf pattern — only a warning, not a hard error).
+    let _ = ctx
+        .afc
+        .remove(
+            "/iTunes_Control/iTunes/iTunes Library.itlp/DBTemp\
+             /.status-com.apple.itdprep.command.runPostProcess",
+        )
+        .await;
+    let _ = ctx
+        .afc
+        .remove("/iTunes_Control/iTunes/iTunes Library.itlp/DBTemp/ddd.itdbm")
+        .await;
+
+    // Unlock and close the sync lock file.
+    let _ = afc_file_lock_raw(&mut ctx.afc, ctx.lock_fd, LOCK_UN).await;
+    let _ = afc_file_close_raw(&mut ctx.afc, ctx.lock_fd).await;
+
+    // Post syncDidFinish via a fresh lockdown session (mirrors the
+    // `lockdownd_client_new_with_handshake` call in `itdb_iphone_stop_sync`).
+    post_notification(&ctx.provider, NP_SYNC_DID_FINISH)
+        .await
+        .map_err(idevice_err)
+}

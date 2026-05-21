@@ -19,13 +19,20 @@ migration scope now includes:
 - device path discovery under mounted iPod filesystems
 - iTunesDB binary read/write, playlist/track helpers, copy/finalize flows,
   shuffle database writing, play-count merging, and chapter data
+- flat `SysInfo` key/value store (`/iPod_Control/Device/SysInfo`) — `FlatSysInfo`
+- iPhone/iPod touch sync session management (`iphone` feature, `src/iphone.rs`)
+  using `jkcoxson/idevice` as the libimobiledevice replacement
 - C ABI wrappers for the migrated Rust surface
 
 Remaining out of scope:
 
 - thumbnail pixel packing/decoding (`db-artwork-*.c` ithmb writer path)
 - SQLite database generation
-- device I/O, callouts, and libimobiledevice integration
+- `itdb_init_ipod` (create blank iPod database + directory structure)
+- `ItunesDb::start_sync` / `ItunesDb::stop_sync` thin wrappers with nesting
+  (the underlying `iphone::start_sync` / `iphone::stop_sync` are ported; the
+  `ItunesDb`-level wrappers with `is_iphone_family` check and nest-level
+  tracking still need to be added)
 - complete libgpod C ABI parity beyond the explicitly migrated wrappers
 
 ## Source Map
@@ -80,6 +87,9 @@ Remaining out of scope:
 | `gtkpod-libgpod/src/itdb_itunesdb.c` `itdb_write` (mountpoint write entry point) | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb_itunesdb.c` `itdb_cp_track_to_ipod` | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb_itunesdb.c` `itdb_chapterdata_build_chapter_blob_internal` | `src/itunesdb.rs` |
+| `gtkpod-libgpod/src/itdb_playlist.c` `itdb_playlist_by_nr` | `src/itunesdb.rs`, `src/ffi.rs` |
+| `gtkpod-libgpod/src/itdb_track.c` `itdb_track_set_thumbnails` (track-metadata side) | `src/itunesdb.rs`, `src/ffi.rs` |
+| `gtkpod-libgpod/src/itdb_track.c` `itdb_track_set_thumbnails_from_data` (track-metadata side) | `src/itunesdb.rs`, `src/ffi.rs` |
 | `gtkpod-libgpod/src/itdb_photoalbum.c` `itdb_photodb_new`, `itdb_photodb_create`, `itdb_photodb_free`, `itdb_get_max_photo_id`, `itdb_photodb_photoalbum_new`, `itdb_photodb_photoalbum_free`, `itdb_photodb_photoalbum_create`, `itdb_photodb_photoalbum_add`, `itdb_photodb_photoalbum_remove`, `itdb_photodb_photoalbum_unlink`, `itdb_photodb_photoalbum_add_photo`, `itdb_photodb_photoalbum_by_name`, `itdb_photodb_remove_photo` | `src/photodb.rs` |
 | `gtkpod-libgpod/src/db-artwork-parser.c` PhotoDB parse path | `src/artworkdb.rs` |
 | `gtkpod-libgpod/src/db-artwork-writer.c` PhotoDB write path | `src/artworkdb.rs` |
@@ -1447,3 +1457,252 @@ thumb lifecycle and artwork set-thumb functions to `include/rpodlib.h`.
 - 16 new unit tests: 3 in `tests_track_thumbnail`, 13 in `tests_photodb_ffi`, covering
   lifecycle, parse/serialize round-trip, album create/lookup/remove, photo member access,
   remove_photo with NULL-album sentinel, and NULL-input guards for all functions.
+
+## Slice 53: rpodlib_get_device_dir FFI and missing hash72 header declarations
+
+Closes three API surface gaps found during a header/ffi.rs parity audit:
+
+**New FFI function (1):**
+- `rpodlib_get_device_dir` — mirrors `itdb_get_device_dir()` from `itdb.h`.
+  `get_device_dir()` was already implemented in `src/paths.rs` (returns the
+  `iPod_Control/Device` subdirectory) but had no `#[no_mangle]` wrapper and no
+  declaration in `include/rpodlib.h`.
+
+**New header declarations (2):**
+- `rpodlib_hash72_extract_hash_info` — the corresponding `unsafe extern "C"` function
+  was present in `src/ffi.rs` since the hash72 signing slice but was never added to
+  `include/rpodlib.h`.
+- `rpodlib_hash72_write_hash` — same as above.
+
+**Parity decisions:**
+- `rpodlib_get_device_dir` follows the identical pattern of all other
+  `rpodlib_get_*_dir` wrappers: `cstr_to_str` on the mountpoint, delegate to the
+  pure-Rust `paths::get_device_dir`, return a heap-allocated NUL-terminated string
+  freed by `rpodlib_string_free`.  NULL input returns NULL.
+- The two hash72 declarations were already implemented and tested; this slice adds
+  only the missing C-visible prototypes to close the header gap.
+- 1 new unit test: `get_device_dir_null_returns_null` (NULL-input guard, matching the
+  pattern of every other path FFI function).
+
+## Slice 54: iTunesCDB compress path, model/generation name strings, playlist mutation FFI
+
+Expanded scope to cover four previously out-of-scope or undeclared areas:
+
+**New Rust logic:**
+- `src/zlib.rs`: `compress_itunescdb()` — zlib-deflates the payload portion of an
+  iTunesCDB buffer at level 1, updates the `total_size` field at offset 0x08, and sets
+  the compression flag at offset 0xa8.  Mirrors `itdb_zlib_check_compress_fexp()` from
+  `itdb_zlib.c`.
+- `src/ipod_info.rs`: `IpodModel::name_string()` — maps all 43 `IpodModel` variants to
+  their libgpod `ipod_model_name_table[]` strings (e.g. `Regular => "Grayscale"`).
+  Mirrors `itdb_info_get_ipod_model_name_string()` from `itdb_device.c`.
+- `src/device.rs`: `IpodGeneration::name_string()` — maps all 33 `IpodGeneration`
+  variants to their libgpod `ipod_generation_name_table[]` strings.  Mirrors
+  `itdb_info_get_ipod_generation_string()` from `itdb_device.c`.
+
+**New FFI functions (6):**
+- `rpodlib_compress_itunescdb` — wraps `compress_itunescdb()`; returns a heap-allocated
+  byte buffer freed with `rpodlib_photodb_bytes_free`.
+- `rpodlib_ipod_info_model_name_string` — returns heap-allocated name string for an
+  `IpodModel` discriminant; freed with `rpodlib_string_free`.
+- `rpodlib_ipod_info_generation_name_string` — same for `IpodGeneration`.
+- `rpodlib_itunesdb_playlist_move` — moves a playlist by ID to position `pos` (negative
+  = end); thin wrapper over `ItunesDb::move_playlist`.
+- `rpodlib_itunesdb_playlist_set_mpl` — marks a playlist as MPL by ID.
+- `rpodlib_itunesdb_playlist_set_podcasts` — marks a playlist as Podcasts by ID.
+
+**Parity decisions:**
+- `compress_itunescdb` uses `flate2::Compression::new(1)` matching C's `compress2(..., 1)`.
+  If the compression flag is already `1` the input is returned unchanged, mirroring the
+  C early-return on `data[0xa8] == 1`.
+- `IpodModel::Regular` maps to `"Grayscale"` (not "Regular") because that is the string
+  in libgpod's `ipod_model_name_table[]` at index 1.  All 43 entries verified against
+  `gtkpod-libgpod/src/itdb_device.c` lines 356–402.
+- `IpodGeneration::Classic1/2/3` all map to `"Classic"`, matching the C table where
+  three generation entries share the same display name.
+- `rpodlib_itunesdb_playlist_move` accepts `i32` with negative meaning "move to end",
+  unlike the existing `rpodlib_itunesdb_move_playlist` which uses `usize` with `SIZE_MAX`
+  as sentinel.  The new signature is more ergonomic from C and avoids ambiguity.
+- `rpodlib_compress_itunescdb` returns a heap buffer via `Box::into_raw(boxed_slice) as
+  *mut u8`, matching the pattern of `rpodlib_serialize_photo_db`; freed with
+  `rpodlib_photodb_bytes_free(ptr, len)`.
+- 7 new unit tests: `model_name_string_known_value`, `model_name_string_invalid_discriminant_returns_null`,
+  `generation_name_string_known_value`, `generation_name_string_invalid_discriminant_returns_null`,
+  `compress_itunescdb_null_returns_null`, `playlist_move_changes_position`,
+  `playlist_set_mpl_and_set_podcasts`.
+- 456 tests passing after this slice.
+
+## Slice 55: Final API surface audit — playlist_by_nr, track thumbnails, photoalbum owned lifecycle, clippy cleanup
+
+Closes the last gap between the migrated C source functions and the FFI surface; also
+restores clippy-clean status by adding missing `# Safety` sections to 21 pre-existing
+PhotoDB/track-thumbnail FFI functions that were flagged by `clippy::missing_safety_doc`.
+
+**New Rust methods (`src/itunesdb.rs`):**
+- `Track::set_thumbnails_from_file(filename: &str) -> bool` — stats the file for
+  `artwork_size`; sets `artwork_count = 1`, `has_artwork = 0x01`.  Returns `false`
+  and calls `remove_thumbnails()` when the file cannot be stat-ed.  Mirrors the
+  track-metadata side of `itdb_track_set_thumbnails()`.
+- `Track::set_thumbnails_from_data(data: &[u8]) -> bool` — sets `artwork_size =
+  data.len()`, `artwork_count = 1`, `has_artwork = 0x01`.  Always returns `true`.
+  Mirrors `itdb_track_set_thumbnails_from_data()`.
+
+**New FFI functions (`src/ffi.rs`, `include/rpodlib.h`):**
+- `rpodlib_itunesdb_playlist_by_nr` — returns the playlist at position `num`
+  (0-based); mirrors `itdb_playlist_by_nr()`.
+- `rpodlib_itunesdb_track_set_thumbnails_from_file` — FFI wrapper for
+  `Track::set_thumbnails_from_file`; mirrors `itdb_track_set_thumbnails()`.
+- `rpodlib_itunesdb_track_set_thumbnails_from_data` — FFI wrapper for
+  `Track::set_thumbnails_from_data`; mirrors `itdb_track_set_thumbnails_from_data()`.
+- `rpodlib_photodb_photoalbum_new` — creates a standalone `PhotoAlbum`; mirrors
+  `itdb_photodb_photoalbum_new()`.
+- `rpodlib_photodb_photoalbum_free` — frees a standalone album; mirrors
+  `itdb_photodb_photoalbum_free()`.
+- `rpodlib_photodb_album_add` — transfers ownership of a standalone album into a
+  PhotoDB at position `pos`; mirrors `itdb_photodb_photoalbum_add()`.
+- `rpodlib_photodb_album_unlink` — removes the album at `album_idx` from a PhotoDB
+  without freeing it, returning an owned handle; mirrors
+  `itdb_photodb_photoalbum_unlink()`.
+
+**New type (`src/ffi.rs`, `include/rpodlib.h`):**
+- `RpodlibOwnedPhotoAlbum` — opaque owned handle for a standalone PhotoAlbum,
+  analogous to `RpodlibOwnedPlaylist` and `RpodlibOwnedTrack`.
+
+**Parity decisions:**
+- `set_thumbnails_from_file` sets `track.artwork_size = file_size` (from `stat`),
+  matching the C `artwork->artwork_size = statbuf.st_size; track->artwork_size =
+  track->artwork->artwork_size` sequence.  The subsequent `artwork->artwork_size +=
+  artwork_count` in the C code is an `Artwork`-object-local side effect; since
+  `Track` in Rust does not carry an `Artwork` field, this step is intentionally
+  omitted — only the track-level binary fields that get written to iTunesDB are
+  updated.
+- Pixel decoding and ArtworkDB write remain out of scope; the functions set the
+  metadata fields only, which is what iTunesDB serialization reads.
+- `rpodlib_photodb_photoalbum_new` sets `album_type = 2` (normal album), matching
+  the C `album->album_type = 2` assignment in `itdb_photodb_photoalbum_new`.
+- `rpodlib_photodb_album_add` returns the resulting album index on success and
+  `SIZE_MAX` on NULL input, analogous to `rpodlib_photodb_create_album`.
+- 21 pre-existing `unsafe extern "C"` functions in the PhotoDB and track-thumbnail
+  sections were missing `# Safety` doc sections; all 21 are fixed in this slice.
+  Also fixes the `from_raw_parts_mut` implicit-cast warning in
+  `rpodlib_photodb_bytes_free` and removes unnecessary parentheses in
+  `rpodlib_photoalbum_member_at`.
+- 10 new unit tests: 4 in `src/itunesdb.rs` (set_thumbnails_from_data,
+  set_thumbnails_from_file_existing, set_thumbnails_from_file_missing_file,
+  playlist_by_nr_roundtrip); 6 in `src/ffi.rs`
+  (track_set_thumbnails_from_data_roundtrip, track_set_thumbnails_from_file_existing,
+  track_set_thumbnails_null_guards, playlist_by_nr_roundtrip,
+  photoalbum_new_free_without_adding, photoalbum_add_then_query,
+  photoalbum_unlink_returns_owned_handle).
+- 466 tests passing after this slice.  Clippy clean (`cargo clippy -- -D warnings`).
+
+## Slice 56: `parse_from_mountpoint` Playcounts Parity + FFI Coverage
+
+**Parity decisions:**
+
+- `ItunesDb::parse_from_mountpoint` now calls `merge_playcounts_from_dir` on
+  the iTunes directory after parsing, matching `itdb_parse`'s `playcounts_init`
+  call.  Errors from playcounts merging are silently ignored, matching the C
+  `g_warning` path.
+- `parse_file` and `parse` do not auto-merge play counts, matching `itdb_parse_file`
+  which does not call `playcounts_init` (only the mountpoint entry point does).
+
+**New FFI wrappers:**
+
+| C function | FFI name | Notes |
+| --- | --- | --- |
+| *(new)* | `rpodlib_itunesdb_merge_playcounts_from_dir` | Explicit playcounts merge for C callers |
+| `hex_uuid_from_str` | `rpodlib_hex_uuid_from_str` | FireWire GUID hex → 20-byte binary UUID |
+| `hash72_generate` | `rpodlib_hash72_generate` | 46-byte hash72 signature from sha1+iv+rnd |
+| `hash72_extract` | `rpodlib_hash72_extract` | Recover (iv,rnd) from existing signature |
+| `hash72_compute_hash_for_sha1` | `rpodlib_hash72_compute_hash_for_sha1` | Sign via HashInfo file |
+| `hash_ab_generate` | `rpodlib_hash_ab_generate` | 57-byte hashAB via bundled WASM |
+
+## Slice 57: Flat SysInfo Store (`itdb_device_read/write/set/get_sysinfo`, `itdb_device_get_uuid`, `itdb_device_get_hex_uuid`)
+
+**Source:** `gtkpod-libgpod/src/itdb_device.c` — `itdb_device_read_sysinfo`, `itdb_device_read_sysinfo_extended`, `itdb_device_write_sysinfo`, `itdb_device_get_sysinfo`, `itdb_device_set_sysinfo`, `itdb_device_get_uuid`, `itdb_device_get_hex_uuid`
+
+**New Rust type:** `device::FlatSysInfo` — a `HashMap<String, String>` newtype with `read`, `write`, `from_bytes`, `to_bytes`, `get`, `set`, `get_uuid`, `get_hex_uuid` methods.
+
+**New `ItunesDb` field:** `pub sysinfo: Option<FlatSysInfo>` — populated by `parse_from_mountpoint`.
+
+**Parity decisions:**
+
+- `FlatSysInfo::from_bytes` splits on `\n`, trims trailing `\r`, finds the first `:` as the key/value separator (key must be non-empty), and strips leading whitespace from the value.  Mirrors the `fgets`/`strchr`/`g_strstrip` loop in `itdb_device_read_sysinfo`.
+- `FlatSysInfo::read` loads the flat file and then cross-populates `FirewireGuid` from `SysInfoExtended` when absent, exactly matching `itdb_device_read_sysinfo_extended`'s `g_hash_table_insert` logic.
+- `FlatSysInfo::to_bytes` writes one `Key: Value\n` line per entry, mirroring `write_sysinfo_entry`.
+- `get_uuid` is a direct lookup of `"FirewireGuid"` — mirrors `g_hash_table_lookup(device->sysinfo, "FirewireGuid")` in `itdb_device_get_uuid`.
+- `get_hex_uuid` delegates to the existing `hex_uuid_from_str` (ported in Slice 56), matching `itdb_hex_from_string` (optional `0x` prefix, left-aligned zero-padded 20-byte array).
+- `parse_from_mountpoint` now calls `FlatSysInfo::read(mountpoint)` and stores the result in `itdb.sysinfo`, mirroring `itdb_device_set_mountpoint` calling `itdb_device_read_sysinfo`.
+
+**New FFI wrappers:**
+
+| C function | FFI name | Notes |
+| --- | --- | --- |
+| `itdb_device_read_sysinfo` | `rpodlib_flat_sysinfo_read` | Returns opaque `RpodlibFlatSysInfo*` |
+| *(constructor)* | `rpodlib_flat_sysinfo_new` | Empty store |
+| `itdb_device_write_sysinfo` | `rpodlib_flat_sysinfo_write` | Returns 1/0 |
+| *(destructor)* | `rpodlib_flat_sysinfo_free` | Drops heap allocation |
+| `itdb_device_get_sysinfo` | `rpodlib_flat_sysinfo_get` | Caller-owned CString |
+| `itdb_device_set_sysinfo` | `rpodlib_flat_sysinfo_set` | NULL value removes field |
+| `itdb_device_get_uuid` | `rpodlib_flat_sysinfo_get_uuid` | Caller-owned CString |
+| `itdb_device_get_hex_uuid` | `rpodlib_flat_sysinfo_get_hex_uuid` | Writes into caller-owned 20-byte buffer |
+
+**Tests added:** 9 unit tests in `src/device.rs` (parse, ignore-no-colon, strip-whitespace, round-trip, set-None-removes, get-uuid, get-hex-uuid, None-when-absent, None-on-invalid-hex).
+
+**Scope expansion:** Previously out of scope as "Flat sysinfo key/value store — device I/O"; ported as pure file I/O with no external dependencies.
+
+**475 tests passing** after this slice.  Clippy clean.
+
+## Slice 58: iPhone Sync Module (`itdb_iphone.c`, `iphone` Cargo feature)
+
+**Source:** `gtkpod-libgpod/src/itdb_iphone.c` — `itdb_iphone_post_notification`, `itdb_iphone_start_sync`, `itdb_iphone_stop_sync`.
+
+**Not yet ported in this slice:** `itdb_start_sync` / `itdb_stop_sync` from `itdb_itunesdb.c` (the `Itdb_iTunesDB`-level wrappers with `itdb_device_is_iphone_family` check and `iphone_sync_nest_level` tracking); `itdb_init_ipod`.
+
+**New module:** `src/iphone.rs` — gated by `#[cfg(feature = "iphone")]`.
+
+**New Cargo dependencies (optional):**
+- `idevice = { git = "https://github.com/jkcoxson/idevice", features = ["afc", "notification_proxy", "usbmuxd"] }` — pure-Rust libimobiledevice replacement.
+- `tokio = { version = "1", features = ["rt", "rt-multi-thread"] }` — async runtime for idevice; wrapped with `block_on` at the FFI boundary.
+
+**Parity decisions:**
+
+- `start_sync(uuid)` mirrors `itdb_iphone_start_sync`: connects via usbmuxd by UDID, opens lockdown, starts AFC, opens `/com.apple.itunes.lock_sync`, posts notifications in the same order (`syncWillStart` → `syncLockRequest` → acquire lock → `syncDidStart`), retries exclusive lock 50 times with 200 ms gaps.
+- The `idevice` crate does not yet expose `file_lock` as a public API.  The module implements it with raw `AfcOpcode::FileLock` packets via the `AfcClient::send` / `AfcClient::read` low-level API (wire format: `[fd as u64 LE, op as u64 LE]`, matching libimobiledevice's `afc_file_lock`).  `OwnedFileDescriptor::get_inner_afc` (unsafe) extracts the AFC client while keeping the device-side fd open.
+- `stop_sync(ctx)` mirrors `itdb_iphone_stop_sync`: removes the two DBTemp files, unlocks and closes the lock fd with raw packets, then posts `syncDidFinish` via a fresh lockdown session (matching the C reconnect).
+- `post_notification` opens a fresh lockdown + notification-proxy session per call, matching the C helper's `lockdownd_start_service` + `np_client_new` + `np_post_notification` + `np_client_free` pattern.
+- `itdb_start_sync` / `itdb_stop_sync` from `itdb_itunesdb.c` (the higher-level
+  wrappers that check `itdb_device_is_iphone_family` and maintain
+  `iphone_sync_nest_level`) are **not ported here**.  A future slice should add
+  `ItunesDb::start_sync(&mut self) -> Result<Option<IphoneSyncContext>>` and
+  `ItunesDb::stop_sync(ctx: IphoneSyncContext) -> Result<()>` under
+  `#[cfg(feature = "iphone")]`.  The `is_iphone_family` check maps to
+  `DeviceCapabilities::new(generation).is_iphone_family()` (already ported).
+  The nest-level guard `iphone_sync_nest_level` needs a `u32` field on `ItunesDb`
+  (feature-gated).
+- `itdb_init_ipod` (create blank DB + directory tree) is not ported.  It only
+  calls `itdb_device_set_sysinfo` (now available via `FlatSysInfo::set` +
+  `FlatSysInfo::write`) and `itdb_create_directories` (filesystem scaffolding —
+  no libimobiledevice dependency, pure stdlib).
+- The `iphone` feature is additive and off by default; the default build has zero new dependencies.
+
+**What remains for a future slice:**
+
+| C function | Status | Notes |
+| --- | --- | --- |
+| `itdb_start_sync` | not ported | Add `ItunesDb::start_sync` under `iphone` feature; check `is_iphone_family`; support nesting via `iphone_sync_nest_level` field |
+| `itdb_stop_sync` | not ported | Add `ItunesDb::stop_sync`; decrement nest level, call `iphone::stop_sync` when level reaches 0 |
+| `itdb_init_ipod` | not ported | Pure stdlib; calls `FlatSysInfo::set("ModelNumStr")` + write, creates directory tree; no libimobiledevice needed |
+
+**New FFI wrappers:**
+
+| C function | FFI name | Notes |
+| --- | --- | --- |
+| `itdb_iphone_start_sync` | `rpodlib_iphone_start_sync` | Returns opaque `RpodlibIphoneSyncCtx*`; blocks via tokio Runtime |
+| `itdb_iphone_stop_sync` | `rpodlib_iphone_stop_sync` | Sends finish notification, frees ctx; returns 1/0 |
+| *(abort/free)* | `rpodlib_iphone_sync_ctx_free` | Frees ctx without sending syncDidFinish |
+
+**475 tests passing** (default feature set) after this slice.  Clippy clean for both `cargo clippy` and `cargo clippy --features iphone`.
+
+**Scope change:** Previously out of scope as "Device I/O / libimobiledevice (`itdb_iphone.c`)"; now in scope under the `iphone` Cargo feature using `jkcoxson/idevice`.
