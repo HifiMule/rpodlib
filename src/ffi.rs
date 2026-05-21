@@ -5706,6 +5706,53 @@ pub extern "C" fn rpodlib_itunesdb_spl_update(
     })
 }
 
+/// Re-evaluate all smart playlists in `db`, updating each playlist's track
+/// membership in-place.  Returns the number of smart playlists updated, or
+/// `0` when `db` is NULL.
+///
+/// Mirrors `itdb_spl_update_all()` in `itdb_playlist.c`, which mutates every
+/// smart playlist's `members` list.
+///
+/// # Safety
+/// `db` must be null or a live pointer from `rpodlib_itunesdb_parse` /
+/// `rpodlib_itunesdb_new`, not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_itunesdb_spl_update_all(
+    db: *mut RpodlibItunesDb,
+) -> usize {
+    catching(0, || {
+        // SAFETY: `db` is null or from itunesdb_into_ptr, not yet freed.
+        let db_ref = unsafe { ptr_to_itunesdb_mut(db) };
+        match db_ref {
+            Some(d) => d.spl_update_all_inplace(),
+            None => 0,
+        }
+    })
+}
+
+/// Re-evaluate all smart playlists that have the `live_update` flag set,
+/// updating each matching playlist's track membership in-place.  Returns the
+/// number of playlists updated, or `0` when `db` is NULL.
+///
+/// Mirrors `itdb_spl_update_live()` in `itdb_playlist.c`.
+///
+/// # Safety
+/// `db` must be null or a live pointer from `rpodlib_itunesdb_parse` /
+/// `rpodlib_itunesdb_new`, not yet freed.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_itunesdb_spl_update_live(
+    db: *mut RpodlibItunesDb,
+) -> usize {
+    catching(0, || {
+        // SAFETY: `db` is null or from itunesdb_into_ptr, not yet freed.
+        let db_ref = unsafe { ptr_to_itunesdb_mut(db) };
+        match db_ref {
+            Some(d) => d.spl_update_live_inplace(),
+            None => 0,
+        }
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Playlist randomize FFI — mirrors itdb_playlist_randomize()
 // ---------------------------------------------------------------------------
@@ -6653,6 +6700,51 @@ mod tests_spl_ffi {
         // null db
         assert!(rpodlib_itunesdb_spl_update(std::ptr::null(), 20).is_null());
         unsafe { rpodlib_itunesdb_free(db) };
+    }
+
+    #[test]
+    fn spl_update_all_populates_track_ids() {
+        let db = make_spl_db();
+        // SPL playlist starts with empty track_ids.
+        {
+            let db_ref = unsafe { ptr_to_itunesdb(db) }.unwrap();
+            assert_eq!(db_ref.playlist_by_id(20).unwrap().track_ids.len(), 0);
+        }
+        let updated = unsafe { rpodlib_itunesdb_spl_update_all(db) };
+        assert_eq!(updated, 1); // one smart playlist
+        // After update the SPL should contain the two matching tracks (ids 1 and 2).
+        {
+            let db_ref = unsafe { ptr_to_itunesdb(db) }.unwrap();
+            let ids = &db_ref.playlist_by_id(20).unwrap().track_ids;
+            assert_eq!(ids.len(), 2);
+            assert!(ids.contains(&1));
+            assert!(ids.contains(&2));
+        }
+        unsafe { rpodlib_itunesdb_free(db) };
+    }
+
+    #[test]
+    fn spl_update_all_null_returns_zero() {
+        assert_eq!(unsafe { rpodlib_itunesdb_spl_update_all(std::ptr::null_mut()) }, 0);
+    }
+
+    #[test]
+    fn spl_update_live_populates_track_ids_for_live_playlists() {
+        let db = make_spl_db();
+        // The SPL in make_spl_db has live_update = true.
+        let updated = unsafe { rpodlib_itunesdb_spl_update_live(db) };
+        assert_eq!(updated, 1);
+        {
+            let db_ref = unsafe { ptr_to_itunesdb(db) }.unwrap();
+            let ids = &db_ref.playlist_by_id(20).unwrap().track_ids;
+            assert_eq!(ids.len(), 2);
+        }
+        unsafe { rpodlib_itunesdb_free(db) };
+    }
+
+    #[test]
+    fn spl_update_live_null_returns_zero() {
+        assert_eq!(unsafe { rpodlib_itunesdb_spl_update_live(std::ptr::null_mut()) }, 0);
     }
 
     #[test]
@@ -10025,6 +10117,100 @@ pub unsafe extern "C" fn rpodlib_photodb_album_unlink(
         }
         let album = db.photo_albums.remove(album_idx);
         Some(owned_album_into_ptr(album))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// init_ipod FFI — mirrors itdb_init_ipod
+// ---------------------------------------------------------------------------
+
+/// Initialise an iPod from scratch: create the directory tree, write a blank
+/// iTunesDB (and iTunesSD for shuffles), and persist `ModelNumStr` in the flat
+/// SysInfo file when a model number is supplied.
+///
+/// Mirrors `itdb_init_ipod()` in `itdb_itunesdb.c`.
+///
+/// Returns `1` on success, `0` on failure.
+///
+/// # Safety
+/// * `mountpoint` must be a valid NUL-terminated UTF-8 C string.
+/// * `model_number` and `ipod_name` must be NUL-terminated UTF-8 C strings
+///   or NULL (treated as absent).
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_init_ipod(
+    mountpoint: *const c_char,
+    model_number: *const c_char,
+    ipod_name: *const c_char,
+) -> i32 {
+    catching_opt(0, || {
+        if mountpoint.is_null() {
+            return None;
+        }
+        let mp_str = unsafe { CStr::from_ptr(mountpoint) }.to_str().ok()?;
+        let mp = std::path::Path::new(mp_str);
+        let model = if model_number.is_null() {
+            None
+        } else {
+            unsafe { CStr::from_ptr(model_number) }.to_str().ok()
+        };
+        let name = if ipod_name.is_null() {
+            None
+        } else {
+            unsafe { CStr::from_ptr(ipod_name) }.to_str().ok()
+        };
+        crate::itunesdb::init_ipod(mp, model, name).ok()?;
+        Some(1)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// ItunesDb start_sync / stop_sync FFI — mirrors itdb_start_sync / itdb_stop_sync
+// (only compiled when the `iphone` Cargo feature is enabled)
+// ---------------------------------------------------------------------------
+
+/// Begin an iPhone sync session (or increment the nesting counter).
+///
+/// On non-iPhone devices this is a no-op and always returns `1`.  On
+/// iPhone/iPod touch the first call acquires the iTunes sync lock; subsequent
+/// paired calls increment an internal nesting counter without re-acquiring it.
+/// Every successful call must be paired with [`rpodlib_itunesdb_stop_sync`].
+///
+/// Mirrors `itdb_start_sync()` in `itdb_itunesdb.c`.
+///
+/// Returns `1` on success, `0` on failure.
+///
+/// # Safety
+/// `db` must be NULL or a valid `RpodlibItunesDb` pointer produced by one of
+/// the `rpodlib_itunesdb_*` constructors and not yet freed.
+#[cfg(feature = "iphone")]
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_itunesdb_start_sync(db: *mut RpodlibItunesDb) -> i32 {
+    catching_opt(0, || {
+        let db = unsafe { ptr_to_itunesdb_mut(db) }?;
+        db.start_sync().ok()?;
+        Some(1)
+    })
+}
+
+/// End an iPhone sync session (or decrement the nesting counter).
+///
+/// The final `stop_sync` (nesting level reaches zero) releases the iTunes
+/// sync lock.  Returns `0` when called without a matching `start_sync`.
+///
+/// Mirrors `itdb_stop_sync()` in `itdb_itunesdb.c`.
+///
+/// Returns `1` on success, `0` on failure.
+///
+/// # Safety
+/// `db` must be NULL or a valid `RpodlibItunesDb` pointer produced by one of
+/// the `rpodlib_itunesdb_*` constructors and not yet freed.
+#[cfg(feature = "iphone")]
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_itunesdb_stop_sync(db: *mut RpodlibItunesDb) -> i32 {
+    catching_opt(0, || {
+        let db = unsafe { ptr_to_itunesdb_mut(db) }?;
+        db.stop_sync().ok()?;
+        Some(1)
     })
 }
 

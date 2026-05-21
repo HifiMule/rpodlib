@@ -1689,6 +1689,17 @@ int rpodlib_itunesdb_remove_track(RpodlibItunesDb *db, uint32_t track_id);
 RpodlibTrackList *rpodlib_itunesdb_spl_update(const RpodlibItunesDb *db,
                                                uint64_t playlist_id);
 
+/** Re-evaluate all smart playlists in db, updating each playlist's track
+ *  membership in-place.  Returns the number of smart playlists updated, or 0
+ *  when db is NULL.  Mirrors itdb_spl_update_all(). */
+size_t rpodlib_itunesdb_spl_update_all(RpodlibItunesDb *db);
+
+/** Re-evaluate all smart playlists that have the live_update flag set,
+ *  updating each matching playlist's track membership in-place.  Returns the
+ *  number of playlists updated, or 0 when db is NULL.
+ *  Mirrors itdb_spl_update_live(). */
+size_t rpodlib_itunesdb_spl_update_live(RpodlibItunesDb *db);
+
 /* ---------------------------------------------------------------------------
  * Playlist randomize — mirrors itdb_playlist_randomize()
  * ---------------------------------------------------------------------------

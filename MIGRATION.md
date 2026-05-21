@@ -1706,3 +1706,88 @@ PhotoDB/track-thumbnail FFI functions that were flagged by `clippy::missing_safe
 **475 tests passing** (default feature set) after this slice.  Clippy clean for both `cargo clippy` and `cargo clippy --features iphone`.
 
 **Scope change:** Previously out of scope as "Device I/O / libimobiledevice (`itdb_iphone.c`)"; now in scope under the `iphone` Cargo feature using `jkcoxson/idevice`.
+
+## Slice 59: `itdb_start_sync`, `itdb_stop_sync`, `itdb_init_ipod`, `itdb_create_directories`
+
+**Source:** `gtkpod-libgpod/src/itdb_itunesdb.c` — `itdb_start_sync`, `itdb_stop_sync` (lines 6294–6357), `itdb_init_ipod` (line 8139), `itdb_create_directories` (line 8347)
+
+**New Rust API:**
+
+- `itunesdb::init_ipod(mountpoint, model_number, ipod_name)` — free function, mirrors `itdb_init_ipod`.
+- `ItunesDb::start_sync(&mut self) -> Result<()>` — under `#[cfg(feature = "iphone")]`.
+- `ItunesDb::stop_sync(&mut self) -> Result<()>` — under `#[cfg(feature = "iphone")]`.
+- `create_directories(mountpoint, sysinfo)` — private helper, mirrors `itdb_create_directories`.
+
+**New `ItunesDb` fields (under `#[cfg(feature = "iphone")]`):**
+
+- `iphone_sync_context: Option<IphoneSyncContext>` — active low-level sync context; `None` on non-iPhone or before first `start_sync`.
+- `iphone_sync_nest_level: u32` — nesting depth for paired `start_sync` / `stop_sync` calls.
+
+**Parity decisions:**
+
+- `start_sync`: if `iphone_sync_context` is already `Some`, increment `iphone_sync_nest_level` and return `Ok(())` without re-acquiring the lock.  Mirrors the C `iphone_sync_context != NULL` early-return.  Uses `device_is_iphone_family()` (resolves `ModelNumStr` from flat sysinfo via `resolve_ipod_info`) to decide whether to connect at all — non-iPhone/Touch devices are a silent no-op, matching C's `#ifdef HAVE_LIBIMOBILEDEVICE` guard.  UUID is read from `sysinfo.get_uuid()` (the `FirewireGuid` field populated by `FlatSysInfo::read`).
+- `stop_sync`: if `iphone_sync_nest_level > 0`, decrements without touching the session (mirrors the `iphone_sync_nest_level` decrement in C).  If the context is `None` on the final stop, returns an error matching C's `g_warning("Trying to unlock an already unlocked device")` + return FALSE.
+- `IphoneSyncContext` cannot be meaningfully cloned (it holds a live device connection).  A panicking `Clone` impl is provided so that `ItunesDb` (which derives `Clone`) compiles; `duplicate()` is documented as a stub matching C's `itdb_duplicate` (which also returned NULL/stub).
+- `create_directories`: constructs paths from the mountpoint, using `get_control_dir` to find an existing case-repaired control dir, falling back to `{mountpoint}/iPod_Control` for fresh mounts.  Artwork and Photos directories are created when `caps.supports_artwork()` / `caps.supports_photo()` or when the model resolves to `Unknown` or `Invalid` (covering both Rust's INVALID_IPOD_INFO and UNKNOWN_IPOD_INFO, matching C's `ITDB_IPOD_MODEL_UNKNOWN` check).  Calendar/Contacts/Notes are skipped for iPhone family and shuffle models.  Music `Fnn` count defaults to 20 when `info.musicdirs == 0` (C defaults to 20 when storage capacity cannot be queried — `itdb_device_get_storage_info` has no Rust port).  The SysInfo file is written via `FlatSysInfo::write` when `ModelNumStr` is present.
+- `init_ipod`: creates an `ItunesDb::new()`, sets mountpoint, sets `ModelNumStr` via `FlatSysInfo::set`, calls `create_directories`, adds a master playlist named by `ipod_name` (default `"iPod"`) via `set_mpl()` + `add_playlist(_, None)`, writes iTunesDB only when `get_itunesdb_path` returns `None` (idempotent), writes iTunesSD for shuffles or when `model_number` is `None` (idempotent).  `is_2g_shuffle` derived from `DeviceCapabilities::shadow_db_version() == V1`.
+
+**Public re-export:** `init_ipod` is re-exported from `rpodlib::init_ipod`.
+
+**New FFI wrappers:**
+
+| C function | FFI name | Notes |
+| --- | --- | --- |
+| `itdb_init_ipod` | `rpodlib_init_ipod` | Returns 1/0; NULL args treated as absent |
+| `itdb_start_sync` | `rpodlib_itunesdb_start_sync` | `#[cfg(feature = "iphone")]`; Returns 1/0 |
+| `itdb_stop_sync` | `rpodlib_itunesdb_stop_sync` | `#[cfg(feature = "iphone")]`; Returns 1/0 |
+
+**Tests added:** 9 unit tests in `src/itunesdb.rs` (`tests` mod): create_control_dir, create_music_and_itunes_dirs, create_music_subdirs, unknown_model_has_artwork_and_photos, unknown_model_has_calendars_contacts_notes, creates_itunesdb, writes_sysinfo_when_model_supplied, idempotent_when_db_exists, device_is_iphone_family_false_by_default (cfg-gated).
+
+**483 tests passing** (default feature set) after this slice.  Clippy clean for both `cargo clippy` and `cargo clippy --features iphone`.
+
+**Completion:** All originally in-scope C functions are now ported.  The "What remains" table from Slice 58 is fully resolved.
+
+## Slice 60: `spl_update_all_inplace`, `spl_update_live_inplace` FFI
+
+**Source:** `gtkpod-libgpod/src/itdb_playlist.c` — `itdb_spl_update_all` (line 956),
+`itdb_spl_update_live` (line 980).
+
+**Gap addressed:** The existing `rpodlib_itunesdb_spl_update` wrapper exposes a
+read-only evaluation path (returns a `RpodlibTrackList`).  The C `itdb_spl_update_all`
+and `itdb_spl_update_live` functions **mutate** each playlist's track-member list
+in-place; C callers rely on this side effect.  These two wrappers close that gap.
+
+**New Rust methods (`src/itunesdb.rs`, `impl ItunesDb`):**
+- `spl_update_all_inplace(&mut self) -> usize` — collects matching track IDs for
+  every smart playlist, then writes them back to each playlist's `track_ids`.
+  Returns the count of smart playlists updated.
+- `spl_update_live_inplace(&mut self) -> usize` — same, but restricted to playlists
+  with `spl_pref.live_update == true`.
+
+**New FFI wrappers (`src/ffi.rs`, `include/rpodlib.h`):**
+
+| C function | FFI name | Return |
+| --- | --- | --- |
+| `itdb_spl_update_all` | `rpodlib_itunesdb_spl_update_all` | `size_t` (count of updated playlists; 0 on NULL) |
+| `itdb_spl_update_live` | `rpodlib_itunesdb_spl_update_live` | `size_t` (count; 0 on NULL) |
+
+**Parity decisions:**
+- `spl_update_all_inplace` uses a two-phase approach to avoid borrow-checker
+  conflicts: first collect `(playlist_id, new_track_ids)` pairs while borrowing
+  `self` immutably (via `spl_update`), then apply mutations in a second pass.
+  The C code avoids this by holding raw pointers.
+- `spl_update_live_inplace` mirrors the `spl_update2` helper in the C source, which
+  skips playlists where `playlist->splpref.liveupdate` is false.
+- Existing `rpodlib_itunesdb_spl_update` (single-playlist read-only) is kept
+  unchanged; the new mutating wrappers are additive.
+
+**Tests added:**
+- `src/itunesdb.rs` (3): `spl_update_all_inplace_populates_all_spls`,
+  `spl_update_all_inplace_leaves_normal_playlists_unchanged`,
+  `spl_update_live_inplace_only_updates_live_playlists`.
+- `src/ffi.rs` (4): `spl_update_all_populates_track_ids`,
+  `spl_update_all_null_returns_zero`, `spl_update_live_populates_track_ids_for_live_playlists`,
+  `spl_update_live_null_returns_zero`.
+
+**490 tests passing** after this slice.  Clippy clean for both `cargo clippy` and
+`cargo clippy --features iphone`.

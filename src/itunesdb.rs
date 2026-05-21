@@ -1294,6 +1294,19 @@ pub struct ItunesDb {
     /// `None` when the database was opened without a mountpoint or the
     /// `SysInfo` file is absent.  Mirrors `Itdb_Device::sysinfo` in libgpod.
     pub sysinfo: Option<crate::device::FlatSysInfo>,
+    /// Active iPhone sync context held between [`start_sync`][Self::start_sync]
+    /// and [`stop_sync`][Self::stop_sync].  `None` on non-iPhone devices or
+    /// before the first `start_sync` call.  Mirrors
+    /// `Itdb_Device::iphone_sync_context` in libgpod.
+    #[cfg(feature = "iphone")]
+    pub iphone_sync_context: Option<crate::iphone::IphoneSyncContext>,
+    /// Nesting depth for paired `start_sync` / `stop_sync` calls.
+    ///
+    /// Mirrors `Itdb_Device::iphone_sync_nest_level`.  Incremented by every
+    /// `start_sync` after the first successful one; decremented (without
+    /// stopping the underlying session) by `stop_sync` until it reaches zero.
+    #[cfg(feature = "iphone")]
+    pub iphone_sync_nest_level: u32,
 }
 
 impl ItunesDb {
@@ -1324,6 +1337,10 @@ impl ItunesDb {
             mhsd5_playlists: Vec::new(),
             mountpoint: None,
             sysinfo: None,
+            #[cfg(feature = "iphone")]
+            iphone_sync_context: None,
+            #[cfg(feature = "iphone")]
+            iphone_sync_nest_level: 0,
         }
     }
 
@@ -2834,6 +2851,36 @@ impl ItunesDb {
             .collect()
     }
 
+    /// Re-evaluate every smart playlist and update each playlist's `track_ids`
+    /// in-place with the matching track IDs.  Returns the number of smart
+    /// playlists updated.
+    ///
+    /// Mirrors the mutation semantics of `itdb_spl_update_all()` in
+    /// `itdb_playlist.c`, which calls `itdb_spl_update()` (a mutating void
+    /// function) on each smart playlist.
+    pub fn spl_update_all_inplace(&mut self) -> usize {
+        let ids: Vec<u64> = self
+            .playlists
+            .iter()
+            .filter(|p| p.is_spl)
+            .map(|p| p.id)
+            .collect();
+        let count = ids.len();
+        for id in ids {
+            let new_ids: Vec<u32> = {
+                let pl = match self.playlists.iter().find(|p| p.id == id) {
+                    Some(p) => p,
+                    None => continue,
+                };
+                self.spl_update(pl).iter().map(|t| t.id).collect()
+            };
+            if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == id) {
+                pl.track_ids = new_ids;
+            }
+        }
+        count
+    }
+
     /// Re-evaluate the smart playlists that have `live_update` set and return a
     /// map from playlist `id` to the matching track list.
     ///
@@ -2844,6 +2891,35 @@ impl ItunesDb {
             .filter(|p| p.is_spl && p.spl_pref.as_ref().is_some_and(|pref| pref.live_update))
             .map(|p| (p.id, self.spl_update(p)))
             .collect()
+    }
+
+    /// Re-evaluate the smart playlists that have `live_update` set and update
+    /// each playlist's `track_ids` in-place.  Returns the number of playlists
+    /// updated.
+    ///
+    /// Mirrors the mutation semantics of `itdb_spl_update_live()` in
+    /// `itdb_playlist.c`.
+    pub fn spl_update_live_inplace(&mut self) -> usize {
+        let ids: Vec<u64> = self
+            .playlists
+            .iter()
+            .filter(|p| p.is_spl && p.spl_pref.as_ref().is_some_and(|pref| pref.live_update))
+            .map(|p| p.id)
+            .collect();
+        let count = ids.len();
+        for id in ids {
+            let new_ids: Vec<u32> = {
+                let pl = match self.playlists.iter().find(|p| p.id == id) {
+                    Some(p) => p,
+                    None => continue,
+                };
+                self.spl_update(pl).iter().map(|t| t.id).collect()
+            };
+            if let Some(pl) = self.playlists.iter_mut().find(|p| p.id == id) {
+                pl.track_ids = new_ids;
+            }
+        }
+        count
     }
 
     /// Parse an On-The-Go `OTGPlaylistInfo*` file and append it as a normal
@@ -2912,6 +2988,79 @@ impl ItunesDb {
     /// version provides a real deep clone via [`Clone`].
     pub fn duplicate(&self) -> Self {
         self.clone()
+    }
+
+    /// Whether the sysinfo model resolves to an iPhone/iPod touch generation.
+    ///
+    /// Reads `ModelNumStr` from the flat sysinfo (if present) and looks it up
+    /// in the model table.  Mirrors `itdb_device_is_iphone_family()` from
+    /// `itdb_device.c`.
+    #[cfg(feature = "iphone")]
+    fn device_is_iphone_family(&self) -> bool {
+        let model = self.sysinfo.as_ref().and_then(|s| s.get("ModelNumStr"));
+        let info = crate::ipod_info::resolve_ipod_info(None, model);
+        crate::device::DeviceCapabilities::new(info.generation).is_iphone_family()
+    }
+
+    /// Begin an iPhone sync session (or increment the nesting counter on
+    /// subsequent calls).
+    ///
+    /// On non-iPhone devices this is a no-op that always returns `Ok(())`.
+    /// On iPhone/iPod touch the first call acquires the iTunes sync lock via
+    /// the low-level [`crate::iphone::start_sync`] function.  Subsequent
+    /// paired calls increment an internal nesting counter without re-acquiring
+    /// the lock.
+    ///
+    /// Every successful `start_sync` must be paired with a [`stop_sync`][Self::stop_sync].
+    /// Mirrors `itdb_start_sync()` in `itdb_itunesdb.c`.
+    #[cfg(feature = "iphone")]
+    pub fn start_sync(&mut self) -> crate::Result<()> {
+        if self.iphone_sync_context.is_some() {
+            self.iphone_sync_nest_level += 1;
+            return Ok(());
+        }
+        if self.device_is_iphone_family() {
+            let uuid = self
+                .sysinfo
+                .as_ref()
+                .and_then(|s| s.get_uuid())
+                .ok_or_else(|| {
+                    crate::Error::parse(crate::ErrorKind::Io, "no UUID in sysinfo")
+                })?
+                .to_string();
+            let rt = tokio::runtime::Runtime::new()
+                .map_err(|e| crate::Error::parse(crate::ErrorKind::Io, e.to_string()))?;
+            let ctx = rt.block_on(crate::iphone::start_sync(&uuid))?;
+            self.iphone_sync_context = Some(ctx);
+        }
+        Ok(())
+    }
+
+    /// End an iPhone sync session (or decrement the nesting counter).
+    ///
+    /// On non-iPhone devices this is a no-op.  The final `stop_sync` (nesting
+    /// level reaches zero) releases the iTunes sync lock.  Calling `stop_sync`
+    /// when no sync is active returns an error.
+    ///
+    /// Mirrors `itdb_stop_sync()` in `itdb_itunesdb.c`.
+    #[cfg(feature = "iphone")]
+    pub fn stop_sync(&mut self) -> crate::Result<()> {
+        if self.iphone_sync_nest_level > 0 {
+            self.iphone_sync_nest_level -= 1;
+            return Ok(());
+        }
+        if self.device_is_iphone_family() {
+            let ctx = self.iphone_sync_context.take().ok_or_else(|| {
+                crate::Error::parse(
+                    crate::ErrorKind::Io,
+                    "trying to unlock an already unlocked device",
+                )
+            })?;
+            let rt = tokio::runtime::Runtime::new()
+                .map_err(|e| crate::Error::parse(crate::ErrorKind::Io, e.to_string()))?;
+            rt.block_on(crate::iphone::stop_sync(ctx))?;
+        }
+        Ok(())
     }
 }
 
@@ -3951,6 +4100,10 @@ fn parse_mhbd(r: &Reader<'_>) -> Result<ItunesDb> {
         mhsd5_playlists,
         mountpoint: None,
         sysinfo: None,
+        #[cfg(feature = "iphone")]
+        iphone_sync_context: None,
+        #[cfg(feature = "iphone")]
+        iphone_sync_nest_level: 0,
     })
 }
 
@@ -4855,6 +5008,173 @@ fn extract_chapter_data(r: &Reader<'_>, payload_base: usize) -> Option<ChapterDa
     } else {
         Some(cd)
     }
+}
+
+// ---------------------------------------------------------------------------
+// init_ipod — mirrors itdb_init_ipod / itdb_create_directories
+// ---------------------------------------------------------------------------
+
+/// Initialise an iPod from scratch: create the required directory tree, write
+/// a blank iTunesDB (and iTunesSD for shuffles), and persist `ModelNumStr` in
+/// the flat SysInfo file when a model number is supplied.
+///
+/// Mirrors `itdb_init_ipod()` in `itdb_itunesdb.c`.  The caller does **not**
+/// need to free anything; all state is dropped on return.
+///
+/// * `mountpoint` — root of the mounted iPod volume.
+/// * `model_number` — optional model number string (e.g. `"MA450"`), used to
+///   set `ModelNumStr` in `SysInfo` and to determine the correct number of
+///   `Fnn` music directories.  Pass `None` to skip model detection.
+/// * `ipod_name` — display name of the iPod.  Falls back to `"iPod"` when
+///   `None`.
+pub fn init_ipod(
+    mountpoint: &Path,
+    model_number: Option<&str>,
+    ipod_name: Option<&str>,
+) -> crate::Result<()> {
+    let mut db = ItunesDb::new();
+    db.set_mountpoint(Some(mountpoint.to_path_buf()));
+
+    if let Some(model) = model_number {
+        let mut si = db.sysinfo.take().unwrap_or_default();
+        si.set("ModelNumStr", Some(model));
+        db.sysinfo = Some(si);
+    }
+
+    create_directories(mountpoint, db.sysinfo.as_ref())?;
+
+    let name = ipod_name.unwrap_or("iPod");
+    let mut mpl = Playlist::new(name, false);
+    mpl.set_mpl();
+    db.add_playlist(mpl, None);
+
+    // Write iTunesDB only when it does not already exist.
+    if crate::paths::get_itunesdb_path(mountpoint).is_none() {
+        db.write_to_mountpoint()?;
+    }
+
+    // Write iTunesSD for shuffles or when the model is unknown.
+    let model_str = db
+        .sysinfo
+        .as_ref()
+        .and_then(|s| s.get("ModelNumStr"))
+        .map(|s| s.to_owned());
+    let info = crate::ipod_info::resolve_ipod_info(None, model_str.as_deref());
+    let caps = crate::device::DeviceCapabilities::new(info.generation);
+    if (model_number.is_none() || caps.is_shuffle())
+        && crate::paths::get_itunessd_path(mountpoint).is_none()
+    {
+        // Use shadow-DB v1 (2G format) for Shuffle1/2; newer shuffles use v2.
+        let is_2g = caps.shadow_db_version() == crate::device::ShadowDbVersion::V1;
+        db.write_shuffle_to_mountpoint(is_2g)?;
+    }
+
+    Ok(())
+}
+
+/// Create the standard iPod directory tree under `mountpoint`.
+///
+/// Mirrors `itdb_create_directories()` in `itdb_itunesdb.c`.  All directories
+/// are created with mode `0o777` (subject to the process umask).  Existing
+/// directories are left untouched.
+///
+/// `sysinfo` is used to resolve the device model for capability checks
+/// (`supports_artwork`, `supports_photo`, `is_shuffle`, `is_iphone_family`)
+/// and to determine the music subdirectory count (`musicdirs`).  Pass `None`
+/// to assume an unknown model (creates Artwork, Photos, 20 music dirs, and
+/// Calendars/Contacts/Notes).
+fn create_directories(
+    mountpoint: &Path,
+    sysinfo: Option<&crate::device::FlatSysInfo>,
+) -> crate::Result<()> {
+    use std::fs;
+
+    // Resolve or construct the control directory.
+    let control_dir = crate::paths::get_control_dir(mountpoint)
+        .unwrap_or_else(|| mountpoint.join("iPod_Control"));
+    if !control_dir.exists() {
+        fs::create_dir_all(&control_dir)?;
+    }
+
+    // Music and iTunes sub-directories.
+    let music_dir = control_dir.join("Music");
+    if !music_dir.exists() {
+        fs::create_dir(&music_dir)?;
+    }
+    let itunes_dir = control_dir.join("iTunes");
+    if !itunes_dir.exists() {
+        fs::create_dir(&itunes_dir)?;
+    }
+
+    // Determine capabilities from the sysinfo model string.
+    let model_str = sysinfo
+        .and_then(|s| s.get("ModelNumStr"))
+        .map(|s| s.to_owned());
+    let info = crate::ipod_info::resolve_ipod_info(None, model_str.as_deref());
+    let caps = crate::device::DeviceCapabilities::new(info.generation);
+
+    // Artwork directory — for devices that support it and when the model is
+    // unknown/invalid (mirrors C's `info->ipod_model == ITDB_IPOD_MODEL_UNKNOWN`
+    // check; Rust's resolve_ipod_info returns Invalid rather than Unknown when
+    // no model string is supplied, so we cover both variants).
+    let model_undetermined = matches!(
+        info.model,
+        crate::ipod_info::IpodModel::Unknown | crate::ipod_info::IpodModel::Invalid
+    );
+    if caps.supports_artwork() || model_undetermined {
+        let artwork_dir = control_dir.join("Artwork");
+        if !artwork_dir.exists() {
+            fs::create_dir(&artwork_dir)?;
+        }
+    }
+
+    // Photos/Thumbs — for devices that support photos and for unknown models.
+    if caps.supports_photo() || model_undetermined {
+        let thumbs_dir = mountpoint.join("Photos").join("Thumbs");
+        if !thumbs_dir.exists() {
+            fs::create_dir_all(&thumbs_dir)?;
+        }
+    }
+
+    // Fnn music directories.  When `musicdirs == 0` (unknown model) the C
+    // code queries storage capacity; we default to 20 since we have no
+    // storage-info API.
+    let dirnum = if info.musicdirs == 0 {
+        20u16
+    } else {
+        info.musicdirs
+    };
+    for i in 0..dirnum {
+        let dir = music_dir.join(format!("F{i:02}"));
+        if !dir.exists() {
+            fs::create_dir(&dir)?;
+        }
+    }
+
+    // Calendars, Contacts, Notes — only for non-iPhone, non-shuffle devices.
+    if !caps.is_iphone_family() && !caps.is_shuffle() {
+        for name in &["Calendars", "Contacts", "Notes"] {
+            let dir = mountpoint.join(name);
+            if !dir.exists() {
+                fs::create_dir(&dir)?;
+            }
+        }
+    }
+
+    // Device sub-directory.
+    let device_dir = control_dir.join("Device");
+    if !device_dir.exists() {
+        fs::create_dir(&device_dir)?;
+    }
+
+    // Write the flat SysInfo file if a ModelNumStr has been set.
+    if let Some(si) = sysinfo {
+        if si.get("ModelNumStr").is_some() {
+            si.write(mountpoint)?;
+        }
+    }
+
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -6639,5 +6959,219 @@ mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.path).ok();
         }
+    }
+
+    // spl_update_all_inplace / spl_update_live_inplace tests (Slice 60)
+
+    fn make_spl_db_for_update() -> ItunesDb {
+        let artist_rule = SplRule {
+            field: SplField(0x04),         // ITDB_SPLFIELD_ARTIST
+            action: SplAction(0x01000002), // ACTION_CONTAINS
+            value: SplRuleValue::String("Artist".into()),
+        };
+        let mut db = ItunesDb::new();
+        db.tracks = vec![
+            Track { id: 1, artist: Some("Artist A".into()), transferred: true, ..Default::default() },
+            Track { id: 2, artist: Some("Artist B".into()), transferred: true, ..Default::default() },
+            Track { id: 3, artist: Some("Other".into()), transferred: true, ..Default::default() },
+        ];
+        db.playlists = vec![
+            Playlist {
+                id: 10, name: "MPL".into(), is_master: true,
+                is_podcast: false, sort_order: 0, timestamp: 0,
+                track_ids: vec![1, 2, 3], is_spl: false,
+                spl_pref: None, spl_rules: None, mhsd5_type: None,
+            },
+            Playlist {
+                id: 20, name: "Smart".into(), is_master: false,
+                is_podcast: false, sort_order: 0, timestamp: 0,
+                track_ids: vec![], is_spl: true,
+                spl_pref: Some(SplPref {
+                    live_update: true, check_rules: true, check_limits: false,
+                    limit_type: LimitType::Songs, limit_sort: LimitSort::SongName,
+                    limit_value: 10, match_checked_only: false,
+                }),
+                spl_rules: Some(SplRules {
+                    unk004: 0, match_operator: SplMatch::And,
+                    rules: vec![artist_rule.clone()],
+                }),
+                mhsd5_type: None,
+            },
+            Playlist {
+                id: 30, name: "SmartNoLive".into(), is_master: false,
+                is_podcast: false, sort_order: 0, timestamp: 0,
+                track_ids: vec![], is_spl: true,
+                spl_pref: Some(SplPref {
+                    live_update: false, check_rules: true, check_limits: false,
+                    limit_type: LimitType::Songs, limit_sort: LimitSort::SongName,
+                    limit_value: 10, match_checked_only: false,
+                }),
+                spl_rules: Some(SplRules {
+                    unk004: 0, match_operator: SplMatch::And,
+                    rules: vec![artist_rule],
+                }),
+                mhsd5_type: None,
+            },
+        ];
+        db
+    }
+
+    #[test]
+    fn spl_update_all_inplace_populates_all_spls() {
+        let mut db = make_spl_db_for_update();
+        assert_eq!(db.playlist_by_id(20).unwrap().track_ids.len(), 0);
+        assert_eq!(db.playlist_by_id(30).unwrap().track_ids.len(), 0);
+
+        let count = db.spl_update_all_inplace();
+        assert_eq!(count, 2); // both smart playlists updated
+
+        let ids20 = &db.playlist_by_id(20).unwrap().track_ids;
+        assert_eq!(ids20.len(), 2);
+        assert!(ids20.contains(&1));
+        assert!(ids20.contains(&2));
+
+        let ids30 = &db.playlist_by_id(30).unwrap().track_ids;
+        assert_eq!(ids30.len(), 2);
+    }
+
+    #[test]
+    fn spl_update_all_inplace_leaves_normal_playlists_unchanged() {
+        let mut db = make_spl_db_for_update();
+        db.spl_update_all_inplace();
+        assert_eq!(db.playlist_by_id(10).unwrap().track_ids, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn spl_update_live_inplace_only_updates_live_playlists() {
+        let mut db = make_spl_db_for_update();
+        let count = db.spl_update_live_inplace();
+        assert_eq!(count, 1); // only playlist 20 has live_update = true
+
+        // playlist 20 (live_update=true) is updated
+        let ids20 = &db.playlist_by_id(20).unwrap().track_ids;
+        assert_eq!(ids20.len(), 2);
+
+        // playlist 30 (live_update=false) is NOT updated
+        assert_eq!(db.playlist_by_id(30).unwrap().track_ids.len(), 0);
+    }
+
+    // init_ipod / create_directories tests
+
+    #[test]
+    fn init_ipod_creates_control_dir() {
+        let td = TempDirGuard::new();
+        init_ipod(td.path(), None, None).unwrap();
+        assert!(
+            td.path().join("iPod_Control").exists(),
+            "iPod_Control must be created"
+        );
+    }
+
+    #[test]
+    fn init_ipod_creates_music_and_itunes_dirs() {
+        let td = TempDirGuard::new();
+        init_ipod(td.path(), None, None).unwrap();
+        let ctrl = td.path().join("iPod_Control");
+        assert!(ctrl.join("Music").is_dir());
+        assert!(ctrl.join("iTunes").is_dir());
+    }
+
+    #[test]
+    fn init_ipod_creates_music_subdirs() {
+        let td = TempDirGuard::new();
+        init_ipod(td.path(), None, None).unwrap();
+        // Unknown model defaults to 20 music subdirectories.
+        let music = td.path().join("iPod_Control").join("Music");
+        for i in 0..20u16 {
+            assert!(
+                music.join(format!("F{i:02}")).is_dir(),
+                "music subdir F{i:02} must exist"
+            );
+        }
+    }
+
+    #[test]
+    fn init_ipod_unknown_model_has_artwork_and_photos() {
+        let td = TempDirGuard::new();
+        init_ipod(td.path(), None, None).unwrap();
+        let ctrl = td.path().join("iPod_Control");
+        assert!(ctrl.join("Artwork").is_dir(), "Artwork dir must exist for unknown model");
+        assert!(
+            td.path().join("Photos").join("Thumbs").is_dir(),
+            "Photos/Thumbs must exist for unknown model"
+        );
+    }
+
+    #[test]
+    fn init_ipod_unknown_model_has_calendars_contacts_notes() {
+        let td = TempDirGuard::new();
+        init_ipod(td.path(), None, None).unwrap();
+        for name in &["Calendars", "Contacts", "Notes"] {
+            assert!(
+                td.path().join(name).is_dir(),
+                "{name} must exist for non-iPhone model"
+            );
+        }
+    }
+
+    #[test]
+    fn init_ipod_creates_itunesdb() {
+        let td = TempDirGuard::new();
+        init_ipod(td.path(), None, None).unwrap();
+        let itunesdb = td
+            .path()
+            .join("iPod_Control")
+            .join("iTunes")
+            .join("iTunesDB");
+        assert!(itunesdb.exists(), "iTunesDB must be written");
+        let bytes = std::fs::read(&itunesdb).unwrap();
+        assert_eq!(&bytes[0..4], b"mhbd", "iTunesDB must start with mhbd magic");
+    }
+
+    #[test]
+    fn init_ipod_writes_sysinfo_when_model_supplied() {
+        let td = TempDirGuard::new();
+        init_ipod(td.path(), Some("MA450"), None).unwrap();
+        let sysinfo_path = td
+            .path()
+            .join("iPod_Control")
+            .join("Device")
+            .join("SysInfo");
+        assert!(sysinfo_path.exists(), "SysInfo must be written when model_number is set");
+        let contents = std::fs::read_to_string(&sysinfo_path).unwrap();
+        assert!(
+            contents.contains("ModelNumStr: MA450"),
+            "SysInfo must contain ModelNumStr"
+        );
+    }
+
+    #[test]
+    fn init_ipod_idempotent_when_db_exists() {
+        let td = TempDirGuard::new();
+        init_ipod(td.path(), None, None).unwrap();
+        // Second call must not fail and must not overwrite the existing DB.
+        let db_path = td
+            .path()
+            .join("iPod_Control")
+            .join("iTunes")
+            .join("iTunesDB");
+        let first_mtime = std::fs::metadata(&db_path).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        init_ipod(td.path(), None, None).unwrap();
+        let second_mtime = std::fs::metadata(&db_path).unwrap().modified().unwrap();
+        assert_eq!(
+            first_mtime, second_mtime,
+            "iTunesDB must not be overwritten on second init_ipod call"
+        );
+    }
+
+    #[cfg(feature = "iphone")]
+    #[test]
+    fn init_ipod_device_is_iphone_family_false_by_default() {
+        let db = ItunesDb::new();
+        assert!(
+            !db.device_is_iphone_family(),
+            "new ItunesDb without sysinfo must not be iphone family"
+        );
     }
 }

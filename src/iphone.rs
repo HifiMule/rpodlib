@@ -63,6 +63,24 @@ pub struct IphoneSyncContext {
     provider: UsbmuxdProvider,
 }
 
+impl std::fmt::Debug for IphoneSyncContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IphoneSyncContext")
+            .field("lock_fd", &self.lock_fd)
+            .finish_non_exhaustive()
+    }
+}
+
+// `IphoneSyncContext` holds a live device connection and cannot be
+// meaningfully cloned.  Cloning an `ItunesDb` while a sync is active yields
+// a clone with no active context — callers must call `start_sync` again on
+// the clone if needed.
+impl Clone for IphoneSyncContext {
+    fn clone(&self) -> Self {
+        panic!("IphoneSyncContext cannot be cloned — it holds a live device connection");
+    }
+}
+
 /// Map an `IdeviceError` to a crate `Error`.
 fn idevice_err(e: IdeviceError) -> crate::Error {
     crate::Error::parse(crate::ErrorKind::Io, e.to_string())

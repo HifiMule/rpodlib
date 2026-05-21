@@ -51,9 +51,10 @@ pub use ipod_info::{
     resolve_ipod_info, IpodInfo, IpodModel, INVALID_IPOD_INFO, UNKNOWN_IPOD_INFO,
 };
 pub use itunesdb::{
-    cp_file, time_get_mac_time, time_host_to_mac, time_mac_to_host, ItunesDb, LimitSort, LimitType,
-    Playlist, SortOrder, SplAction, SplActionType, SplField, SplFieldType, SplMatch, SplPref,
-    SplRule, SplRuleValue, SplRules, Track, MEDIA_TYPE_AUDIOBOOK, MEDIA_TYPE_PODCAST,
+    cp_file, init_ipod, time_get_mac_time, time_host_to_mac, time_mac_to_host, ItunesDb,
+    LimitSort, LimitType, Playlist, SortOrder, SplAction, SplActionType, SplField, SplFieldType,
+    SplMatch, SplPref, SplRule, SplRuleValue, SplRules, Track, MEDIA_TYPE_AUDIOBOOK,
+    MEDIA_TYPE_PODCAST,
 };
 pub use paths::{
     filename_fs_to_ipod, filename_ipod_to_fs, get_artwork_dir, get_artworkdb_path, get_control_dir,
