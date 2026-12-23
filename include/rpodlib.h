@@ -2464,8 +2464,9 @@ void rpodlib_photodb_recovery_entries_free(RpodlibPhotoDbRecoveryEntries *entrie
 /**
  * Queue a copy of changed SysInfo for the next ordinary PhotoDB write. Passing
  * NULL clears the queue. Returns 1 for a valid PhotoDB handle, 0 otherwise.
- * The input is not consumed. A database or SysInfo failure leaves it queued;
- * success clears it even when thumbnail cleanup fails. An explicit
+ * The input is not consumed. A database failure or unconfirmed SysInfo
+ * installation leaves it queued. A confirmed installation clears the queue,
+ * including when PhotoDB or SysInfo cleanup fails. An explicit
  * write_with_sysinfo_status call does not alter this queue.
  */
 int rpodlib_photodb_set_pending_sysinfo(RpodlibPhotoDb *db, const RpodlibFlatSysInfo *info);

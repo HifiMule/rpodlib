@@ -5,6 +5,45 @@
 /// and ArtworkDB serialization are provided by separate modules.
 use std::path::{Path, PathBuf};
 
+/// String encoding tag in a PhotoDB name record. UTF-16 uses the database byte order.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PhotoDbStringTag {
+    LegacyUtf8 = 0,
+    #[default]
+    Utf8 = 1,
+    Utf16 = 2,
+}
+
+impl PhotoDbStringTag {
+    pub(crate) fn from_byte(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::LegacyUtf8),
+            1 => Some(Self::Utf8),
+            2 => Some(Self::Utf16),
+            _ => None,
+        }
+    }
+}
+
+/// Encoding tag for a big-endian PhotoDB name.
+pub type BigEndianStringTag = PhotoDbStringTag;
+
+/// Encoding tag for a big-endian PhotoDB thumbnail filename.
+pub type BigEndianFilenameTag = PhotoDbStringTag;
+
+/// Reserved header bytes, terminators, and padding retained from a PhotoDB string record.
+///
+/// The default writes zeroed reserved bytes and aligns the record without a terminator.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PhotoDbStringTail {
+    pub(crate) reserved_header: [u8; 16],
+    pub(crate) terminators: usize,
+    pub(crate) uncounted: Vec<u8>,
+    pub(crate) padding: Vec<u8>,
+    pub(crate) unaligned: bool,
+}
+
 /// One thumbnail image item as stored inside an ArtworkDB or PhotoDB on the
 /// iPod.  Mirrors `Itdb_Thumb_Ipod_Item` from `itdb_thumb.h`, with the
 /// `filename` field added (normally inherited from the parent `mhii` record
@@ -14,6 +53,20 @@ pub struct IpodThumbItem {
     /// Path to the ArtworkDB file that holds the pixel data for this item,
     /// stored in iPod colon-separated format (leading `:`).
     pub filename: String,
+    /// Original filename tag in a big-endian PhotoDB. New items use tag 1.
+    pub big_endian_filename_tag: BigEndianFilenameTag,
+    /// Little-endian PhotoDB filename tag. `None` uses the UTF-16LE default.
+    pub little_endian_filename_tag: Option<PhotoDbStringTag>,
+    /// Reserved header bytes and trailing data from the filename record.
+    pub filename_tail: PhotoDbStringTail,
+    /// Opaque bytes after the type-2 MHOD type field. `None` uses standard zero padding.
+    pub mhod_container_header_padding: Option<Vec<u8>>,
+    /// Opaque bytes after the MHNI record within the enclosing type-2 MHOD.
+    pub mhod_container_tail: Vec<u8>,
+    /// Opaque bytes after the known MHNI fields. `None` uses the standard zero padding.
+    pub mhni_header_padding: Option<Vec<u8>>,
+    /// Opaque bytes after the type-3 filename record within the enclosing MHNI.
+    pub mhni_tail: Vec<u8>,
     /// Image format ID as used by `image_format_from_id`.
     pub format_id: i32,
     /// Byte offset of the pixel data within the ArtworkDB file.
@@ -200,6 +253,10 @@ pub struct Artwork {
     pub id: u32,
     /// The `dbid` of the associated track.  Used internally by libgpod.
     pub dbid: u64,
+    /// Opaque bytes after the known PhotoDB MHII fields. `None` uses standard padding.
+    pub mhii_header_padding: Option<Vec<u8>>,
+    /// Opaque bytes after the thumbnail containers within the PhotoDB MHII record.
+    pub mhii_tail: Vec<u8>,
     pub unk028: i32,
     /// Rating from iPhoto × 20 (PhotoDB only).
     pub rating: u32,

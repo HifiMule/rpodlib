@@ -1,8 +1,10 @@
 //! Narrow GdkPixbuf decoding and scaling bridge.
+use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::marker::PhantomData;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::image::{thumbnail_scale_plan, OwnedThumbnailPixels, PixelLayout};
 use crate::{ArtworkFormat, ErrorKind, Result};
@@ -27,11 +29,27 @@ fn image_error(error: impl std::fmt::Display) -> crate::Error {
     crate::Error::parse(ErrorKind::Image, error.to_string())
 }
 
+fn load_process_library(path: &Path) -> Result<Arc<libloading::Library>> {
+    // GLib interns static strings and registers types from GdkPixbuf. Those
+    // references can outlive a processor, so keep its libraries loaded.
+    static LIBRARIES: OnceLock<Mutex<HashMap<PathBuf, Arc<libloading::Library>>>> = OnceLock::new();
+    let mut libraries = LIBRARIES
+        .get_or_init(Mutex::default)
+        .lock()
+        .map_err(|_| image_error("unable to lock GdkPixbuf library cache"))?;
+    if let Some(library) = libraries.get(path) {
+        return Ok(Arc::clone(library));
+    }
+    let library = Arc::new(crate::glib_collation::load_trusted_library(path).map_err(image_error)?);
+    libraries.insert(path.to_owned(), Arc::clone(&library));
+    Ok(library)
+}
+
 /// Decodes and transforms images with the same GdkPixbuf operations used by
 /// libgpod. Both library paths must identify trusted, ABI-compatible libraries.
 pub struct GdkThumbnailProcessor {
-    _gdk: libloading::Library,
-    _gobject: libloading::Library,
+    _gdk: Arc<libloading::Library>,
+    _gobject: Arc<libloading::Library>,
     loader_new: LoaderNew,
     loader_write: LoaderWrite,
     loader_close: LoaderClose,
@@ -79,14 +97,14 @@ impl GdkThumbnailProcessor {
     }
 
     /// Load GdkPixbuf and matching GObject shared libraries by absolute path.
+    /// The libraries remain loaded for the lifetime of the process.
     ///
     /// # Safety
     /// Both paths must point to trusted, mutually ABI-compatible GdkPixbuf and
     /// GObject libraries exporting the documented C interfaces.
     pub unsafe fn load(gdk_path: &Path, gobject_path: &Path) -> Result<Self> {
-        let gdk = crate::glib_collation::load_trusted_library(gdk_path).map_err(image_error)?;
-        let gobject =
-            crate::glib_collation::load_trusted_library(gobject_path).map_err(image_error)?;
+        let gdk = load_process_library(gdk_path)?;
+        let gobject = load_process_library(gobject_path)?;
         macro_rules! symbol {
             ($library:expr, $name:literal, $ty:ty) => {{
                 // SAFETY: names and C signatures are the documented stable

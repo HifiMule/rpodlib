@@ -3,21 +3,118 @@
 //! Ports the lifecycle and membership functions from `itdb_photoalbum.c`.
 //! PhotoDB binary parsing and serialization live in `artworkdb`.
 
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
-use crate::artwork::Artwork;
+use crate::artwork::{Artwork, BigEndianStringTag, PhotoDbStringTag, PhotoDbStringTail};
+
+/// Placement of the slideshow song ID and previous-album ID in `mhba`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PhotoAlbumHeaderLayout {
+    /// Fields start at offsets 52 and 60.
+    #[default]
+    Packed,
+    /// Fields start at offsets 56 and 64, as written by libgpod on hosts
+    /// that align 64-bit integers to eight bytes.
+    Aligned,
+}
+
+impl PhotoAlbumHeaderLayout {
+    pub(crate) fn offsets(self) -> (usize, usize) {
+        match self {
+            Self::Packed => (52, 60),
+            Self::Aligned => (56, 64),
+        }
+    }
+
+    pub(crate) fn fields_len(self) -> usize {
+        self.offsets().1 + 4
+    }
+}
+
+/// Opaque bytes retained from a PhotoDB MHBA album header.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PhotoAlbumHeaderPadding {
+    /// Four bytes before the slideshow song ID in the aligned layout.
+    pub(crate) alignment: [u8; 4],
+    /// Bytes after the previous-album ID, including any extended header.
+    pub(crate) trailing: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PhotoDbRootHeader {
+    pub(crate) unknown1: [u8; 4],
+    pub(crate) version: u32,
+    pub(crate) unknown3: [u8; 4],
+    pub(crate) tail: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PhotoDbFormatHeader {
+    pub(crate) unknown: [u8; 4],
+    pub(crate) padding: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct PhotoDbListMetadata {
+    pub(crate) padding: Option<Vec<u8>>,
+    pub(crate) tail: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum PhotoDbSection {
+    List { index: u16, has_list: bool },
+    Unknown(Vec<u8>),
+}
+
+/// Retained PhotoDB headers, section layout, and opaque data.
+#[derive(Debug, Default, Clone)]
+pub struct PhotoDbHeaderMetadata {
+    pub(crate) mhfd: Option<PhotoDbRootHeader>,
+    pub(crate) mhfd_tail: Vec<u8>,
+    /// Bytes after the declared MHFD record.
+    pub(crate) file_tail: Vec<u8>,
+    /// Original section order. A new database uses the standard order.
+    pub(crate) sections: Option<Vec<PhotoDbSection>>,
+    pub(crate) mhsd: [Option<Vec<u8>>; 3],
+    pub(crate) mhl: [PhotoDbListMetadata; 3],
+    // Identical format records are matched in occurrence order.
+    pub(crate) mhif: HashMap<(i32, u32), Vec<Option<PhotoDbFormatHeader>>>,
+}
+
+impl PhotoDbHeaderMetadata {
+    fn retain_file_format_headers(&mut self, formats: &[(i32, u32)]) {
+        if self.mhif.is_empty() {
+            return;
+        }
+        let mut counts = HashMap::new();
+        for &format in formats {
+            *counts.entry(format).or_insert(0) += 1;
+        }
+        self.mhif.retain(|format, headers| {
+            headers.truncate(counts.get(format).copied().unwrap_or_default());
+            headers.iter().any(Option::is_some)
+        });
+    }
+}
 
 /// In-memory representation of an iPod Photo database.
 ///
 /// Mirrors `Itdb_PhotoDB`.  The `device` pointer from the C struct is replaced
 /// by a plain `mountpoint` field; the application-reserved userdata/usertype
-/// fields and reserved padding are omitted.
+/// fields are omitted.
 #[derive(Debug, Default, Clone)]
 pub struct PhotoDb {
     pub mountpoint: Option<PathBuf>,
     /// Byte order of the PhotoDB records; defaults to little-endian.
     pub byte_order: crate::image::ByteOrder,
+    /// Opaque header and trailing data retained from disk.
+    pub header_metadata: PhotoDbHeaderMetadata,
+    /// Album header layout detected when opening the database. New databases
+    /// use packed headers by default.
+    pub album_header_layout: PhotoAlbumHeaderLayout,
     /// All photos in the database.  Each entry is the authoritative owner.
     pub photos: Vec<Arc<Artwork>>,
     /// Albums, first entry is always the master "Photo Library" album.
@@ -26,6 +123,8 @@ pub struct PhotoDb {
     /// Populated by `parse_photo_db`; written back by `serialize_photo_db`.
     pub file_formats: Vec<(i32, u32)>,
 }
+
+const PHOTO_THUMBNAIL_LIMIT: u64 = 256_000_000;
 
 /// Result of a PhotoDB write that reached the database commit.
 #[derive(Debug)]
@@ -37,12 +136,14 @@ pub enum PhotoDbWriteStatus {
     CommittedWithCleanupError(crate::Error),
 }
 
-/// Result of a PhotoDB write followed by an explicit changed SysInfo write.
+/// Result of a PhotoDB write that can also install changed SysInfo.
 /// The database is committed whenever this value is returned.
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct PhotoDbDeviceWriteStatus {
     pub database: PhotoDbWriteStatus,
+    /// Whether this write installed SysInfo, including when its cleanup failed.
+    pub sysinfo_committed: bool,
     /// A SysInfo installation or cleanup error after the PhotoDB commit. SysInfo
     /// itself may already be committed or its rollback may be uncertain.
     pub sysinfo_error: Option<crate::Error>,
@@ -243,7 +344,7 @@ impl PhotoDbRecoveryEntry {
 }
 
 /// A caller-owned queue of changed SysInfo for PhotoDB writes.
-/// The queued copy remains pending after a database or SysInfo failure.
+/// The queued copy remains pending until SysInfo installation is confirmed.
 #[derive(Debug, Clone, Default)]
 pub struct PhotoDbSysInfoQueue {
     pending: Option<crate::device::FlatSysInfo>,
@@ -261,22 +362,23 @@ impl PhotoDbSysInfoQueue {
     }
 
     /// Write the database and any queued SysInfo, refreshing detached albums.
-    /// A successful SysInfo install clears the queue even if thumbnail cleanup
-    /// failed. A database or SysInfo error leaves it pending for retry.
+    /// A confirmed SysInfo installation clears the queue even if cleanup failed.
     pub fn write_to_mountpoint(
         &mut self,
         database: &mut PhotoDb,
         detached: &mut [PhotoAlbum],
     ) -> crate::Result<PhotoDbDeviceWriteStatus> {
-        let status = match self.pending.as_ref() {
-            Some(info) => database
-                .write_to_mountpoint_with_sysinfo_and_detached_albums_and_status(info, detached)?,
-            None => PhotoDbDeviceWriteStatus {
-                database: database.write_to_mountpoint_with_detached_albums_and_status(detached)?,
-                sysinfo_error: None,
-            },
-        };
-        if status.sysinfo_error.is_none() {
+        self.write_with_sysinfo_installer(database, detached, write_photo_sysinfo)
+    }
+
+    fn write_with_sysinfo_installer(
+        &mut self,
+        database: &mut PhotoDb,
+        detached: &mut [PhotoAlbum],
+        install_sysinfo: PhotoSysInfoInstaller,
+    ) -> crate::Result<PhotoDbDeviceWriteStatus> {
+        let status = database.write_device(detached, self.pending.as_ref(), install_sysinfo)?;
+        if status.sysinfo_committed {
             self.pending = None;
         }
         Ok(status)
@@ -290,14 +392,38 @@ fn photo_write_result(status: PhotoDbWriteStatus) -> crate::Result<()> {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct MhiaHeader {
+    pub(crate) unknown: [u8; 4],
+    pub(crate) padding: Vec<u8>,
+}
+
+/// Opaque MHIA data retained for individual occurrences in a PhotoDB album.
+#[derive(Debug, Default, Clone)]
+pub struct PhotoAlbumMemberHeaders {
+    entries: Vec<(Weak<Artwork>, Option<MhiaHeader>)>,
+}
+
 /// A named collection of photos inside a [`PhotoDb`].
 ///
 /// Mirrors `Itdb_PhotoAlbum`.
 #[derive(Debug, Clone)]
 pub struct PhotoAlbum {
     pub name: String,
+    /// Original album-name encoding in a big-endian PhotoDB. New albums use tag 0.
+    pub big_endian_name_tag: BigEndianStringTag,
+    /// Original album-name encoding in a little-endian PhotoDB. New albums use tag 1.
+    pub little_endian_name_tag: PhotoDbStringTag,
+    /// Reserved header bytes and trailing data from the album-name record.
+    pub name_tail: PhotoDbStringTail,
+    /// Opaque header bytes apart from the encoded album name.
+    pub mhba_header_padding: PhotoAlbumHeaderPadding,
+    /// Opaque bytes after the name and member records within the enclosing MHBA.
+    pub mhba_tail: Vec<u8>,
     /// Shared references into `PhotoDb::photos`.
     pub members: Vec<Arc<Artwork>>,
+    /// MHIA bytes associated with member identities and duplicate occurrences.
+    pub mhia_headers: PhotoAlbumMemberHeaders,
     /// 0x01 = Photo Library (master), 0x02 = normal album.
     pub album_type: u8,
     pub playmusic: bool,
@@ -451,7 +577,7 @@ impl PhotoDb {
         let index = insert_index(position, self.photos.len());
         self.photos.insert(index, Arc::clone(&photo));
         let album_index = insert_index(position, self.photo_albums[0].members.len());
-        self.photo_albums[0].members.insert(album_index, photo);
+        self.photo_albums[0].insert_member(album_index, photo);
         Ok(index)
     }
 
@@ -516,7 +642,7 @@ impl PhotoDb {
     /// Write the database and distinguish completed cleanup from a cleanup
     /// error after commit. An `Err` can include an uncertain rollback.
     pub fn write_to_mountpoint_with_status(&mut self) -> crate::Result<PhotoDbWriteStatus> {
-        self.write_to_mountpoint_with_limit_and_status(256_000_000)
+        self.write_to_mountpoint_with_device_override(PHOTO_THUMBNAIL_LIMIT, None)
     }
 
     /// Write with explicitly changed device information. The provided model and
@@ -537,24 +663,26 @@ impl PhotoDb {
         sysinfo: &crate::device::FlatSysInfo,
         detached: &mut [PhotoAlbum],
     ) -> crate::Result<PhotoDbDeviceWriteStatus> {
-        let before = self.photos.clone();
-        let result = self.write_to_mountpoint_with_device_override(256_000_000, Some(sysinfo));
-        let replacements: std::collections::HashMap<_, _> = before
-            .iter()
-            .zip(&self.photos)
-            .map(|(old, current)| (Arc::as_ptr(old), Arc::clone(current)))
-            .collect();
-        for album in detached {
-            for member in &mut album.members {
-                if let Some(current) = replacements.get(&Arc::as_ptr(member)) {
-                    *member = Arc::clone(current);
-                }
-            }
-        }
-        let database = result?;
-        let sysinfo_error = write_photo_sysinfo(self.mountpoint.as_deref().unwrap(), sysinfo).err();
+        self.write_device(detached, Some(sysinfo), write_photo_sysinfo)
+    }
+
+    fn write_device(
+        &mut self,
+        detached: &mut [PhotoAlbum],
+        sysinfo: Option<&crate::device::FlatSysInfo>,
+        install_sysinfo: PhotoSysInfoInstaller,
+    ) -> crate::Result<PhotoDbDeviceWriteStatus> {
+        let database = self.write_and_refresh_detached(detached, sysinfo)?;
+        let (sysinfo_committed, sysinfo_error) = match sysinfo {
+            Some(info) => match install_sysinfo(self.mountpoint.as_deref().unwrap(), info) {
+                Ok(cleanup_error) => (true, cleanup_error),
+                Err(error) => (false, Some(error)),
+            },
+            None => (false, None),
+        };
         Ok(PhotoDbDeviceWriteStatus {
             database,
+            sysinfo_committed,
             sysinfo_error,
         })
     }
@@ -577,36 +705,36 @@ impl PhotoDb {
         &mut self,
         detached: &mut [PhotoAlbum],
     ) -> crate::Result<PhotoDbWriteStatus> {
+        self.write_and_refresh_detached(detached, None)
+    }
+
+    fn write_and_refresh_detached(
+        &mut self,
+        detached: &mut [PhotoAlbum],
+        sysinfo: Option<&crate::device::FlatSysInfo>,
+    ) -> crate::Result<PhotoDbWriteStatus> {
         if detached.is_empty() {
-            return self.write_to_mountpoint_with_status();
+            return self.write_to_mountpoint_with_device_override(PHOTO_THUMBNAIL_LIMIT, sysinfo);
         }
         let before = self.photos.clone();
-        let result = self.write_to_mountpoint_with_status();
+        let status =
+            self.write_to_mountpoint_with_device_override(PHOTO_THUMBNAIL_LIMIT, sysinfo)?;
         let replacements: std::collections::HashMap<_, _> = before
             .iter()
             .zip(&self.photos)
-            .map(|(old, current)| (Arc::as_ptr(old), Arc::clone(current)))
+            .map(|(old, current)| (Arc::as_ptr(old), current))
             .collect();
         for album in detached {
-            for member in &mut album.members {
-                if let Some(current) = replacements.get(&Arc::as_ptr(member)) {
-                    *member = Arc::clone(current);
-                }
-            }
+            album.refresh_member_refs(|member| {
+                replacements.get(&Arc::as_ptr(member)).copied().cloned()
+            });
         }
-        result
+        Ok(status)
     }
 
     #[cfg(test)]
     fn write_to_mountpoint_with_limit(&mut self, thumbnail_limit: u64) -> crate::Result<()> {
-        photo_write_result(self.write_to_mountpoint_with_limit_and_status(thumbnail_limit)?)
-    }
-
-    fn write_to_mountpoint_with_limit_and_status(
-        &mut self,
-        thumbnail_limit: u64,
-    ) -> crate::Result<PhotoDbWriteStatus> {
-        self.write_to_mountpoint_with_device_override(thumbnail_limit, None)
+        photo_write_result(self.write_to_mountpoint_with_device_override(thumbnail_limit, None)?)
     }
 
     fn write_to_mountpoint_with_device_override(
@@ -760,6 +888,9 @@ impl PhotoDb {
             validate_photo_thumbnail_names(directory, &relevant)?;
         }
         merge_photo_formats(&photo_formats, &mut snapshot.file_formats, has_pending)?;
+        snapshot
+            .header_metadata
+            .retain_file_format_headers(&snapshot.file_formats);
         let (generated, mut generated_files) = if has_pending {
             prepare_photo_thumbnails(
                 &photo_formats,
@@ -856,12 +987,8 @@ impl PhotoDb {
             .ok_or_else(|| photo_err("album ID overflow"))?;
         let mut previous = 100i32;
         for (index, album) in snapshot.photo_albums.iter_mut().enumerate() {
-            for member in &mut album.members {
-                *member =
-                    Arc::clone(replacements.get(&Arc::as_ptr(member)).ok_or_else(|| {
-                        photo_err("album references a photo outside the PhotoDB")
-                    })?);
-            }
+            // The preflight identity check resolved every member in this snapshot.
+            album.refresh_member_refs(|member| replacements.get(&Arc::as_ptr(member)).cloned());
             album.album_id = id;
             album.prev_album_id = previous;
             id = id
@@ -965,9 +1092,7 @@ impl PhotoDb {
     pub fn prune_detached_album(&self, album: &mut PhotoAlbum) -> usize {
         let live: std::collections::HashSet<_> = self.photos.iter().map(Arc::as_ptr).collect();
         let previous = album.members.len();
-        album
-            .members
-            .retain(|member| live.contains(&Arc::as_ptr(member)));
+        album.retain_members(|member| live.contains(&Arc::as_ptr(member)));
         previous - album.members.len()
     }
 
@@ -1031,9 +1156,7 @@ impl PhotoDb {
                 .map(Arc::as_ptr)
                 .collect();
             for album in &mut self.photo_albums {
-                album
-                    .members
-                    .retain(|photo| !removed.contains(&Arc::as_ptr(photo)));
+                album.retain_members(|photo| !removed.contains(&Arc::as_ptr(photo)));
             }
             self.photos
                 .retain(|photo| !removed.contains(&Arc::as_ptr(photo)));
@@ -1047,7 +1170,7 @@ impl PhotoDb {
     pub fn album_add_photo(&mut self, album_idx: usize, photo: Arc<Artwork>, pos: i32) {
         if let Some(alb) = self.photo_albums.get_mut(album_idx) {
             let idx = insert_index(pos, alb.members.len());
-            alb.members.insert(idx, photo);
+            alb.insert_member(idx, photo);
         }
     }
 
@@ -1060,7 +1183,7 @@ impl PhotoDb {
         let is_master = album_idx.is_none_or(|i| i == 0);
         if is_master {
             for alb in &mut self.photo_albums {
-                alb.members.retain(|m| !Arc::ptr_eq(m, photo));
+                alb.retain_members(|m| !Arc::ptr_eq(m, photo));
             }
             self.photos.retain(|m| !Arc::ptr_eq(m, photo));
         } else if let Some(i) = album_idx {
@@ -1070,7 +1193,7 @@ impl PhotoDb {
                     .iter()
                     .position(|member| Arc::ptr_eq(member, photo))
                 {
-                    alb.members.remove(position);
+                    alb.remove_member(position);
                 }
             }
         }
@@ -1800,21 +1923,20 @@ fn discover_photo_formats(
     Ok(capabilities.photo_formats())
 }
 
-// Install explicitly changed SysInfo after the PhotoDB commit. Keep a backup
-// and staged replacement if restoring the old file fails.
+type PhotoSysInfoInstaller =
+    fn(&std::path::Path, &crate::device::FlatSysInfo) -> crate::Result<Option<crate::Error>>;
+
+// An Ok result confirms installation and carries any subsequent cleanup error.
 fn write_photo_sysinfo(
     mountpoint: &std::path::Path,
     info: &crate::device::FlatSysInfo,
-) -> crate::Result<()> {
-    write_photo_sysinfo_with_rename(mountpoint, info, |from, to| std::fs::rename(from, to))
-}
-
-fn write_photo_sysinfo_with_rename(
-    mountpoint: &std::path::Path,
-    info: &crate::device::FlatSysInfo,
-    rename: PhotoRename,
-) -> crate::Result<()> {
-    write_photo_sysinfo_with_operations(mountpoint, info, rename, cleanup_photo_sysinfo_stage)
+) -> crate::Result<Option<crate::Error>> {
+    write_photo_sysinfo_with_operations(
+        mountpoint,
+        info,
+        |from, to| std::fs::rename(from, to),
+        cleanup_photo_sysinfo_stage,
+    )
 }
 
 type PhotoSysInfoCleanup =
@@ -1825,7 +1947,7 @@ fn write_photo_sysinfo_with_operations(
     info: &crate::device::FlatSysInfo,
     rename: PhotoRename,
     cleanup: PhotoSysInfoCleanup,
-) -> crate::Result<()> {
+) -> crate::Result<Option<crate::Error>> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT_SYSINFO: AtomicU64 = AtomicU64::new(0);
@@ -1940,11 +2062,11 @@ fn write_photo_sysinfo_with_operations(
         None
     };
     match (result, cleanup_error) {
-        (Ok(()), None) => Ok(()),
-        (Ok(()), Some(error)) => Err(photo_err(format!(
+        (Ok(()), None) => Ok(None),
+        (Ok(()), Some(error)) => Ok(Some(photo_err(format!(
             "SysInfo committed but cleanup failed: {error}{}",
             note.map(|note| format!("; {note}")).unwrap_or_default()
-        ))),
+        )))),
         (Err(error), None) => Err(error),
         (Err(error), Some(cleanup)) => Err(photo_err(format!(
             "{error}; SysInfo cleanup failed: {cleanup}{}",
@@ -3115,7 +3237,13 @@ impl PhotoAlbum {
     pub fn new(name: &str) -> Self {
         Self {
             name: name.to_owned(),
+            big_endian_name_tag: BigEndianStringTag::LegacyUtf8,
+            little_endian_name_tag: PhotoDbStringTag::Utf8,
+            name_tail: PhotoDbStringTail::default(),
+            mhba_header_padding: PhotoAlbumHeaderPadding::default(),
+            mhba_tail: Vec::new(),
             members: Vec::new(),
+            mhia_headers: PhotoAlbumMemberHeaders::default(),
             album_type: 2,
             playmusic: false,
             repeat: false,
@@ -3132,6 +3260,105 @@ impl PhotoAlbum {
             album_id: 0,
             prev_album_id: 0,
         }
+    }
+
+    pub(crate) fn set_member_headers(&mut self, headers: Vec<Option<MhiaHeader>>) {
+        self.mhia_headers.entries = if headers.iter().any(Option::is_some) {
+            self.members
+                .iter()
+                .map(Arc::downgrade)
+                .zip(headers)
+                .collect()
+        } else {
+            Vec::new()
+        };
+    }
+
+    pub(crate) fn members_with_headers(
+        &self,
+    ) -> impl Iterator<Item = (&Arc<Artwork>, Option<&MhiaHeader>)> {
+        // Public member lists can also be edited directly. Restore association
+        // by identity and consume duplicate entries in their original order.
+        let mut saved: HashMap<_, VecDeque<_>> = HashMap::new();
+        for (photo, header) in &self.mhia_headers.entries {
+            saved
+                .entry(photo.as_ptr())
+                .or_default()
+                .push_back(header.as_ref());
+        }
+        self.members.iter().map(move |member| {
+            let header = saved
+                .get_mut(&Arc::as_ptr(member))
+                .and_then(VecDeque::pop_front)
+                .flatten();
+            (member, header)
+        })
+    }
+
+    fn synchronize_member_headers(&mut self) {
+        let saved = &self.mhia_headers.entries;
+        if saved.is_empty()
+            || (saved.len() == self.members.len()
+                && saved
+                    .iter()
+                    .zip(&self.members)
+                    .all(|((photo, _), member)| photo.as_ptr() == Arc::as_ptr(member)))
+        {
+            return;
+        }
+        let headers = self
+            .members_with_headers()
+            .map(|(_, header)| header.cloned())
+            .collect();
+        self.set_member_headers(headers);
+    }
+
+    pub(crate) fn refresh_member_refs(
+        &mut self,
+        mut replace: impl FnMut(&Arc<Artwork>) -> Option<Arc<Artwork>>,
+    ) {
+        self.synchronize_member_headers();
+        for (index, member) in self.members.iter_mut().enumerate() {
+            if let Some(current) = replace(member) {
+                if let Some((saved, _)) = self.mhia_headers.entries.get_mut(index) {
+                    *saved = Arc::downgrade(&current);
+                }
+                *member = current;
+            }
+        }
+    }
+
+    fn insert_member(&mut self, index: usize, photo: Arc<Artwork>) {
+        self.synchronize_member_headers();
+        if !self.mhia_headers.entries.is_empty() {
+            self.mhia_headers
+                .entries
+                .insert(index, (Arc::downgrade(&photo), None));
+        }
+        self.members.insert(index, photo);
+    }
+
+    pub(crate) fn remove_member(&mut self, index: usize) {
+        self.synchronize_member_headers();
+        if !self.mhia_headers.entries.is_empty() {
+            self.mhia_headers.entries.remove(index);
+        }
+        self.members.remove(index);
+    }
+
+    pub(crate) fn retain_members(&mut self, mut keep: impl FnMut(&Arc<Artwork>) -> bool) {
+        self.synchronize_member_headers();
+        let mut saved = std::mem::take(&mut self.mhia_headers.entries).into_iter();
+        self.members.retain(|member| {
+            let header = saved.next();
+            if !keep(member) {
+                return false;
+            }
+            if let Some(header) = header {
+                self.mhia_headers.entries.push(header);
+            }
+            true
+        });
     }
 }
 
@@ -4441,10 +4668,19 @@ mod tests {
                     drop(lock);
                 }
                 let status = queue
-                    .write_to_mountpoint(&mut retry, std::slice::from_mut(&mut detached))
+                    .write_with_sysinfo_installer(
+                        &mut retry,
+                        std::slice::from_mut(&mut detached),
+                        install_sysinfo_with_cleanup_failure,
+                    )
                     .unwrap();
                 assert!(matches!(status.database, PhotoDbWriteStatus::Complete));
-                assert!(status.sysinfo_error.is_none() && !queue.is_pending());
+                assert!(status.sysinfo_committed && !queue.is_pending());
+                assert!(status
+                    .sysinfo_error
+                    .unwrap()
+                    .to_string()
+                    .contains("SysInfo committed but cleanup failed"));
                 assert_eq!(
                     crate::device::FlatSysInfo::read(&mount)
                         .unwrap()
@@ -4486,8 +4722,20 @@ mod tests {
                 let expected = child.wait_with_output().unwrap();
                 assert!(expected.status.success());
                 assert_eq!(&updated[before_thumbnail.len()..], expected.stdout);
+                assert!(queue
+                    .write_to_mountpoint(&mut retry, std::slice::from_mut(&mut detached))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("pending recovery entry"));
+                let entries = retry.pending_recovery_entries().unwrap();
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].kind, PhotoDbRecoveryKind::SysInfo);
+                std::fs::remove_dir_all(&entries[0].path).unwrap();
                 assert_eq!(retry.try_add_album(detached, -1).unwrap(), 1);
-                retry.write_to_mountpoint().unwrap();
+                let status = queue.write_to_mountpoint(&mut retry, &mut []).unwrap();
+                assert!(matches!(status.database, PhotoDbWriteStatus::Complete));
+                assert!(!status.sysinfo_committed && status.sysinfo_error.is_none());
+                assert_eq!(std::fs::read(&append_target).unwrap(), updated);
                 let loaded = PhotoDb::parse_from_mountpoint(&mount).unwrap();
                 assert!(loaded.photo_albums[1]
                     .members
@@ -5625,9 +5873,14 @@ mod tests {
             let target = device.join("SysInfo");
             std::fs::write(&target, b"ModelNumStr: MA146\n").unwrap();
             let info = crate::device::FlatSysInfo::from_bytes(b"ModelNumStr: MA623\n");
-            let error = write_photo_sysinfo_with_rename(&root, &info, rename)
-                .unwrap_err()
-                .to_string();
+            let error = write_photo_sysinfo_with_operations(
+                &root,
+                &info,
+                rename,
+                cleanup_photo_sysinfo_stage,
+            )
+            .unwrap_err()
+            .to_string();
             assert!(error.contains("injected SysInfo install failure"));
             if suffix == "restored" {
                 assert_eq!(std::fs::read(&target).unwrap(), b"ModelNumStr: MA146\n");
@@ -5704,17 +5957,24 @@ mod tests {
         }
     }
 
+    fn install_sysinfo_with_cleanup_failure(
+        mountpoint: &std::path::Path,
+        info: &crate::device::FlatSysInfo,
+    ) -> crate::Result<Option<crate::Error>> {
+        write_photo_sysinfo_with_operations(
+            mountpoint,
+            info,
+            |from, to| std::fs::rename(from, to),
+            |stage, backup, staged| {
+                std::fs::write(stage.join("unexpected"), b"held").unwrap();
+                cleanup_photo_sysinfo_stage(stage, backup, staged)
+            },
+        )
+    }
+
     #[test]
     #[allow(unsafe_code)]
     fn sysinfo_cleanup_failure_reports_that_sysinfo_committed() {
-        fn leave_unexpected(
-            stage: &std::path::Path,
-            backup: &std::path::Path,
-            staged: &std::path::Path,
-        ) -> Option<std::io::Error> {
-            std::fs::write(stage.join("unexpected"), b"held").unwrap();
-            cleanup_photo_sysinfo_stage(stage, backup, staged)
-        }
         for existing in [false, true] {
             let root = std::env::temp_dir().join(format!(
                 "rpod-photo-sysinfo-cleanup-{}-{existing}",
@@ -5727,28 +5987,6 @@ mod tests {
                 std::fs::write(&target, b"ModelNumStr: MA146\n").unwrap();
             }
             let info = crate::device::FlatSysInfo::from_bytes(b"ModelNumStr: MA623\n");
-            let error = write_photo_sysinfo_with_operations(
-                &root,
-                &info,
-                |from, to| std::fs::rename(from, to),
-                leave_unexpected,
-            )
-            .unwrap_err()
-            .to_string();
-            assert!(error.contains("SysInfo committed but cleanup failed"));
-            assert!(error.contains("SysInfo staging directory"));
-            assert_eq!(
-                crate::device::FlatSysInfo::read(&root)
-                    .unwrap()
-                    .get("ModelNumStr"),
-                Some("MA623")
-            );
-            let stage = std::fs::read_dir(&device)
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .find(|path| path.is_dir())
-                .unwrap();
-            assert_eq!(std::fs::read(stage.join("unexpected")).unwrap(), b"held");
             let mut db = PhotoDb::create(Some(root.clone()));
             let photo = Arc::new(Artwork {
                 thumbnail: Some(crate::artwork::Thumb::Ipod {
@@ -5761,8 +5999,30 @@ mod tests {
             db.photo_albums[0].members.push(Arc::clone(&photo));
             let mut detached = PhotoAlbum::new("detached");
             detached.members.extend([Arc::clone(&photo), photo]);
+            let mut queue = PhotoDbSysInfoQueue::default();
+            queue.set(Some(&info));
+            let status = queue
+                .write_with_sysinfo_installer(
+                    &mut db,
+                    std::slice::from_mut(&mut detached),
+                    install_sysinfo_with_cleanup_failure,
+                )
+                .unwrap();
+            assert!(matches!(status.database, PhotoDbWriteStatus::Complete));
+            assert!(status.sysinfo_committed && !queue.is_pending());
+            let error = status.sysinfo_error.unwrap().to_string();
+            assert!(error.contains("SysInfo committed but cleanup failed"));
+            assert!(error.contains("SysInfo staging directory"));
+            assert_eq!(std::fs::read(&target).unwrap(), info.to_bytes());
+            assert!(root.join("Photos/Photo Database").is_file());
+            assert!(detached
+                .members
+                .iter()
+                .all(|member| Arc::ptr_eq(member, &db.photos[0])));
             let entries = db.pending_recovery_entries().unwrap();
             assert_eq!(entries.len(), 1);
+            let stage = &entries[0].path;
+            assert_eq!(std::fs::read(stage.join("unexpected")).unwrap(), b"held");
             let note = String::from_utf8(entries[0].read_note().unwrap().unwrap()).unwrap();
             assert!(note.contains("SysInfo commit: confirmed"));
             assert!(note.contains("Failure: \"SysInfo cleanup failed:"));
@@ -5800,12 +6060,12 @@ mod tests {
                 crate::ffi::rpodlib_photodb_free(handle);
             }
             assert!(error.contains("recovery note:"));
-            let mut queue = PhotoDbSysInfoQueue::default();
-            queue.set(Some(&info));
             assert!(queue
                 .write_to_mountpoint(&mut db, std::slice::from_mut(&mut detached))
-                .is_err());
-            assert!(queue.is_pending());
+                .unwrap_err()
+                .to_string()
+                .contains("pending recovery entry"));
+            assert!(!queue.is_pending());
             assert!(detached
                 .members
                 .iter()
@@ -5813,11 +6073,14 @@ mod tests {
             std::fs::remove_file(stage.join("recovery.txt")).unwrap();
             std::fs::remove_file(stage.join("unexpected")).unwrap();
             std::fs::remove_dir(stage).unwrap();
+            let updated = b"ModelNumStr: MA623\nTestKey: after-cleanup\n";
+            std::fs::write(&target, updated).unwrap();
             let status = queue
                 .write_to_mountpoint(&mut db, std::slice::from_mut(&mut detached))
                 .unwrap();
             assert!(matches!(status.database, PhotoDbWriteStatus::Complete));
-            assert!(status.sysinfo_error.is_none() && !queue.is_pending());
+            assert!(!status.sysinfo_committed && status.sysinfo_error.is_none());
+            assert_eq!(std::fs::read(&target).unwrap(), updated);
             assert!(detached
                 .members
                 .iter()
@@ -6818,7 +7081,8 @@ mod tests {
                     |a, b| std::fs::rename(a, b),
                     sysinfo_cleanup,
                 )
-                .unwrap_err()
+                .unwrap()
+                .unwrap()
                 .to_string()
             } else {
                 let bytes = crate::artworkdb::serialize_photo_db(&db).unwrap();

@@ -2021,10 +2021,11 @@ a SysInfo commit or an uncertain rollback. A failed SysInfo rollback retains a
 backup and recovery note. C callers have
 `rpodlib_photodb_write_with_sysinfo_status` and explicit result values for each
 combination. `PhotoDbSysInfoQueue` lets Rust callers retain a copied change
-across database or SysInfo failures; the C handle exposes equivalent queue and
-pending-state functions. A successful SysInfo install clears the queue even if
-thumbnail cleanup fails. Explicit SysInfo writes do not alter an existing C
-queue. This is opt-in: ordinary writes without a queue do not update SysInfo.
+across database failures or unconfirmed SysInfo installs; the C handle exposes
+equivalent queue and pending-state functions. A confirmed SysInfo install clears
+the queue even if PhotoDB or SysInfo cleanup fails. Rust exposes that confirmation
+as `sysinfo_committed` alongside any cleanup error. Explicit SysInfo writes do
+not alter an existing C queue. This is opt-in: ordinary writes without a queue do not update SysInfo.
 A database write failure does not write SysInfo. Before a new write, retained
 `.rpodlib-photo-` or `.rpodlib-sysinfo-` staging entries must be inspected and
 resolved; the writer does not delete them automatically. Rust callers can list a
@@ -2036,4 +2037,203 @@ mountpoint whose database is missing. Both APIs can read a current regular
 `recovery.txt` as bounded raw bytes; snapshots can be stale and callers must
 prevent concurrent changes to the note, the entry, and its parents. If the Photo Database
 is missing, a retained PhotoDB stage also prevents initializing an empty library. Callers must prevent concurrent device synchronization. Real-device
-and full upstream writer differential validation remain outstanding.
+validation remains outstanding.
+
+### Upstream libgpod PhotoDB writer differential
+
+`tests/photodb_upstream.rs` exercises the checked-in libgpod revision's
+`itdb_photodb_write` through a C runner on Unix. The tests run when
+`RPODLIB_UPSTREAM_LIBGPOD` is set. Build libgpod with GdkPixbuf
+and libxml support enabled using the build procedure in
+`../gtkpod-libgpod/INSTALL_GIT`. The test needs a native C compiler,
+`pkg-config`, GLib headers, and an absolute path to the resulting shared
+library. Run from `rpodlib` with the GdkPixbuf and matching GObject paths used
+by the Rust thumbnail writer. On filesystems without sparse files, allow
+512 MB of temporary storage for the rollover fixture.
+
+```sh
+RPODLIB_UPSTREAM_LIBGPOD=/path/to/libgpod.so \
+RPODLIB_GDK_PIXBUF_PATH=/path/to/libgdk_pixbuf-2.0.so \
+RPODLIB_GOBJECT_PATH=/path/to/libgobject-2.0.so \
+cargo test --locked --test photodb_upstream -- --nocapture
+```
+
+- **Database bytes.** The unpacked upstream `mhba` struct places the slideshow
+  song ID and previous-album ID at offsets 56 and 64 on arm64 macOS. Packed
+  headers use offsets 52 and 60. Rust now recognizes libgpod's aligned album
+  headers by comparing the full previous-album ID sequence at each layout
+  offset, then retains the layout through parsing and writing. Fresh PhotoDBs default to
+  the packed layout. Rust callers can set `PhotoDb::album_header_layout` to
+  write aligned headers. Struct literals that specify all `PhotoDb` fields
+  must initialize this field or use `..PhotoDb::default()`. The upstream test
+  selects the C layout from `offsetof`, compares the full little-endian file
+  byte for byte, and lets libgpod rewrite a database edited by Rust. Rust
+  round-trip tests also cover both layouts in big-endian files.
+- **Little-endian PhotoDB.** Rust preserves UTF-8 tags 0 and 1 and UTF-16LE
+  tag 2 per filename and album name. New thumbnail filenames use tag 2 and
+  new album names use tag 1. Rust callers using exhaustive `IpodThumbItem`
+  or `PhotoAlbum` literals must initialize `little_endian_filename_tag`
+  or `little_endian_name_tag`, respectively. The upstream differential
+  checks mixed strings before and after a Rust mountpoint edit, including
+  UTF-16LE byte counts and padding. Libgpod reads the same strings and rewrites
+  album names as tag 1 and filenames as tag 2. ArtworkDB output continues
+  to write UTF-16LE filenames.
+- **Big-endian PhotoDB.** The unmodified upstream writer and Rust produce
+  identical bytes for metadata-only databases, including Unicode album names.
+  The upstream reader also reads Rust's populated files. Type-3 filename
+  records have a big-endian byte length and zero padding to a four-byte
+  boundary. Rust preserves tags 0 and 1 (UTF-8) and tag 2 (UTF-16BE) in
+  filename and album-name records, including after a rename or thumbnail
+  compaction. Newly generated thumbnails use tag 1, and new albums use
+  tag 0. Rust callers using exhaustive `IpodThumbItem` or `PhotoAlbum`
+  literals must initialize `big_endian_filename_tag` or
+  `big_endian_name_tag`, respectively. The upstream reader verifies mixed
+  filename and album-name encodings before and after a Rust edit. Fixtures
+  include non-BMP characters, and the tests check UTF-16BE byte counts and
+  padding. The Rust parser checks each string length against its record extent.
+- **String terminators and padding.** Both byte orders retain trailing NUL
+  code units included in the declared string length, uncounted bytes before
+  the declared padding, and explicit padding bytes. Rust keeps these bytes
+  separate from decoded names so they do not enter title strings or filesystem
+  paths. A no-op rewrite is byte-identical. An edit preserves the explicit bytes
+  and recalculates zero fill for alignment. The differential tests exercise the
+  unmodified upstream reader before and after a Rust album rename and thumbnail
+  compaction in each byte order. Exhaustive Rust struct literals for
+  `IpodThumbItem` and `PhotoAlbum` must initialize `filename_tail` and
+  `name_tail`, respectively. `PhotoDbStringTail::default()` uses the ordinary
+  zero-filled layout without a terminator.
+- **Thumbnail and album headers.** Rust keeps the opaque MHNI bytes after
+  the dimensions, the aligned MHBA gap before the song ID, and the MHBA bytes
+  after the previous-album ID. It retains the original header lengths and
+  copies opaque bytes unchanged in either byte order. Compaction updates the
+  thumbnail's filename and offset while retaining its MHNI bytes. Album edits
+  retain the corresponding MHBA bytes. Layout detection allows nonzero bytes
+  in the alignment gap and prefers the packed layout when both previous-ID
+  sequences match. Both upstream comparison builds read the modified fixtures
+  and zero the opaque header bytes on rewrite. Rust callers using exhaustive
+  literals must initialize `mhni_header_padding` on `IpodThumbItem` and
+  `mhba_header_padding` on `PhotoAlbum`.
+- **Photo and member headers.** Rust keeps the opaque MHII bytes after the
+  original image size and the MHIA unknown word and trailing bytes, including
+  extended headers. Album edits preserve each member occurrence's bytes even
+  when several members refer to the same photo. New members have canonical
+  headers. Member metadata follows photo identity through renumbering and
+  detached-album reattachment. Direct edits to the public `members` vector
+  match repeated photo references in their original occurrence order. Use the
+  album APIs to insert or remove duplicate entries while keeping that association.
+  The differential fixtures check both byte orders through duplicate
+  removal, insertion, renumbering, and reattachment. The upstream reader
+  resolves the same member lists, and the upstream writers zero the opaque
+  bytes when rewriting. Exhaustive Rust literals must initialize
+  `Artwork::mhii_header_padding` and `PhotoAlbum::mhia_headers`.
+- **Photo record tails.** Rust preserves the bytes after the declared
+  thumbnail containers in each MHII record. The bytes stay with the photo
+  through compaction and renumbering. The writer includes the tail in the
+  MHII total length and counts only the thumbnail containers. Differential
+  fixtures include nonzero and all-zero tails in both byte orders. Libgpod
+  reads the fixtures and drops the tails on rewrite. Exhaustive Rust
+  `Artwork` literals must initialize `mhii_tail`.
+- **Album record tails.** Rust preserves the bytes after the declared
+  MHOD name and MHIA member records inside MHBA. The bytes stay with the
+  album through renames, membership changes, and detached-album reattachment.
+  The MHBA total includes the tail, and the child counts describe the name
+  and member records. Libgpod reads both byte orders and drops the tails on
+  rewrite. Exhaustive Rust `PhotoAlbum` literals must initialize `mhba_tail`.
+- **Database and section headers.** Rust preserves the MHFD format version,
+  unknown words, flags, and trailing bytes, along with the reserved bytes in
+  each MHSD image, album, and file-format section header. It retains the header
+  lengths and recalculates the total lengths, section count, and next ID.
+  Both upstream readers accept the retained bytes after a no-op rewrite and
+  an album insertion. The upstream writers restore the standard header
+  values. Exhaustive Rust `PhotoDb` literals must initialize `header_metadata`
+  or use `..PhotoDb::default()`.
+- **Section order.** Rust writes the known image, album, and format lists
+  in their original positions and copies unknown MHSD sections in full,
+  including repeated unknown indexes. Newly needed lists are appended after
+  the original sections. A byte-order change requires all sections to be
+  understood. Differential fixtures verify byte-identical no-op rewrites
+  and preservation after album insertion in both byte orders. Libgpod
+  reads the known sections and writes them in standard order on rewrite,
+  dropping the unknown sections.
+- **Database record tail.** Rust keeps the bytes after the last declared
+  MHSD section through the end of the MHFD record. The MHFD total includes
+  those bytes and the section count still reflects the written sections.
+  The differential fixtures verify byte-identical no-op rewrites and
+  preservation after album insertion in both byte orders. Libgpod drops
+  the internal tail when rewriting the declared MHFD record.
+- **PhotoDB file tail.** Rust writes bytes beyond the declared MHFD extent
+  after the updated record. The MHFD total length covers the record alone.
+  The differential fixtures verify this in both byte orders. Libgpod
+  compares the declared length with the file size and falls back to an
+  empty Photo Library when the file has an external tail.
+- **List headers.** Rust preserves all bytes after the count in each MHLI,
+  MHLA, and MHLF header, including shorter or extended header layouts. The
+  writer derives the counts from the current image, album, and file-format
+  records. Differential fixtures verify byte-identical no-op rewrites and
+  preserve all three headers when an album is inserted in either byte order.
+  Libgpod reads the retained bytes and restores standard list headers on
+  rewrite.
+- **List tails.** Rust keeps the bytes after the declared child records
+  in each MHLI, MHLA, and MHLF list, including empty lists. These bytes count
+  toward the enclosing section and database lengths. The list count reflects
+  the current records. Differential fixtures verify byte-identical no-op
+  rewrites and preservation after album insertion in both byte orders.
+  Libgpod reads the fixtures and drops the tails on rewrite.
+- **File-format headers.** Rust preserves the MHIF unknown word, trailing
+  bytes, and declared header length in both byte orders. Metadata follows
+  each format ID and image-size pair, with identical records matched in
+  occurrence order. When SysInfo introduces a new size for an existing ID,
+  the new record uses a standard header and the existing records keep their
+  bytes. The unmodified upstream reader accepts both fixtures and its writer
+  regenerates standard MHIF headers from the current device formats.
+- **Thumbnail containers.** Rust keeps the reserved type-2 MHOD header bytes
+  and all bytes between the declared end of its MHNI record and the end of
+  the container. These bytes stay with the thumbnail when compaction changes
+  its filename. The MHOD total includes the retained tail, and the MHNI total
+  covers its own record. The upstream fixtures cover both byte orders.
+  Libgpod reads the retained bytes and drops the container tail on rewrite.
+  Exhaustive Rust `IpodThumbItem` literals must initialize
+  `mhod_container_header_padding` and `mhod_container_tail`.
+- **Thumbnail record tails.** Rust keeps the bytes after the declared
+  type-3 filename record inside MHNI, independently of any bytes inside the
+  filename record or after MHNI. Thumbnail compaction retains those bytes
+  and updates the MHNI and enclosing MHOD lengths. The differential fixtures
+  include nonzero bytes and all-zero tails in both byte orders. Libgpod reads
+  both fixtures and drops the tails on rewrite. Exhaustive Rust
+  `IpodThumbItem` literals must initialize `mhni_tail`.
+- **Reserved string header bytes.** Rust preserves all 16 unknown and reserved
+  bytes in filename and album-name MHOD headers. The bytes are copied at their
+  original offsets in either byte order. The writer recalculates understood
+  fields such as string length, record length, and alignment padding normally.
+  Fixtures give each record a distinct set of reserved bytes and compare them
+  after a Rust album rename and thumbnail compaction. The upstream reader
+  ignores those bytes, and libgpod zeroes them on rewrite in both comparisons
+  (using the filename-length-fixed build for big-endian filenames).
+- **Big-endian writer comparison.** The upstream type-3 writer uses an
+  uninitialized length before copying filename bytes. To compare populated
+  writes, build a second libgpod from a copy of the same source with
+  `tests/c_reference/libgpod-be-filename-length.patch` applied, then set
+  `RPODLIB_UPSTREAM_LIBGPOD_BE_FIXED` to that shared library in addition to
+  the environment above. The patch only initializes the length with
+  `strlen`. That build and Rust produce identical populated databases and
+  thumbnail files for the single-format fixture. With two formats, libgpod
+  prepends the items when reading, so two successive libgpod rewrites reverse
+  the filename records and then restore their original order. Rust retains
+  their on-disk order through a rewrite. On the tested little-endian host,
+  the patched C writer emits UTF-8 tag 1 for filenames and UTF-8 tag 0 for
+  album names when rewriting a mixed-encoding database.
+- **Rollover.** Both writers start a fresh file at the 256,000,000-byte
+  threshold and produce the same thumbnail payload. With an orphan occupying
+  the next index, libgpod removes and reuses it before the write. Rust gives the
+  new file the following index and retires the orphan after commit.
+- **Padded compaction.** For Touch format 3004, libgpod leaves the old file
+  and surviving offset in place when its size check uses 6,160-byte records
+  against 8,192-byte slots. Rust compacts the live slot, including its padding,
+  and updates the database reference.
+- **SysInfo.** Both persist changed values and preserve existing bytes on an
+  unchanged write. On a case-sensitive filesystem libgpod can create a
+  canonical `SysInfo` beside a mixed-case name. Rust updates the existing
+  spelling. With a directory at the Photo Database target, libgpod discards
+  the database flush error, reports success, and writes SysInfo. Rust returns
+  a database error and keeps the change queued. With a directory at the
+  SysInfo target, both commit the database and report the SysInfo error.

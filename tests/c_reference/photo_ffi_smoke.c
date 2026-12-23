@@ -470,12 +470,17 @@ int main(int argc, char **argv) {
         } else {
             file = fopen(renamed, "wb"); REQUIRE(file != NULL);
             REQUIRE(fwrite("other", 1, 5, file) == 5); REQUIRE(fclose(file) == 0);
+            REQUIRE(set_pending(db, info) == 1 && has_pending(db) == 1);
             REQUIRE(write_sysinfo(db, info) == RPODLIB_PHOTODB_WRITE_COMMITTED_SYSINFO_FAILED);
+            REQUIRE(has_pending(db) == 1);
+            REQUIRE(write_status(db) == RPODLIB_PHOTODB_WRITE_COMMITTED_SYSINFO_FAILED);
+            REQUIRE(has_pending(db) == 1);
             message = last_error(db);
             REQUIRE(message != NULL && strstr(message, "ambiguous SysInfo names") != NULL &&
                     strstr(message, "sYsInFo") != NULL);
             REQUIRE(remove(renamed) == 0);
-            REQUIRE(write_sysinfo(db, info) == RPODLIB_PHOTODB_WRITE_COMPLETE && last_error(db) == NULL);
+            REQUIRE(write_status(db) == RPODLIB_PHOTODB_WRITE_COMPLETE && last_error(db) == NULL);
+            REQUIRE(has_pending(db) == 0);
             free_string(message);
         }
 #endif

@@ -122,9 +122,32 @@ fn padded_touch_photo_slots_are_preserved_and_compacted() {
         }
         db.write_to_mountpoint().unwrap();
         assert_eq!(std::fs::read(&old).unwrap(), original);
+        let mut detached = rpodlib::PhotoAlbum::new("padded slots");
+        detached
+            .members
+            .extend([Arc::clone(&db.photos[2]), Arc::clone(&db.photos[3])]);
         let removed = Arc::clone(&db.photos[1]);
         db.remove_photo(None, &removed);
+        let info = rpodlib::FlatSysInfo::from_bytes(b"ModelNumStr: MA623\nTestKey: compacted\n");
+        let mut queue = rpodlib::PhotoDbSysInfoQueue::default();
+        queue.set(Some(&info));
+        let status = queue
+            .write_to_mountpoint(&mut db, std::slice::from_mut(&mut detached))
+            .unwrap();
+        assert!(matches!(
+            status.database,
+            rpodlib::PhotoDbWriteStatus::Complete
+        ));
+        assert!(status.sysinfo_committed && status.sysinfo_error.is_none());
+        assert!(!queue.is_pending());
+        assert!(Arc::ptr_eq(&detached.members[0], &db.photos[1]));
+        assert!(Arc::ptr_eq(&detached.members[1], &db.photos[2]));
+        db.try_add_album(detached, -1).unwrap();
         db.write_to_mountpoint().unwrap();
+        assert_eq!(
+            rpodlib::FlatSysInfo::read(&root).unwrap().get("TestKey"),
+            Some("compacted")
+        );
         let loaded = PhotoDb::parse_from_mountpoint(&root).unwrap();
         assert_eq!(loaded.byte_order, order);
         let items: Vec<_> = loaded
@@ -257,8 +280,7 @@ fn mountpoint_photo_write_assigns_ids_and_preserves_existing_thumbnails() {
                     size: 16,
                     width: 4,
                     height: 2,
-                    horizontal_padding: 0,
-                    vertical_padding: 0,
+                    ..IpodThumbItem::default()
                 }],
                 rotation: 0,
             }),
@@ -334,7 +356,8 @@ fn mountpoint_photo_write_assigns_ids_and_preserves_existing_thumbnails() {
     assert!(invalid_album.write_to_mountpoint().is_err());
     assert_eq!(std::fs::read(&db_path).unwrap(), original);
     let mut unknown = original.clone();
-    unknown[12] = 1;
+    // An MHFD next ID inconsistent with its records fails the lossless preflight.
+    unknown[28..32].copy_from_slice(&0u32.to_le_bytes());
     std::fs::write(&db_path, &unknown).unwrap();
     assert!(loaded.clone().write_to_mountpoint().is_err());
     assert_eq!(std::fs::read(&db_path).unwrap(), unknown);
@@ -455,20 +478,32 @@ fn big_endian_photo_database_round_trips_records_and_utf8_paths() {
     let root = std::env::temp_dir().join(format!("rpod-be-photo-{}", std::process::id()));
     let thumbs = root.join("Photos/Thumbs");
     std::fs::create_dir_all(&thumbs).unwrap();
-    std::fs::write(thumbs.join("Fété.ithmb"), [4u8; 16]).unwrap();
+    std::fs::write(thumbs.join("Fété📷.ithmb"), [4u8; 16]).unwrap();
+    std::fs::write(thumbs.join("F📷.ithmb"), [5u8; 8]).unwrap();
     let mut db = PhotoDb::create(Some(root.clone()));
     db.byte_order = rpodlib::ByteOrder::Big;
-    db.file_formats.push((10, 16));
+    db.file_formats.extend([(10, 16), (11, 8)]);
     let photo = Arc::new(Artwork {
         thumbnail: Some(Thumb::Ipod {
-            items: vec![IpodThumbItem {
-                filename: ":Thumbs:Fété.ithmb".into(),
-                format_id: 10,
-                size: 16,
-                width: 4,
-                height: 2,
-                ..Default::default()
-            }],
+            items: vec![
+                IpodThumbItem {
+                    filename: ":Thumbs:Fété📷.ithmb".into(),
+                    big_endian_filename_tag: rpodlib::BigEndianStringTag::Utf16,
+                    format_id: 10,
+                    size: 16,
+                    width: 4,
+                    height: 2,
+                    ..Default::default()
+                },
+                IpodThumbItem {
+                    filename: ":Thumbs:F📷.ithmb".into(),
+                    format_id: 11,
+                    size: 8,
+                    width: 2,
+                    height: 2,
+                    ..Default::default()
+                },
+            ],
             rotation: 0,
         }),
         ..Default::default()
@@ -476,37 +511,193 @@ fn big_endian_photo_database_round_trips_records_and_utf8_paths() {
     db.photos.push(Arc::clone(&photo));
     db.photo_albums[0].members.push(photo);
     db.photo_albums[0].name = "Été".into();
+    let mut selection = rpodlib::PhotoAlbum::new("Sélection 📷");
+    selection.big_endian_name_tag = rpodlib::BigEndianStringTag::Utf16;
+    selection.members.push(Arc::clone(&db.photos[0]));
+    let selection = db.try_add_album(selection, -1).unwrap();
     db.write_to_mountpoint().unwrap();
     let path = root.join("Photos/Photo Database");
-    let bytes = std::fs::read(&path).unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
     assert_eq!(&bytes[..4], b"dfhm");
     assert_eq!(u32::from_be_bytes(bytes[4..8].try_into().unwrap()), 0x84);
-    let offset = bytes
+    let filename_records = |bytes: &[u8]| {
+        bytes
+            .windows(4)
+            .enumerate()
+            .filter_map(|(i, tag)| {
+                (tag == b"dohm" && bytes.get(i + 12..i + 14) == Some(&[0, 3])).then_some(i)
+            })
+            .collect::<Vec<_>>()
+    };
+    let records = filename_records(&bytes);
+    assert_eq!(records.len(), 2);
+    assert_eq!(bytes[records[0] + 28], 2);
+    assert_eq!(bytes[records[1] + 28], 1);
+    let offset = records[0];
+    let length = u32::from_be_bytes(bytes[offset + 24..offset + 28].try_into().unwrap()) as usize;
+    let filename: Vec<_> = ":Thumbs:Fété📷.ithmb"
+        .encode_utf16()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    assert_eq!(&bytes[offset + 36..offset + 36 + length], filename);
+    let album_name = bytes
         .windows(4)
         .enumerate()
-        .find(|(i, tag)| *tag == b"dohm" && bytes.get(i + 12..i + 14) == Some(&[0, 3]))
+        .find(|(i, tag)| *tag == b"dohm" && bytes.get(i + 12..i + 14) == Some(&[0, 1]))
         .unwrap()
         .0;
-    assert_eq!(bytes[offset + 28], 1);
-    let length = u32::from_be_bytes(bytes[offset + 24..offset + 28].try_into().unwrap()) as usize;
-    assert_eq!(
-        &bytes[offset + 36..offset + 36 + length],
-        ":Thumbs:Fété.ithmb".as_bytes()
-    );
+    assert_eq!(bytes[album_name + 28], 0);
+    bytes[album_name + 28] = 1;
+    bytes[records[1] + 28] = 0;
+    std::fs::write(&path, &bytes).unwrap();
     let mut loaded = PhotoDb::parse_from_mountpoint(&root).unwrap();
     assert_eq!(loaded.byte_order, rpodlib::ByteOrder::Big);
     assert_eq!(loaded.photo_albums[0].name, "Été");
+    assert_eq!(loaded.photo_albums[selection].name, "Sélection 📷");
     assert!(Arc::ptr_eq(
         &loaded.photos[0],
         &loaded.photo_albums[0].members[0]
     ));
     loaded.write_to_mountpoint().unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), bytes);
-    std::fs::remove_file(path).unwrap();
-    std::fs::remove_file(thumbs.join("Fété.ithmb")).unwrap();
-    std::fs::remove_dir(&thumbs).unwrap();
-    std::fs::remove_dir(root.join("Photos")).unwrap();
-    std::fs::remove_dir(root).unwrap();
+    // An orphaned slot forces the tagged item's path to change during compaction.
+    std::fs::write(thumbs.join("Fété📷.ithmb"), [4u8; 32]).unwrap();
+    loaded.photo_albums[0].name = "Été 2".into();
+    loaded.photo_albums[selection].name = "Sélection 📷 2".into();
+    loaded.write_to_mountpoint().unwrap();
+    let compacted = std::fs::read(&path).unwrap();
+    let tags: Vec<_> = filename_records(&compacted)
+        .into_iter()
+        .map(|offset| compacted[offset + 28])
+        .collect();
+    assert_eq!(tags, [2, 0]);
+    let reloaded = PhotoDb::parse_from_mountpoint(&root).unwrap();
+    assert_eq!(reloaded.photo_albums[0].name, "Été 2");
+    assert_eq!(
+        reloaded.photo_albums[0].big_endian_name_tag,
+        rpodlib::BigEndianStringTag::Utf8
+    );
+    let album = &reloaded.photo_albums[selection];
+    assert_eq!(album.name, "Sélection 📷 2");
+    assert_eq!(
+        album.big_endian_name_tag,
+        rpodlib::BigEndianStringTag::Utf16
+    );
+    assert!(Arc::ptr_eq(&album.members[0], &reloaded.photos[0]));
+    let items = reloaded.photos[0].thumbnail.as_ref().unwrap().ipod_items();
+    assert_eq!(items[0].filename, ":Thumbs:F10_1.ithmb");
+    assert_eq!(items[1].filename, ":Thumbs:F📷.ithmb");
+    assert!(!thumbs.join("Fété📷.ithmb").exists());
+    assert_eq!(
+        std::fs::read(thumbs.join("F10_1.ithmb")).unwrap(),
+        [4u8; 16]
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn little_endian_mountpoint_preserves_mixed_name_encodings() {
+    use rpodlib::PhotoDbStringTag;
+    use std::fs;
+
+    let root = std::env::temp_dir().join(format!("rpod-le-encodings-{}", std::process::id()));
+    let thumbs = root.join("Photos/Thumbs");
+    fs::create_dir_all(&thumbs).unwrap();
+    let source = thumbs.join("Fété.ithmb");
+    fs::write(&source, [4; 16]).unwrap();
+    fs::write(thumbs.join("F📷.ithmb"), [5; 16]).unwrap();
+    let mut db = PhotoDb::create(Some(root.clone()));
+    db.file_formats.extend([(10, 16), (11, 16)]);
+    let photo = Arc::new(Artwork {
+        thumbnail: Some(Thumb::Ipod {
+            items: vec![
+                IpodThumbItem {
+                    filename: ":Thumbs:Fété.ithmb".into(),
+                    format_id: 10,
+                    size: 16,
+                    width: 4,
+                    height: 2,
+                    little_endian_filename_tag: Some(PhotoDbStringTag::LegacyUtf8),
+                    ..Default::default()
+                },
+                IpodThumbItem {
+                    filename: ":Thumbs:F📷.ithmb".into(),
+                    format_id: 11,
+                    size: 16,
+                    width: 4,
+                    height: 2,
+                    ..Default::default()
+                },
+            ],
+            rotation: 0,
+        }),
+        ..Default::default()
+    });
+    db.photos.push(Arc::clone(&photo));
+    db.photo_albums[0].members.push(Arc::clone(&photo));
+    let mut album = rpodlib::PhotoAlbum::new("Sélection 📷");
+    album.little_endian_name_tag = PhotoDbStringTag::Utf16;
+    album.members.push(photo);
+    db.try_add_album(album, -1).unwrap();
+    db.write_to_mountpoint().unwrap();
+
+    let records = |data: &[u8], kind: u8| {
+        data.windows(4)
+            .enumerate()
+            .filter_map(|(i, tag)| {
+                (tag == b"mhod" && data.get(i + 12..i + 14) == Some(&[kind, 0])).then_some(i)
+            })
+            .collect::<Vec<_>>()
+    };
+    let path = root.join("Photos/Photo Database");
+    let mut bytes = fs::read(&path).unwrap();
+    let names = records(&bytes, 1);
+    assert_eq!(
+        names
+            .iter()
+            .map(|offset| bytes[offset + 28])
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    // Load the other UTF-8 tag from disk instead of setting it on the Rust model.
+    bytes[names[0] + 28] = 0;
+    fs::write(&path, &bytes).unwrap();
+
+    let mut loaded = PhotoDb::parse_from_mountpoint(&root).unwrap();
+    loaded.write_to_mountpoint().unwrap();
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+
+    // Compaction changes one filename while an album rename changes a UTF-16LE payload.
+    fs::write(&source, [4; 32]).unwrap();
+    loaded.photo_albums[1].name = "Sélection 📷 2".into();
+    loaded.write_to_mountpoint().unwrap();
+    let edited = fs::read(&path).unwrap();
+    for kind in [1, 3] {
+        let tags: Vec<_> = records(&edited, kind)
+            .into_iter()
+            .map(|offset| edited[offset + 28])
+            .collect();
+        assert_eq!(tags, [0, 2]);
+    }
+    let reloaded = PhotoDb::parse_from_mountpoint(&root).unwrap();
+    assert_eq!(reloaded.photo_albums[1].name, "Sélection 📷 2");
+    let items = reloaded.photos[0].thumbnail.as_ref().unwrap().ipod_items();
+    assert_eq!(items[0].filename, ":Thumbs:F10_1.ithmb");
+    assert_eq!(items[1].filename, ":Thumbs:F📷.ithmb");
+    assert!(!source.exists());
+
+    // The shared ArtworkDB writer keeps its UTF-16LE filename format.
+    let artwork = rpodlib::artworkdb::serialize_artwork_db(
+        std::slice::from_ref(reloaded.photos[0].as_ref()),
+        &[],
+    )
+    .unwrap();
+    let artwork_tags: Vec<_> = records(&artwork, 3)
+        .into_iter()
+        .map(|offset| artwork[offset + 28])
+        .collect();
+    assert_eq!(artwork_tags, [2, 2]);
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

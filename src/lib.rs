@@ -38,7 +38,10 @@ mod aes;
 mod error;
 mod zlib;
 
-pub use artwork::{Artwork, IpodThumbItem, Thumb};
+pub use artwork::{
+    Artwork, BigEndianFilenameTag, BigEndianStringTag, IpodThumbItem, PhotoDbStringTag,
+    PhotoDbStringTail, Thumb,
+};
 pub use artworkdb::{
     generate_artwork, generate_artwork_with_limit, merge_existing_artwork, parse_photo_db,
     serialize_artwork_db, serialize_photo_db, GeneratedArtwork, GeneratedIthmb, MergedArtwork,
@@ -71,7 +74,8 @@ pub use paths::{
     musicdirs_number_by_mountpoint, resolve_path,
 };
 pub use photodb::{
-    PhotoAlbum, PhotoDb, PhotoDbDeviceWriteStatus, PhotoDbRecoveryEntry, PhotoDbRecoveryFileType,
+    PhotoAlbum, PhotoAlbumHeaderLayout, PhotoAlbumHeaderPadding, PhotoAlbumMemberHeaders, PhotoDb,
+    PhotoDbDeviceWriteStatus, PhotoDbHeaderMetadata, PhotoDbRecoveryEntry, PhotoDbRecoveryFileType,
     PhotoDbRecoveryKind, PhotoDbRecoveryNoteEnding, PhotoDbSysInfoQueue, PhotoDbWriteStatus,
     PHOTO_DB_RECOVERY_NOTE_END_MARKER, PHOTO_DB_RECOVERY_NOTE_MAX_BYTES,
     PHOTO_DB_RECOVERY_NOTE_TRUNCATED_MARKER,

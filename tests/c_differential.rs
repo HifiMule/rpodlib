@@ -5505,35 +5505,109 @@ fn pending_timestamp_range_is_checked_for_each_destination() {
 }
 
 #[test]
-#[cfg(unix)]
-fn colliding_sysinfo_blocks_unqueued_device_write() {
-    assert_eq!(
-        run_oracle("photo_case_name_match", b"SysInfo sYsInFo"),
-        b"1"
-    );
+fn colliding_sysinfo_defers_queued_install_until_the_name_is_repaired() {
+    use std::sync::Arc;
+
     let root =
         std::env::temp_dir().join(format!("rpod-photo-sysinfo-model-{}", std::process::id()));
     let device = root.join("iPod_Control/Device");
     let photos = root.join("Photos");
     std::fs::create_dir_all(&device).unwrap();
     std::fs::create_dir_all(&photos).unwrap();
-    let first = device.join("SysInfo");
-    let second = device.join("sYsInFo");
-    std::fs::write(&first, b"ModelNumStr: MA623\n").unwrap();
-    std::fs::write(&second, b"ModelNumStr: MA146\n").unwrap();
+    let first = device.join("sYsInFo");
+    let second = device.join("SysInfo");
+    let original = b"ModelNumStr: MA146\n";
+    std::fs::write(&first, original).unwrap();
+    let collision = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&second)
+    {
+        Ok(mut file) => {
+            file.write_all(b"ModelNumStr: MA497\n").unwrap();
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(error) => panic!("could not create SysInfo collision fixture: {error}"),
+    };
     let mut db = rpodlib::PhotoDb::create(Some(root.clone()));
-    let error = db.write_to_mountpoint().unwrap_err();
-    assert!(error.to_string().contains("ambiguous SysInfo names"));
-    assert!(!photos.join("Photo Database").exists());
-    std::fs::remove_file(second).unwrap();
+    let photo = Arc::new(rpodlib::Artwork {
+        thumbnail: Some(rpodlib::Thumb::Ipod {
+            rotation: 0,
+            items: Vec::new(),
+        }),
+        ..Default::default()
+    });
+    db.photos.push(Arc::clone(&photo));
+    db.photo_albums[0].members.push(Arc::clone(&photo));
+    let mut detached = rpodlib::PhotoAlbum::new("detached");
+    detached.members.extend([Arc::clone(&photo), photo]);
+
+    let database = photos.join("Photo Database");
+    if collision {
+        assert_eq!(
+            run_oracle("photo_case_name_match", b"SysInfo sYsInFo"),
+            b"1"
+        );
+        let error = db.write_to_mountpoint().unwrap_err();
+        assert!(error.to_string().contains("ambiguous SysInfo names"));
+        assert!(!database.exists());
+    }
+    let mut queue = rpodlib::PhotoDbSysInfoQueue::default();
+    queue.set(Some(&rpodlib::FlatSysInfo::from_bytes(
+        b"ModelNumStr: MA623\n",
+    )));
+    let status = queue
+        .write_to_mountpoint(&mut db, std::slice::from_mut(&mut detached))
+        .unwrap();
+    assert!(matches!(
+        status.database,
+        rpodlib::PhotoDbWriteStatus::Complete
+    ));
+    assert!(database.is_file());
+    assert_eq!(status.sysinfo_committed, !collision);
+    assert_eq!(queue.is_pending(), collision);
+    let status_code = if status.sysinfo_error.is_some() {
+        b'3'
+    } else {
+        b'1'
+    };
+    let input = if collision { b"0 1" } else { b"0 0" };
+    assert_eq!(run_oracle("photo_post_commit_status", input), [status_code]);
+    assert!(detached
+        .members
+        .iter()
+        .all(|member| Arc::ptr_eq(member, &db.photos[0])));
+    if collision {
+        assert!(status
+            .sysinfo_error
+            .unwrap()
+            .to_string()
+            .contains("ambiguous SysInfo names"));
+        assert_eq!(std::fs::read(&first).unwrap(), original);
+        assert_eq!(std::fs::read(&second).unwrap(), b"ModelNumStr: MA497\n");
+        std::fs::remove_file(second).unwrap();
+        let retry = queue
+            .write_to_mountpoint(&mut db, std::slice::from_mut(&mut detached))
+            .unwrap();
+        assert!(retry.sysinfo_committed && retry.sysinfo_error.is_none());
+        assert!(!queue.is_pending());
+    }
+    assert_eq!(std::fs::read(&first).unwrap(), b"ModelNumStr: MA623\n");
+    let device_names: Vec<_> = std::fs::read_dir(&device)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(device_names, [std::ffi::OsString::from("sYsInFo")]);
+    db.try_add_album(detached, -1).unwrap();
     db.write_to_mountpoint().unwrap();
-    assert!(photos.join("Photo Database").is_file());
-    std::fs::remove_file(photos.join("Photo Database")).unwrap();
-    std::fs::remove_dir(photos).unwrap();
-    std::fs::remove_file(first).unwrap();
-    std::fs::remove_dir(device).unwrap();
-    std::fs::remove_dir(root.join("iPod_Control")).unwrap();
-    std::fs::remove_dir(root).unwrap();
+    let parsed = rpodlib::PhotoDb::parse_from_mountpoint(&root).unwrap();
+    assert_eq!(parsed.photo_albums[1].members.len(), 2);
+    assert!(parsed.photo_albums[1]
+        .members
+        .iter()
+        .all(|member| Arc::ptr_eq(member, &parsed.photos[0])));
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -5792,6 +5866,20 @@ fn edited_photo_timestamp_boundaries_preserve_queued_retries() {
                     parsed.photos[0].digitized_date
                 };
                 assert_eq!(actual, if expected { value } else { 123 });
+                let bytes = std::fs::read(photos.join("Photo Database")).unwrap();
+                let (tag, big_endian) = match order {
+                    rpodlib::ByteOrder::Little => (b"mhii", 0),
+                    rpodlib::ByteOrder::Big => (b"iihm", 1),
+                };
+                let record = bytes.windows(4).position(|window| window == tag).unwrap();
+                let dates = format!(
+                    "{big_endian} {} {}",
+                    db.photos[0].creation_date, db.photos[0].digitized_date,
+                );
+                assert_eq!(
+                    &bytes[record + 40..record + 48],
+                    run_oracle("photo_mhii_dates", dates.as_bytes()),
+                );
                 assert_eq!(parsed.byte_order, order);
                 assert_eq!(parsed.photo_albums[1].members.len(), 2);
                 assert!(parsed.photo_albums[1]

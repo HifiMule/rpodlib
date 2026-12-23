@@ -937,6 +937,18 @@ int main(int argc, char **argv) {
         putchar(value >= 0 && (unsigned long long)value <= UINT32_MAX ? '1' : '0');
         return 0;
     }
+    /* The two guint32 date fields written to mhii, in device byte order. */
+    if (strcmp(argv[1], "photo_mhii_dates") == 0) {
+        unsigned int creation, digitized;
+        int big_endian, i;
+        if (scanf("%d %u %u", &big_endian, &creation, &digitized) != 3) return 2;
+        for (i = 0; i < 8; ++i) {
+            uint32_t date = i < 4 ? creation : digitized;
+            int byte = big_endian ? 3 - i % 4 : i % 4;
+            if (putchar((int)((date >> (8 * byte)) & 0xff)) == EOF) return 6;
+        }
+        return 0;
+    }
     /* device_time_time_t_to_mac: Mac epoch plus the device timezone. */
     /* device_time_time_t_to_mac followed by the writer's 32-bit field. */
     if (strcmp(argv[1], "photo_timestamp_custom") == 0) {

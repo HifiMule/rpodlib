@@ -1,0 +1,12 @@
+diff --git a/src/db-artwork-writer.c b/src/db-artwork-writer.c
+--- a/src/db-artwork-writer.c
++++ b/src/db-artwork-writer.c
+@@ -333,7 +333,7 @@ write_mhod_type_3 (gchar *string, iPodBuffer *buffer)
+ 	    break;
+ 	case G_BIG_ENDIAN:
+ 	    mhod->encoding = 1; /* 8 bit field, no need to byteswap */
+-            /* FIXME: len isn't initialized */
++	    len = strlen (string);
+ 	    mhod->string_len = get_gint32 (len, buffer->byte_order);
+ 	    /* pad string if necessary */
+ 	    /* e.g. len = 7 bytes, len%4 = 3, 4-3=1 -> requires 1 byte

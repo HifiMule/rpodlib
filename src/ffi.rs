@@ -10239,7 +10239,8 @@ pub unsafe extern "C" fn rpodlib_photodb_recovery_entries_free(
 
 /// Queue a copy of changed device information for the next ordinary PhotoDB
 /// write. Passing a null `info` clears the pending copy. Returns 1 on success.
-/// A failed database or SysInfo write leaves the copy pending for retry.
+/// The copy remains pending until SysInfo installation is confirmed, even if
+/// the database has already committed.
 ///
 /// # Safety
 /// `db` must be a live uniquely borrowed PhotoDB handle or null. `info` must
@@ -10854,8 +10855,7 @@ pub unsafe extern "C" fn rpodlib_photodb_owned_album_prune_stale(
         let before = owned.album.members.len();
         owned
             .album
-            .members
-            .retain(|member| handle.resolve_album_member(member, &live).is_some());
+            .retain_members(|member| handle.resolve_album_member(member, &live).is_some());
         Some(before - owned.album.members.len())
     })
 }
@@ -10879,7 +10879,7 @@ pub unsafe extern "C" fn rpodlib_photodb_owned_album_remove_member(
         if index >= owned.album.members.len() {
             return None;
         }
-        owned.album.members.remove(index);
+        owned.album.remove_member(index);
         Some(1)
     })
 }
@@ -10914,7 +10914,8 @@ pub unsafe extern "C" fn rpodlib_photodb_album_add(
         let members = handle.resolve_album_members(&owned.album)?;
         // SAFETY: validation succeeded and ownership is now transferred.
         let mut a = unsafe { owned_album_from_ptr(album) }?;
-        a.members = members;
+        let mut members = members.into_iter();
+        a.refresh_member_refs(|_| members.next());
         let db = &mut handle.db;
         db.add_album(a, pos);
         Some(if pos < 0 || pos as usize >= db.photo_albums.len() {

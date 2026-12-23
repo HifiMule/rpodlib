@@ -339,6 +339,7 @@ impl IthmbBuilder {
             })?,
             vertical_padding: i16::try_from(vpad)
                 .map_err(|_| crate::Error::parse(ErrorKind::Image, "vertical padding overflow"))?,
+            ..crate::artwork::IpodThumbItem::default()
         };
         self.bytes.try_reserve_exact(slot_size).map_err(|_| {
             crate::Error::parse(ErrorKind::Image, "unable to allocate thumbnail file")
