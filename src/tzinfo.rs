@@ -395,6 +395,16 @@ pub fn read_prefs_timezone(prefs_path: &Path) -> Option<i32> {
     Some(utc_shift)
 }
 
+/// Device timezone in seconds east of UTC, falling back to the host timezone
+/// when Preferences is absent or invalid, as libgpod does.
+pub fn timezone_for_mountpoint(mountpoint: impl AsRef<Path>) -> i32 {
+    crate::paths::get_device_dir(mountpoint)
+        .and_then(|dir| crate::paths::resolve_path(dir, ["Preferences"]))
+        .and_then(|path| read_prefs_timezone(&path))
+        .or_else(host_timezone)
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

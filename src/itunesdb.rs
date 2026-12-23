@@ -20,12 +20,21 @@ const MAC_EPOCH_DIFF: i64 = 2_082_844_800;
 /// Manual playlist order. Matches `ITDB_PSO_MANUAL` in `itdb.h`.
 const PLAYLIST_SORT_MANUAL: u32 = 1;
 
-fn mac_to_unix(t: u32) -> i64 {
-    t as i64 - MAC_EPOCH_DIFF
+fn mac_to_unix(t: u32, timezone_shift: i32) -> i64 {
+    if t == 0 {
+        0
+    } else {
+        t as i64 - MAC_EPOCH_DIFF - i64::from(timezone_shift)
+    }
 }
 
-fn unix_to_mac(t: i64) -> u32 {
-    (t + MAC_EPOCH_DIFF) as u32
+fn unix_to_mac(t: i64, timezone_shift: i32) -> u32 {
+    if t == 0 {
+        0
+    } else {
+        t.wrapping_add(MAC_EPOCH_DIFF)
+            .wrapping_add(i64::from(timezone_shift)) as u32
+    }
 }
 
 fn itunes_err(msg: impl Into<String>) -> Error {
@@ -98,6 +107,7 @@ const MHOD_SPLRULES: u32 = 51;
 struct Reader<'a> {
     data: &'a [u8],
     reversed: bool,
+    timezone_shift: i32,
 }
 
 impl<'a> Reader<'a> {
@@ -116,11 +126,13 @@ impl<'a> Reader<'a> {
             Some(Self {
                 data,
                 reversed: false,
+                timezone_shift: 0,
             })
         } else if data[..4] == reversed_magic {
             Some(Self {
                 data,
                 reversed: true,
+                timezone_shift: 0,
             })
         } else {
             None
@@ -216,11 +228,15 @@ impl<'a> Reader<'a> {
 
 struct Writer {
     buf: Vec<u8>,
+    timezone_shift: i32,
 }
 
 impl Writer {
     fn new() -> Self {
-        Writer { buf: Vec::new() }
+        Writer {
+            buf: Vec::new(),
+            timezone_shift: 0,
+        }
     }
     fn pos(&self) -> usize {
         self.buf.len()
@@ -356,7 +372,9 @@ pub struct Track {
     /// `true` when the track is checked (enabled) in iTunes.
     /// Stored as 0=checked, 1=unchecked in the binary format.
     pub checked: bool,
-    pub rating: u8,
+    /// In-memory rating, matching libgpod's 32-bit field. The iTunesDB record
+    /// stores only the low byte.
+    pub rating: u32,
     pub app_rating: u8,
     pub bpm: u16,
     pub artwork_count: u16,
@@ -1297,7 +1315,8 @@ pub struct ItunesDb {
     ///
     /// Populated by [`parse_from_mountpoint`][Self::parse_from_mountpoint];
     /// `None` when the database was opened without a mountpoint or the
-    /// `SysInfo` file is absent.  Mirrors `Itdb_Device::sysinfo` in libgpod.
+    /// `SysInfo` file is absent. Also refreshed by [`set_mountpoint`][Self::set_mountpoint].
+    /// Mirrors `Itdb_Device::sysinfo` in libgpod.
     pub sysinfo: Option<crate::device::FlatSysInfo>,
     /// Explicit logical dimensions for UYVY format IDs with known even
     /// physical device canvases. This runtime configuration is not serialized.
@@ -1315,6 +1334,38 @@ pub struct ItunesDb {
     /// stopping the underlying session) by `stop_sync` until it reaches zero.
     #[cfg(feature = "iphone")]
     pub iphone_sync_nest_level: u32,
+}
+
+/// Result of importing an iTunesDB and its optional play-count file.
+#[derive(Debug)]
+pub struct ItunesDbImport {
+    pub database: ItunesDb,
+    pub playcounts: PlayCountsImportStatus,
+    pub otg: OtgImportStatus,
+}
+
+/// Outcome of discovering and importing consecutive On-The-Go files.
+#[derive(Debug, Default)]
+pub struct OtgImportStatus {
+    pub files_read: usize,
+    pub playlists_added: usize,
+    pub failure: Option<OtgImportFailure>,
+}
+
+/// File that stopped the On-The-Go import and its error.
+#[derive(Debug)]
+pub struct OtgImportFailure {
+    pub path: PathBuf,
+    pub error: crate::Error,
+}
+
+/// Outcome of the ancillary play-count import. A failed import does not
+/// invalidate the parsed database, matching libgpod's warning-oriented path.
+#[derive(Debug)]
+pub enum PlayCountsImportStatus {
+    NoUsableSource,
+    Merged(crate::playcounts::PlayCountsSource),
+    Failed(crate::Error),
 }
 
 /// Identifiers assigned once for the binary database and SQLite companion.
@@ -1795,6 +1846,11 @@ impl ItunesDb {
     /// offset 0xa8 is set, mirroring the auto-detect behaviour of
     /// `itdb_zlib_check_decompress_fimp` + `parse_fimp` in the C code.
     pub fn parse(data: &[u8]) -> Result<Self> {
+        Self::parse_with_timezone(data, 0)
+    }
+
+    /// Parse bytes using a device timezone offset in seconds east of UTC.
+    pub fn parse_with_timezone(data: &[u8], timezone_shift: i32) -> Result<Self> {
         // Compression flag: offset 0xa8 == 1 means the payload is zlib-compressed.
         let decompressed;
         let data = if data.len() > 0xa8 && data[0xa8] == 1 {
@@ -1803,7 +1859,9 @@ impl ItunesDb {
         } else {
             data
         };
-        let reader = Reader::from_bytes(data).ok_or_else(|| itunes_err("missing mhbd magic"))?;
+        let mut reader =
+            Reader::from_bytes(data).ok_or_else(|| itunes_err("missing mhbd magic"))?;
+        reader.timezone_shift = timezone_shift;
         parse_mhbd(&reader)
     }
 
@@ -1820,8 +1878,17 @@ impl ItunesDb {
     /// `mountpoint` field of the returned database is set to `mountpoint`.
     ///
     /// ArtworkDB record IDs are associated by persistent track ID and sparse
-    /// artwork link when an ArtworkDB is present.
+    /// artwork link when an ArtworkDB is present. Use
+    /// [`Self::parse_from_mountpoint_with_status`] to inspect play-count errors.
     pub fn parse_from_mountpoint(mountpoint: impl AsRef<Path>) -> Result<Self> {
+        Ok(Self::parse_from_mountpoint_with_status(mountpoint)?.database)
+    }
+
+    /// Parse a mounted database and report the outcome of importing play counts.
+    /// An ancillary-file failure is returned in the status alongside the database.
+    pub fn parse_from_mountpoint_with_status(
+        mountpoint: impl AsRef<Path>,
+    ) -> Result<ItunesDbImport> {
         let mountpoint = mountpoint.as_ref();
         let db_path = get_itunesdb_path(mountpoint).ok_or_else(|| {
             itunes_err(format!(
@@ -1829,17 +1896,43 @@ impl ItunesDb {
                 mountpoint.display()
             ))
         })?;
-        let mut itdb = Self::parse_file(&db_path)?;
+        let timezone = crate::tzinfo::timezone_for_mountpoint(mountpoint);
+        let mut itdb = Self::parse_with_timezone(&std::fs::read(&db_path)?, timezone)?;
         itdb.mountpoint = Some(mountpoint.to_owned());
         itdb.sysinfo = crate::device::FlatSysInfo::read(mountpoint);
         if let Some(path) = crate::paths::get_artworkdb_path(mountpoint) {
             let artwork = crate::artworkdb::parse_photo_db(&std::fs::read(path)?)?;
             itdb.associate_artwork_ids(&artwork.photos);
         }
-        if let Some(itunes_dir) = get_itunes_dir(mountpoint) {
-            let _ = crate::playcounts::merge_playcounts_from_dir(&mut itdb.tracks, itunes_dir);
-        }
-        Ok(itdb)
+        let itunes_dir = get_itunes_dir(mountpoint);
+        let playcounts = if let Some(itunes_dir) = itunes_dir.as_ref() {
+            let format = crate::playcounts::itunesstats_format_for_mountpoint(
+                mountpoint,
+                itdb.sysinfo.as_ref(),
+            );
+            match crate::playcounts::merge_playcounts_from_dir_for_device(
+                &mut itdb.tracks,
+                itunes_dir,
+                timezone,
+                Some(format),
+            ) {
+                Ok(Some(source)) => PlayCountsImportStatus::Merged(source),
+                Ok(None) => PlayCountsImportStatus::NoUsableSource,
+                Err(error) => PlayCountsImportStatus::Failed(error),
+            }
+        } else {
+            PlayCountsImportStatus::NoUsableSource
+        };
+        let otg = itunes_dir
+            .as_deref()
+            .map_or_else(OtgImportStatus::default, |dir| {
+                itdb.import_otg_from_dir(dir)
+            });
+        Ok(ItunesDbImport {
+            database: itdb,
+            playcounts,
+            otg,
+        })
     }
 
     /// Associate ArtworkDB IDs with tracks, using the sparse `mhii_link`
@@ -1882,6 +1975,14 @@ impl ItunesDb {
     /// Serialize the database and return the SQL identifiers assigned during
     /// this write. Companion records must use these same identifiers.
     pub fn serialize_prepared(&self) -> crate::Result<(Vec<u8>, PreparedWriteIds)> {
+        self.serialize_prepared_with_timezone(0)
+    }
+
+    /// Serialize with a device timezone offset in seconds east of UTC.
+    pub fn serialize_prepared_with_timezone(
+        &self,
+        timezone_shift: i32,
+    ) -> crate::Result<(Vec<u8>, PreparedWriteIds)> {
         use std::collections::HashMap;
 
         // ----------------------------------------------------------------
@@ -2033,6 +2134,7 @@ impl ItunesDb {
         // Step 3: Write.
         // ----------------------------------------------------------------
         let mut w = Writer::new();
+        w.timezone_shift = timezone_shift;
 
         // ---- mhbd header (244 bytes = 0xF4) ----
         let mhbd_start = w.pos(); // = 0
@@ -2116,8 +2218,8 @@ impl ItunesDb {
             w.put_u8(track.type1); // +0x1C type1
             w.put_u8(track.type2); // +0x1D type2
             w.put_u8(track.compilation as u8); // +0x1E compilation
-            w.put_u8(track.rating); // +0x1F rating
-            w.put_u32_le(unix_to_mac(track.time_modified)); // +0x20
+            w.put_u8(track.rating as u8); // +0x1F rating
+            w.put_u32_le(unix_to_mac(track.time_modified, timezone_shift)); // +0x20
             w.put_u32_le(track.size); // +0x24
             w.put_u32_le(track.duration_ms); // +0x28
             w.put_u32_le(track.track_number); // +0x2C
@@ -2133,11 +2235,11 @@ impl ItunesDb {
             w.put_u32_le(track.sound_check); // +0x4C
             w.put_u32_le(track.play_count); // +0x50
             w.put_u32_le(track.play_count2); // +0x54
-            w.put_u32_le(unix_to_mac(track.time_played)); // +0x58
+            w.put_u32_le(unix_to_mac(track.time_played, timezone_shift)); // +0x58
             w.put_u32_le(track.disc_number); // +0x5C
             w.put_u32_le(track.disc_count); // +0x60
             w.put_u32_le(track.drm_user_id); // +0x64
-            w.put_u32_le(unix_to_mac(track.time_added)); // +0x68
+            w.put_u32_le(unix_to_mac(track.time_added, timezone_shift)); // +0x68
             w.put_u32_le(track.bookmark_time_ms); // +0x6C
             w.put_u64_le(track.dbid); // +0x70
                                       // +0x78: checked: 0=checked, 1=unchecked (inverted)
@@ -2149,13 +2251,13 @@ impl ItunesDb {
             w.put_u32_le(track.artwork_size); // +0x80
             w.put_u32_le(0); // +0x84 unk132
             w.put_f32_le(track.sample_rate2); // +0x88
-            w.put_u32_le(unix_to_mac(track.time_released)); // +0x8C
+            w.put_u32_le(unix_to_mac(track.time_released, timezone_shift)); // +0x8C
             w.put_u16_le(track.unk144); // +0x90
             w.put_u16_le(track.explicit_flag); // +0x92
             w.put_u32_le(0); // +0x94 unk148
             w.put_u32_le(0); // +0x98 unk152
             w.put_u32_le(track.skip_count); // +0x9C
-            w.put_u32_le(unix_to_mac(track.last_skipped)); // +0xA0
+            w.put_u32_le(unix_to_mac(track.last_skipped, timezone_shift)); // +0xA0
             w.put_u8(track.has_artwork); // +0xA4
             w.put_u8(track.skip_when_shuffling as u8); // +0xA5
             w.put_u8(track.remember_playback_position as u8); // +0xA6
@@ -2542,7 +2644,11 @@ impl ItunesDb {
         }
         let pending = self.prepare_pending_artwork(mountpoint, &caps)?;
         let database = pending.as_ref().map_or(self, |(db, _)| db);
-        let mut data = database.serialize_for_device(&caps)?;
+        let timezone = crate::tzinfo::timezone_for_mountpoint(mountpoint);
+        let mut data = database.serialize_prepared_with_timezone(timezone)?.0;
+        if caps.supports_compressed_itunesdb() {
+            data = crate::zlib::compress_itunescdb(&data)?;
+        }
         match caps.checksum_type() {
             crate::device::ChecksumType::None => {}
             crate::device::ChecksumType::Hash58 => {
@@ -3852,10 +3958,41 @@ impl ItunesDb {
         Ok(true)
     }
 
+    fn import_otg_from_dir(&mut self, dir: &Path) -> OtgImportStatus {
+        let mut status = OtgImportStatus::default();
+        let mut index = 1usize;
+        let mut filename = "OTGPlaylistInfo".to_owned();
+        while let Some(path) = crate::paths::resolve_path(dir, [&filename]) {
+            let result = std::fs::read(&path)
+                .map_err(crate::Error::from)
+                .and_then(|bytes| {
+                    self.add_otg_playlist(&bytes, Some(&format!("OTG Playlist {index}")))
+                });
+            match result {
+                Ok(added) => {
+                    status.files_read += 1;
+                    status.playlists_added += usize::from(added);
+                }
+                Err(error) => {
+                    status.failure = Some(OtgImportFailure { path, error });
+                    break;
+                }
+            }
+            filename = format!("OTGPlaylistInfo_{index}");
+            index += 1;
+        }
+        status
+    }
+
     /// Set the host-filesystem mountpoint of this database.
     ///
-    /// Mirrors `itdb_set_mountpoint()` in `itdb_itunesdb.c`.
+    /// A supplied mountpoint reloads its SysInfo, including on reassignment
+    /// of the same path. Clearing the mountpoint retains the current SysInfo,
+    /// matching `itdb_device_set_mountpoint()`.
     pub fn set_mountpoint(&mut self, mp: Option<PathBuf>) {
+        if let Some(path) = mp.as_deref() {
+            self.sysinfo = crate::device::FlatSysInfo::read(path);
+        }
         self.mountpoint = mp;
     }
 
@@ -3888,16 +4025,33 @@ impl ItunesDb {
         self.clone()
     }
 
-    /// Whether the sysinfo model resolves to an iPhone/iPod touch generation.
-    ///
-    /// Reads `ModelNumStr` from the flat sysinfo (if present) and looks it up
-    /// in the model table.  Mirrors `itdb_device_is_iphone_family()` from
-    /// `itdb_device.c`.
+    #[cfg(feature = "iphone")]
+    fn sync_extended_sysinfo(&self) -> Option<crate::sysinfo::SysInfoProperties> {
+        let directory = crate::paths::get_device_dir(self.mountpoint.as_deref()?)?;
+        let path = crate::resolve_path(&directory, ["SysInfoExtended"])?;
+        crate::sysinfo::SysInfoProperties::from_file(path).ok()
+    }
+
+    /// Mirrors the extended-family-ID priority in `itdb_device_is_iphone_family`.
     #[cfg(feature = "iphone")]
     fn device_is_iphone_family(&self) -> bool {
+        if let Some(extended) = self.sync_extended_sysinfo() {
+            return crate::device::DeviceCapabilities::with_sysinfo(
+                crate::device::IpodGeneration::Unknown,
+                &extended,
+            )
+            .is_iphone_family();
+        }
         let model = self.sysinfo.as_ref().and_then(|s| s.get("ModelNumStr"));
         let info = crate::ipod_info::resolve_ipod_info(None, model);
         crate::device::DeviceCapabilities::new(info.generation).is_iphone_family()
+    }
+
+    #[cfg(feature = "iphone")]
+    fn sync_uuid(&self) -> Option<String> {
+        self.sync_extended_sysinfo()
+            .and_then(|extended| extended.firewire_id().map(str::to_owned))
+            .or_else(|| self.sysinfo.as_ref()?.get_uuid().map(str::to_owned))
     }
 
     /// Begin an iPhone sync session (or increment the nesting counter on
@@ -3919,11 +4073,8 @@ impl ItunesDb {
         }
         if self.device_is_iphone_family() {
             let uuid = self
-                .sysinfo
-                .as_ref()
-                .and_then(|s| s.get_uuid())
-                .ok_or_else(|| crate::Error::parse(crate::ErrorKind::Io, "no UUID in sysinfo"))?
-                .to_string();
+                .sync_uuid()
+                .ok_or_else(|| crate::Error::parse(crate::ErrorKind::Io, "no UUID in sysinfo"))?;
             let rt = tokio::runtime::Runtime::new()
                 .map_err(|e| crate::Error::parse(crate::ErrorKind::Io, e.to_string()))?;
             let ctx = rt.block_on(crate::iphone::start_sync(&uuid))?;
@@ -4802,8 +4953,8 @@ fn write_splrules_mhod(w: &mut Writer, rules: &SplRules) {
                 if rule.field.field_type() == SplFieldType::Date
                     && spl_date_needs_conversion(rule.action.0)
                 {
-                    fromvalue = unix_to_mac(fromvalue as i64) as u64;
-                    tovalue = unix_to_mac(tovalue as i64) as u64;
+                    fromvalue = unix_to_mac(fromvalue as i64, w.timezone_shift) as u64;
+                    tovalue = unix_to_mac(tovalue as i64, w.timezone_shift) as u64;
                 }
 
                 w.put_u32_be(0x44);
@@ -4867,7 +5018,7 @@ fn write_playlist_mhsd(
         };
         w.put_u32_le(written_mhip_count); // mhip_count
         w.put_u32_le(pl.is_master as u32); // is_master
-        w.put_u32_le(unix_to_mac(pl.timestamp)); // timestamp
+        w.put_u32_le(unix_to_mac(pl.timestamp, w.timezone_shift)); // timestamp
         w.put_u64_le(pl.id); // id
         w.put_u32_le(0); // unk36
         w.put_u16_le(1); // string MHOD count
@@ -4914,7 +5065,7 @@ fn write_playlist_mhsd(
                 w.put_u32_le(1); // mhod_count
                 w.put_u32_le(0); // correlation_id
                 w.put_u32_le(new_track_id); // track_id
-                w.put_u32_le(unix_to_mac(pl.timestamp)); // timestamp
+                w.put_u32_le(unix_to_mac(pl.timestamp, w.timezone_shift)); // timestamp
                 w.put_zeros(48); // padding to 76 bytes
 
                 write_mhod100(w, pos);
@@ -5107,8 +5258,8 @@ fn parse_mhit(r: &Reader<'_>, seek: usize) -> Result<(Track, usize)> {
     let type1 = r.u8_at(seek + 28).unwrap_or(0);
     let type2 = r.u8_at(seek + 29).unwrap_or(0);
     let compilation = r.u8_at(seek + 30).unwrap_or(0) != 0;
-    let rating = r.u8_at(seek + 31).unwrap_or(0);
-    let time_modified = mac_to_unix(r.u32_at(seek + 32).unwrap_or(0));
+    let rating = u32::from(r.u8_at(seek + 31).unwrap_or(0));
+    let time_modified = mac_to_unix(r.u32_at(seek + 32).unwrap_or(0), r.timezone_shift);
     let size = r.u32_at(seek + 36).unwrap_or(0);
     let duration_ms = r.u32_at(seek + 40).unwrap_or(0);
     let track_number = r.u32_at(seek + 44).unwrap_or(0);
@@ -5124,11 +5275,11 @@ fn parse_mhit(r: &Reader<'_>, seek: usize) -> Result<(Track, usize)> {
     let sound_check = r.u32_at(seek + 76).unwrap_or(0);
     let play_count = r.u32_at(seek + 80).unwrap_or(0);
     let play_count2 = r.u32_at(seek + 84).unwrap_or(0);
-    let time_played = mac_to_unix(r.u32_at(seek + 88).unwrap_or(0));
+    let time_played = mac_to_unix(r.u32_at(seek + 88).unwrap_or(0), r.timezone_shift);
     let disc_number = r.u32_at(seek + 92).unwrap_or(0);
     let disc_count = r.u32_at(seek + 96).unwrap_or(0);
     let drm_user_id = r.u32_at(seek + 100).unwrap_or(0);
-    let time_added = mac_to_unix(r.u32_at(seek + 104).unwrap_or(0));
+    let time_added = mac_to_unix(r.u32_at(seek + 104).unwrap_or(0), r.timezone_shift);
     let bookmark_time_ms = r.u32_at(seek + 108).unwrap_or(0);
     let dbid = r.u64_at(seek + 112).unwrap_or(0);
     // The binary format stores 0=checked, 1=unchecked — invert for a natural bool.
@@ -5139,7 +5290,7 @@ fn parse_mhit(r: &Reader<'_>, seek: usize) -> Result<(Track, usize)> {
     let unk126 = r.u16_at(seek + 126).unwrap_or(0);
     let artwork_size = r.u32_at(seek + 128).unwrap_or(0);
     let sample_rate2 = r.f32_at(seek + 136).unwrap_or(0.0);
-    let time_released = mac_to_unix(r.u32_at(seek + 140).unwrap_or(0));
+    let time_released = mac_to_unix(r.u32_at(seek + 140).unwrap_or(0), r.timezone_shift);
     let unk144 = r.u16_at(seek + 144).unwrap_or(0);
     let explicit_flag = r.u16_at(seek + 146).unwrap_or(0);
 
@@ -5163,7 +5314,7 @@ fn parse_mhit(r: &Reader<'_>, seek: usize) -> Result<(Track, usize)> {
     ) = if header_len >= 0xf4 {
         (
             r.u32_at(seek + 156).unwrap_or(0),
-            mac_to_unix(r.u32_at(seek + 160).unwrap_or(0)),
+            mac_to_unix(r.u32_at(seek + 160).unwrap_or(0), r.timezone_shift),
             r.u8_at(seek + 164).unwrap_or(0),
             r.u8_at(seek + 165).unwrap_or(0) != 0,
             r.u8_at(seek + 166).unwrap_or(0) != 0,
@@ -5589,8 +5740,8 @@ fn parse_splrules(r: &Reader<'_>, base: usize) -> Option<SplRules> {
                 // For DATE fields with absolute-date action types, convert
                 // fromvalue/tovalue from Mac epoch to Unix epoch.
                 if ft == SplFieldType::Date && spl_date_needs_conversion(action.0) {
-                    fromvalue = mac_to_unix(fromvalue as u32) as u64;
-                    tovalue = mac_to_unix(tovalue as u32) as u64;
+                    fromvalue = mac_to_unix(fromvalue as u32, r.timezone_shift) as u64;
+                    tovalue = mac_to_unix(tovalue as u32, r.timezone_shift) as u64;
                 }
 
                 SplRuleValue::Numeric {
@@ -5683,7 +5834,7 @@ fn parse_mhyp(r: &Reader<'_>, seek: usize, is_mhsd5: bool) -> Result<(Playlist, 
     let mhip_count = r.u32_at(seek + 16).unwrap_or(0) as usize;
     // offset 20: type byte — 1 = master playlist (ITDB_PL_TYPE_MPL)
     let pl_type = r.u8_at(seek + 20).unwrap_or(0);
-    let timestamp = mac_to_unix(r.u32_at(seek + 24).unwrap_or(0));
+    let timestamp = mac_to_unix(r.u32_at(seek + 24).unwrap_or(0), r.timezone_shift);
     let id = r.u64_at(seek + 28).unwrap_or(0);
     // offset 42: podcast flag — 1 = Podcasts playlist (ITDB_PL_FLAG_PODCASTS)
     let podcast_flag = r.u16_at(seek + 42).unwrap_or(0);
@@ -5996,8 +6147,8 @@ pub fn init_ipod(
 /// `sysinfo` is used to resolve the device model for capability checks
 /// (`supports_artwork`, `supports_photo`, `is_shuffle`, `is_iphone_family`)
 /// and to determine the music subdirectory count (`musicdirs`).  Pass `None`
-/// to assume an unknown model (creates Artwork, Photos, 20 music dirs, and
-/// Calendars/Contacts/Notes).
+/// to assume an unknown model (creates Artwork, Photos, 20 or 50 music dirs
+/// according to filesystem capacity, and Calendars/Contacts/Notes).
 fn create_directories(
     mountpoint: &Path,
     sysinfo: Option<&crate::device::FlatSysInfo>,
@@ -6051,14 +6202,14 @@ fn create_directories(
         }
     }
 
-    // Fnn music directories.  When `musicdirs == 0` (unknown model) the C
-    // code queries storage capacity; we default to 20 since we have no
-    // storage-info API.
-    let dirnum = if info.musicdirs == 0 {
-        20u16
+    let capacity = if info.musicdirs == 0 {
+        crate::storage::storage_info(mountpoint)
+            .ok()
+            .map(|info| info.capacity)
     } else {
-        info.musicdirs
+        None
     };
+    let dirnum = music_directory_count(info.musicdirs, capacity);
     for i in 0..dirnum {
         let dir = music_dir.join(format!("F{i:02}"));
         if !dir.exists() {
@@ -6092,6 +6243,16 @@ fn create_directories(
     Ok(())
 }
 
+fn music_directory_count(model_count: u16, capacity: Option<u64>) -> u16 {
+    if model_count != 0 {
+        model_count
+    } else if capacity.is_some_and(|bytes| bytes >= 20 * 1024 * 1024 * 1024) {
+        50
+    } else {
+        20
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -6101,14 +6262,227 @@ mod tests {
     use super::*;
 
     #[test]
+    fn music_directory_count_follows_model_and_capacity() {
+        const THRESHOLD: u64 = 20 * 1024 * 1024 * 1024;
+        assert_eq!(music_directory_count(7, Some(THRESHOLD)), 7);
+        assert_eq!(music_directory_count(0, None), 20);
+        assert_eq!(music_directory_count(0, Some(THRESHOLD - 1)), 20);
+        assert_eq!(music_directory_count(0, Some(THRESHOLD)), 50);
+    }
+
+    #[cfg(feature = "iphone")]
+    #[test]
+    fn sync_uses_extended_family_and_firewire_id() {
+        let root = std::env::temp_dir().join(format!("rpodlib-sync-family-{}", std::process::id()));
+        let device = root.join("iPod_Control").join("Device");
+        std::fs::create_dir_all(&device).unwrap();
+        let extended = device.join("SysInfoExtended");
+        let mut db = ItunesDb::new();
+        db.mountpoint = Some(root.clone());
+        let mut flat = crate::device::FlatSysInfo::default();
+        flat.set("ModelNumStr", Some("MA350"));
+        flat.set("FirewireGuid", Some("flat-guid"));
+        db.sysinfo = Some(flat);
+        assert!(!db.device_is_iphone_family());
+        assert_eq!(db.sync_uuid().as_deref(), Some("flat-guid"));
+
+        std::fs::write(&extended, b"<plist><dict><key>FamilyID</key><integer>10000</integer><key>FireWireGUID</key><string>extended-guid</string></dict></plist>").unwrap();
+        assert!(db.device_is_iphone_family());
+        assert_eq!(db.sync_uuid().as_deref(), Some("extended-guid"));
+        db.sysinfo = None;
+        assert!(db.device_is_iphone_family());
+        assert_eq!(db.sync_uuid().as_deref(), Some("extended-guid"));
+
+        let mut flat = crate::device::FlatSysInfo::default();
+        flat.set("ModelNumStr", Some("MA623"));
+        db.sysinfo = Some(flat);
+        std::fs::write(
+            &extended,
+            b"<plist><dict><key>FamilyID</key><integer>1</integer></dict></plist>",
+        )
+        .unwrap();
+        assert!(!db.device_is_iphone_family());
+        std::fs::remove_file(&extended).unwrap();
+        assert!(db.device_is_iphone_family());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn mac_to_unix_known_values() {
         // Mac epoch 0 → Unix timestamp -2082844800 (before Unix epoch)
-        assert_eq!(mac_to_unix(0), -2_082_844_800);
+        assert_eq!(mac_to_unix(0, 0), 0);
         // Exactly the Unix epoch itself
-        assert_eq!(mac_to_unix(2_082_844_800), 0);
+        assert_eq!(mac_to_unix(2_082_844_800, 0), 0);
         // A real timestamp: 2009-01-01 00:00:00 UTC
         // Mac epoch: 1230768000 + 2082844800 = 3313612800 → Unix: 1230768000
-        assert_eq!(mac_to_unix(3_313_612_800), 1_230_768_000);
+        assert_eq!(mac_to_unix(3_313_612_800, 0), 1_230_768_000);
+        assert_eq!(unix_to_mac(0, 0), 0);
+    }
+
+    #[test]
+    fn zero_timestamps_are_stored_and_parsed_as_absent() {
+        let mut db = ItunesDb::new();
+        db.tracks.push(Track::new());
+        let mut playlist = Playlist::new("zero date", false);
+        playlist.timestamp = 0;
+        playlist.set_mpl();
+        db.add_playlist(playlist, None);
+        db.playlists[0].timestamp = 0;
+        let data = db.serialize().unwrap();
+        let track = data.windows(4).position(|bytes| bytes == b"mhit").unwrap();
+        for offset in [0x20, 0x58, 0x68, 0x8c, 0xa0] {
+            assert_eq!(&data[track + offset..track + offset + 4], &[0; 4]);
+        }
+        let playlist = data.windows(4).position(|bytes| bytes == b"mhyp").unwrap();
+        assert_eq!(&data[playlist + 24..playlist + 28], &[0; 4]);
+        let parsed = ItunesDb::parse(&data).unwrap();
+        let track = &parsed.tracks[0];
+        assert_eq!(
+            (
+                track.time_modified,
+                track.time_played,
+                track.time_added,
+                track.time_released,
+                track.last_skipped
+            ),
+            (0, 0, 0, 0, 0)
+        );
+        assert_eq!(parsed.playlists[0].timestamp, 0);
+
+        let rules = SplRules {
+            unk004: 0,
+            match_operator: SplMatch::And,
+            rules: vec![SplRule {
+                field: SplField(FIELD_DATE_ADDED),
+                action: SplAction(ACTION_IS_IN_THE_RANGE),
+                value: SplRuleValue::Numeric {
+                    fromvalue: 0,
+                    fromdate: 0,
+                    fromunits: 0,
+                    tovalue: 0,
+                    todate: 0,
+                    tounits: 0,
+                    unk052: 0,
+                    unk056: 0,
+                    unk060: 0,
+                    unk064: 0,
+                    unk068: 0,
+                },
+            }],
+        };
+        let mut writer = Writer::new();
+        write_splrules_mhod(&mut writer, &rules);
+        assert_eq!(&writer.buf[216..224], &[0; 8]);
+        assert_eq!(&writer.buf[240..248], &[0; 8]);
+        let mut smart = Playlist::new("zero rule", true);
+        smart.spl_rules = Some(rules);
+        db.add_playlist(smart, None);
+        let parsed = ItunesDb::parse(&db.serialize().unwrap()).unwrap();
+        let rule = &parsed
+            .playlist_by_name("zero rule")
+            .unwrap()
+            .spl_rules
+            .as_ref()
+            .unwrap()
+            .rules[0];
+        assert!(matches!(
+            rule.value,
+            SplRuleValue::Numeric {
+                fromvalue: 0,
+                tovalue: 0,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn wide_track_rating_serializes_as_low_byte() {
+        let mut db = ItunesDb::new();
+        let mut track = Track::new();
+        track.rating = 0x1234;
+        db.tracks.push(track);
+        let data = db.serialize().unwrap();
+        let offset = data.windows(4).position(|bytes| bytes == b"mhit").unwrap();
+        assert_eq!(data[offset + 31], 0x34);
+        assert_eq!(ItunesDb::parse(&data).unwrap().tracks[0].rating, 0x34);
+    }
+
+    #[test]
+    fn parse_timezone_applies_to_track_playlist_and_absolute_rules() {
+        let mut db = ItunesDb::new();
+        let mut track = Track::new();
+        track.time_modified = 5000;
+        track.time_played = 7000;
+        db.tracks.push(track);
+        let mut playlist = Playlist::new("dates", true);
+        playlist.set_mpl();
+        playlist.timestamp = 9000;
+        playlist.add_spl_rule(
+            SplRule {
+                field: SplField(FIELD_DATE_ADDED),
+                action: SplAction(ACTION_IS_IN_THE_RANGE),
+                value: SplRuleValue::Numeric {
+                    fromvalue: 5000,
+                    fromdate: 0,
+                    fromunits: 0,
+                    tovalue: 7000,
+                    todate: 0,
+                    tounits: 0,
+                    unk052: 0,
+                    unk056: 0,
+                    unk060: 0,
+                    unk064: 0,
+                    unk068: 0,
+                },
+            },
+            None,
+        );
+        db.add_playlist(playlist, None);
+        let bytes = db.serialize().unwrap();
+        for (shift, expected) in [(0, 5000), (3600, 1400), (-3600, 8600)] {
+            let parsed = ItunesDb::parse_with_timezone(&bytes, shift).unwrap();
+            assert_eq!(parsed.tracks[0].time_modified, expected);
+            assert_eq!(parsed.tracks[0].time_played, 7000 - i64::from(shift));
+            assert_eq!(parsed.tracks[0].time_added, 0);
+            assert_eq!(parsed.playlists[0].timestamp, 9000 - i64::from(shift));
+            let rule = parsed.playlists[0]
+                .spl_rules
+                .as_ref()
+                .unwrap()
+                .rules
+                .last()
+                .unwrap();
+            match rule.value {
+                SplRuleValue::Numeric {
+                    fromvalue, tovalue, ..
+                } => {
+                    assert_eq!(fromvalue, expected as u64);
+                    assert_eq!(tovalue, (7000 - i64::from(shift)) as u64);
+                }
+                _ => panic!("expected a date range"),
+            }
+            let (encoded, _) = parsed.serialize_prepared_with_timezone(shift).unwrap();
+            let restored = ItunesDb::parse(&encoded).unwrap();
+            assert_eq!(restored.tracks[0].time_modified, 5000);
+            assert_eq!(restored.tracks[0].time_played, 7000);
+            assert_eq!(restored.tracks[0].time_added, 0);
+            assert_eq!(restored.playlists[0].timestamp, 9000);
+            let rule = restored.playlists[0]
+                .spl_rules
+                .as_ref()
+                .unwrap()
+                .rules
+                .last()
+                .unwrap();
+            assert!(matches!(
+                rule.value,
+                SplRuleValue::Numeric {
+                    fromvalue: 5000,
+                    tovalue: 7000,
+                    ..
+                }
+            ));
+        }
     }
 
     #[test]
@@ -7632,6 +8006,203 @@ mod tests {
     }
 
     #[test]
+    #[allow(unsafe_code)]
+    fn mountpoint_import_reports_playcounts_outcome_and_warning() {
+        let dir = tempdir_fixture();
+        let itunes = dir.path().join("iPod_Control/iTunes");
+        std::fs::create_dir_all(&itunes).unwrap();
+        let mut original = ItunesDb::new();
+        original.tracks.push(Track {
+            play_count: 7,
+            ..Track::new()
+        });
+        std::fs::write(itunes.join("iTunesDB"), original.serialize().unwrap()).unwrap();
+        let imported = ItunesDb::parse_from_mountpoint_with_status(dir.path()).unwrap();
+        assert!(matches!(
+            imported.playcounts,
+            PlayCountsImportStatus::NoUsableSource
+        ));
+        let path = itunes.join("Play Counts");
+        let mut counts = vec![0u8; 0x60 + 0x0c];
+        counts[..4].copy_from_slice(b"mhdp");
+        counts[4..8].copy_from_slice(&0x60u32.to_le_bytes());
+        counts[8..12].copy_from_slice(&0x0cu32.to_le_bytes());
+        counts[12..16].copy_from_slice(&1u32.to_le_bytes());
+        counts[0x60..0x64].copy_from_slice(&2u32.to_le_bytes());
+        std::fs::write(&path, &counts).unwrap();
+        let imported = ItunesDb::parse_from_mountpoint_with_status(dir.path()).unwrap();
+        assert!(matches!(
+            imported.playcounts,
+            PlayCountsImportStatus::Merged(crate::playcounts::PlayCountsSource::PlayCounts)
+        ));
+        assert_eq!(imported.database.tracks[0].play_count, 9);
+        let mount = std::ffi::CString::new(dir.path().to_str().unwrap()).unwrap();
+        let (mut status, mut warning) = (99, std::ptr::null_mut());
+        // SAFETY: the string and outputs are valid; each returned handle is freed.
+        unsafe {
+            let db = crate::ffi::rpodlib_itunesdb_parse_from_mountpoint_with_status(
+                mount.as_ptr(),
+                &mut status,
+                &mut warning,
+            );
+            assert!(!db.is_null());
+            assert_eq!(status, 1);
+            assert!(warning.is_null());
+            crate::ffi::rpodlib_itunesdb_free(db);
+            let db = crate::ffi::rpodlib_itunesdb_parse_from_mountpoint_with_status(
+                mount.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            assert!(!db.is_null());
+            crate::ffi::rpodlib_itunesdb_free(db);
+        }
+        counts[12..16].copy_from_slice(&2u32.to_le_bytes());
+        std::fs::write(&path, &counts).unwrap();
+        let imported = ItunesDb::parse_from_mountpoint_with_status(dir.path()).unwrap();
+        assert!(
+            matches!(imported.playcounts, PlayCountsImportStatus::Failed(ref error) if error.kind() == ErrorKind::PlayCounts)
+        );
+        assert_eq!(imported.database.tracks[0].play_count, 7);
+        assert_eq!(
+            ItunesDb::parse_from_mountpoint(dir.path()).unwrap().tracks[0].play_count,
+            7
+        );
+
+        // SAFETY: pointers and strings are valid, and owned results are freed once.
+        unsafe {
+            let db = crate::ffi::rpodlib_itunesdb_parse_from_mountpoint_with_status(
+                mount.as_ptr(),
+                &mut status,
+                &mut warning,
+            );
+            assert!(!db.is_null());
+            assert_eq!(status, -1);
+            assert!(!warning.is_null());
+            assert!(std::ffi::CStr::from_ptr(warning)
+                .to_str()
+                .unwrap()
+                .contains("Play Counts"));
+            crate::ffi::rpodlib_string_free(warning);
+            crate::ffi::rpodlib_itunesdb_free(db);
+            let db = crate::ffi::rpodlib_itunesdb_parse_from_mountpoint_with_status(
+                std::ptr::null(),
+                &mut status,
+                &mut warning,
+            );
+            assert!(db.is_null());
+            assert_eq!(status, -2);
+            assert!(warning.is_null());
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn mountpoint_imports_consecutive_otg_files_and_reports_failures() {
+        let dir = tempdir_fixture();
+        let itunes = dir.path().join("iPod_Control/iTunes");
+        std::fs::create_dir_all(&itunes).unwrap();
+        let mut original = ItunesDb::new();
+        original.tracks = vec![Track::new(), Track::new()];
+        std::fs::write(itunes.join("iTunesDB"), original.serialize().unwrap()).unwrap();
+        let otg = |indexes: &[u32], reversed: bool| {
+            let mut data = Vec::new();
+            data.extend_from_slice(if reversed { b"ophm" } else { b"mhpo" });
+            let mut put = |n: u32| {
+                data.extend_from_slice(&if reversed {
+                    n.to_be_bytes()
+                } else {
+                    n.to_le_bytes()
+                })
+            };
+            put(20);
+            put(4);
+            put(indexes.len() as u32);
+            put(0);
+            for &index in indexes {
+                put(index);
+            }
+            data
+        };
+        std::fs::write(itunes.join("otgplaylistinfo"), otg(&[1, 0, 1], false)).unwrap();
+        std::fs::write(itunes.join("OTGPlaylistInfo_1"), otg(&[], false)).unwrap();
+        std::fs::write(itunes.join("OTGPlaylistInfo_2"), otg(&[0], true)).unwrap();
+        std::fs::write(itunes.join("OTGPlaylistInfo_4"), otg(&[1], false)).unwrap();
+        let imported = ItunesDb::parse_from_mountpoint_with_status(dir.path()).unwrap();
+        assert_eq!(
+            (imported.otg.files_read, imported.otg.playlists_added),
+            (3, 2)
+        );
+        assert!(imported.otg.failure.is_none());
+        let db = imported.database;
+        assert_eq!(
+            db.playlist_by_name("OTG Playlist 1").unwrap().track_ids,
+            vec![db.tracks[1].id, db.tracks[0].id, db.tracks[1].id]
+        );
+        assert!(db.playlist_by_name("OTG Playlist 2").is_none());
+        assert_eq!(
+            db.playlist_by_name("OTG Playlist 3").unwrap().track_ids,
+            vec![db.tracks[0].id]
+        );
+        assert!(db.playlist_by_name("OTG Playlist 4").is_none());
+
+        std::fs::write(itunes.join("OTGPlaylistInfo_2"), otg(&[2], false)).unwrap();
+        let imported = ItunesDb::parse_from_mountpoint_with_status(dir.path()).unwrap();
+        assert_eq!(
+            (imported.otg.files_read, imported.otg.playlists_added),
+            (2, 1)
+        );
+        assert!(imported
+            .otg
+            .failure
+            .as_ref()
+            .unwrap()
+            .path
+            .ends_with("OTGPlaylistInfo_2"));
+        assert!(imported
+            .database
+            .playlist_by_name("OTG Playlist 1")
+            .is_some());
+        assert!(imported
+            .database
+            .playlist_by_name("OTG Playlist 3")
+            .is_none());
+
+        let mount = std::ffi::CString::new(dir.path().to_str().unwrap()).unwrap();
+        let (mut pc_status, mut otg_status, mut files, mut playlists) = (99, 99, 99, 99);
+        let (mut pc_warning, mut otg_warning) = (std::ptr::null_mut(), std::ptr::null_mut());
+        // SAFETY: all pointers are valid and each owned result is freed once.
+        unsafe {
+            let db = crate::ffi::rpodlib_itunesdb_parse_from_mountpoint_with_import_status(
+                mount.as_ptr(),
+                &mut pc_status,
+                &mut pc_warning,
+                &mut otg_status,
+                &mut files,
+                &mut playlists,
+                &mut otg_warning,
+            );
+            assert!(!db.is_null());
+            assert_eq!((pc_status, otg_status, files, playlists), (0, -1, 2, 1));
+            assert!(pc_warning.is_null());
+            assert!(!otg_warning.is_null());
+            assert!(std::ffi::CStr::from_ptr(otg_warning)
+                .to_str()
+                .unwrap()
+                .contains("OTGPlaylistInfo_2"));
+            crate::ffi::rpodlib_string_free(otg_warning);
+            crate::ffi::rpodlib_itunesdb_free(db);
+        }
+        std::fs::remove_file(itunes.join("otgplaylistinfo")).unwrap();
+        let imported = ItunesDb::parse_from_mountpoint_with_status(dir.path()).unwrap();
+        assert_eq!(
+            (imported.otg.files_read, imported.otg.playlists_added),
+            (0, 0)
+        );
+        assert!(imported.otg.failure.is_none());
+    }
+
+    #[test]
     fn write_to_mountpoint_writes_and_renames() {
         let dir = tempdir_fixture();
         let itunes_dir = dir.path().join("iPod_Control").join("iTunes");
@@ -8322,6 +8893,112 @@ mod tests {
     // init_ipod / create_directories tests
 
     #[test]
+    fn set_mountpoint_refreshes_sysinfo_and_retains_it_on_detach() {
+        let td = TempDirGuard::new();
+        let first = td.path().join("first");
+        let second = td.path().join("second");
+        let first_device = first.join("iPod_Control/Device");
+        let second_device = second.join("iPod_Control/Device");
+        std::fs::create_dir_all(&first_device).unwrap();
+        std::fs::create_dir_all(&second_device).unwrap();
+        std::fs::write(first_device.join("SysInfo"), b"ModelNumStr: MA350\n").unwrap();
+        std::fs::write(second_device.join("SysInfo"), b"ModelNumStr: MA623\n").unwrap();
+        std::fs::write(
+            second_device.join("SysInfoExtended"),
+            include_bytes!("../tests/fixtures/sysinfo/ipod_classic_6g.xml"),
+        )
+        .unwrap();
+
+        let mut db = ItunesDb::new();
+        db.set_mountpoint(Some(first.clone()));
+        assert_eq!(
+            db.sysinfo.as_ref().unwrap().get("ModelNumStr"),
+            Some("MA350")
+        );
+        db.set_mountpoint(Some(second.clone()));
+        assert_eq!(
+            db.sysinfo.as_ref().unwrap().get("ModelNumStr"),
+            Some("MA623")
+        );
+        assert_eq!(
+            db.sysinfo.as_ref().unwrap().get_uuid(),
+            Some("0x0001234567890123")
+        );
+        std::fs::write(second_device.join("SysInfo"), b"ModelNumStr: MA146\n").unwrap();
+        db.set_mountpoint(Some(second));
+        assert_eq!(
+            db.sysinfo.as_ref().unwrap().get("ModelNumStr"),
+            Some("MA146")
+        );
+        db.set_mountpoint(None);
+        assert_eq!(
+            db.sysinfo.as_ref().unwrap().get("ModelNumStr"),
+            Some("MA146")
+        );
+        std::fs::remove_file(first_device.join("SysInfo")).unwrap();
+        db.set_mountpoint(Some(first));
+        assert!(db.sysinfo.is_none());
+    }
+
+    #[test]
+    fn mountpoint_playcounts_use_device_timezone() {
+        let td = TempDirGuard::new();
+        let device = td.path().join("iPod_Control/Device");
+        let itunes = td.path().join("iPod_Control/iTunes");
+        std::fs::create_dir_all(&device).unwrap();
+        std::fs::create_dir_all(&itunes).unwrap();
+        let mut prefs = vec![0u8; 2924];
+        prefs[0xb22..0xb24].copy_from_slice(&540i16.to_le_bytes());
+        std::fs::write(device.join("preferences"), prefs).unwrap();
+        let shift = crate::tzinfo::timezone_for_mountpoint(td.path());
+        assert_eq!(shift, 3600);
+        let mut db = ItunesDb::new();
+        let mut track = Track::new();
+        track.time_modified = 5000;
+        db.tracks.push(track);
+        std::fs::write(itunes.join("iTunesDB"), db.serialize().unwrap()).unwrap();
+        let mut counts = vec![0u8; 0x60 + 0x1c];
+        counts[0..4].copy_from_slice(b"mhdp");
+        counts[4..8].copy_from_slice(&0x60u32.to_le_bytes());
+        counts[8..12].copy_from_slice(&0x1cu32.to_le_bytes());
+        counts[12..16].copy_from_slice(&1u32.to_le_bytes());
+        counts[0x60..0x64].copy_from_slice(&1u32.to_le_bytes());
+        counts[0x64..0x68].copy_from_slice(&(2_082_844_800u32 + 5000).to_le_bytes());
+        std::fs::write(itunes.join("Play Counts"), counts).unwrap();
+        let parsed = ItunesDb::parse_from_mountpoint(td.path()).unwrap();
+        assert_eq!(parsed.tracks[0].time_played, 1400);
+        assert_eq!(parsed.tracks[0].time_modified, 1400);
+        parsed.write_to_mountpoint().unwrap();
+        let reloaded = ItunesDb::parse_from_mountpoint(td.path()).unwrap();
+        assert_eq!(reloaded.tracks[0].time_played, 1400);
+        assert_eq!(reloaded.tracks[0].time_modified, 1400);
+    }
+
+    #[test]
+    fn mountpoint_itunesstats_uses_shadow_database_version() {
+        let td = TempDirGuard::new();
+        let device = td.path().join("iPod_Control/Device");
+        let itunes = td.path().join("iPod_Control/iTunes");
+        std::fs::create_dir_all(&device).unwrap();
+        std::fs::create_dir_all(&itunes).unwrap();
+        std::fs::write(
+            device.join("SysInfoExtended"),
+            b"<plist><dict><key>ShadowDBVersion</key><integer>1</integer></dict></plist>",
+        )
+        .unwrap();
+        let mut db = ItunesDb::new();
+        db.tracks.push(Track::new());
+        std::fs::write(itunes.join("iTunesDB"), db.serialize().unwrap()).unwrap();
+        let mut stats = vec![0u8; 24];
+        stats[0] = 1;
+        stats[6] = 18;
+        stats[18] = 7;
+        std::fs::write(itunes.join("iTunesStats"), stats).unwrap();
+        let loaded = ItunesDb::parse_from_mountpoint(td.path()).unwrap();
+        assert_eq!(loaded.tracks[0].recent_playcount, 7);
+    }
+
+    #[test]
     fn init_ipod_creates_control_dir() {
         let td = TempDirGuard::new();
         init_ipod(td.path(), None, None).unwrap();
@@ -8344,14 +9021,18 @@ mod tests {
     fn init_ipod_creates_music_subdirs() {
         let td = TempDirGuard::new();
         init_ipod(td.path(), None, None).unwrap();
-        // Unknown model defaults to 20 music subdirectories.
         let music = td.path().join("iPod_Control").join("Music");
-        for i in 0..20u16 {
+        let capacity = crate::storage::storage_info(td.path())
+            .ok()
+            .map(|info| info.capacity);
+        let expected = music_directory_count(0, capacity);
+        for i in 0..expected {
             assert!(
                 music.join(format!("F{i:02}")).is_dir(),
                 "music subdir F{i:02} must exist"
             );
         }
+        assert!(!music.join(format!("F{expected:02}")).exists());
     }
 
     #[test]

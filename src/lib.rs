@@ -31,6 +31,8 @@ mod photodb_be;
 pub mod playcounts;
 pub mod plist;
 pub mod sqlite;
+#[allow(unsafe_code)]
+pub mod storage;
 pub mod sysinfo;
 pub mod tzinfo;
 
@@ -63,7 +65,7 @@ pub use ipod_info::{
     resolve_ipod_info, IpodInfo, IpodModel, INVALID_IPOD_INFO, UNKNOWN_IPOD_INFO,
 };
 pub use itunesdb::{
-    cp_file, init_ipod, time_get_mac_time, time_host_to_mac, time_mac_to_host, ItunesDb, LimitSort,
+    cp_file, init_ipod, time_get_mac_time, time_host_to_mac, time_mac_to_host, ItunesDb, ItunesDbImport, PlayCountsImportStatus, OtgImportStatus, OtgImportFailure, LimitSort,
     LimitType, Playlist, SortOrder, SplAction, SplActionType, SplField, SplFieldType, SplMatch,
     SplPref, SplRule, SplRuleValue, SplRules, Track, MEDIA_TYPE_AUDIOBOOK, MEDIA_TYPE_PODCAST,
 };
@@ -81,9 +83,10 @@ pub use photodb::{
     PHOTO_DB_RECOVERY_NOTE_TRUNCATED_MARKER,
 };
 pub use playcounts::{
-    merge_playcounts, merge_playcounts_by_dbid, merge_playcounts_from_dir, PlayCount,
+    merge_itunesstats, merge_playcounts, merge_playcounts_by_dbid, merge_playcounts_from_dir, merge_playcounts_from_dir_with_timezone, PlayCount,
     PlayCountsSource,
 };
 pub use sysinfo::{ArtworkFormat, SysInfoProperties, ThumbFormat};
+pub use storage::{storage_info, StorageInfo};
 pub use tzinfo::read_prefs_timezone;
 pub use zlib::compress_itunescdb;

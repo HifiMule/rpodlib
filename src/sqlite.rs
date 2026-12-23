@@ -220,7 +220,11 @@ where
         return Err(sqlite_error("staging directory must be empty"));
     }
     let uuid = crate::hash::hex_uuid_from_str(firewire_guid)?;
-    let (binary, ids) = db.serialize_prepared()?;
+    let timezone = db
+        .mountpoint
+        .as_ref()
+        .map_or(0, crate::tzinfo::timezone_for_mountpoint);
+    let (binary, ids) = db.serialize_prepared_with_timezone(timezone)?;
     let mut compressed = crate::zlib::compress_itunescdb(&binary)?;
     match checksum {
         crate::device::ChecksumType::Hash58 => {

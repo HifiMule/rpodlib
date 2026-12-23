@@ -735,6 +735,15 @@ char *rpodlib_get_path(const char *dir, const char *file);
  */
 uint32_t rpodlib_musicdirs_number_by_mountpoint(const char *mountpoint);
 
+/**
+ * Query filesystem capacity and free space in bytes, like
+ * itdb_device_get_storage_info(). On Windows free space is available to the
+ * calling user; on Unix it is the filesystem's total free space.
+ * Returns 1 on success, or 0 on invalid input or query failure. Outputs are
+ * unchanged on failure. Both output pointers must be writable and non-NULL.
+ */
+int rpodlib_storage_info(const char *mountpoint, uint64_t *capacity, uint64_t *free_bytes);
+
 /* -------------------------------------------------------------------------
  * Timezone
  * ------------------------------------------------------------------------- */
@@ -805,6 +814,29 @@ RpodlibItunesDb *rpodlib_itunesdb_parse(const uint8_t *data, size_t len);
  * @return            Database handle on success, NULL on error.
  */
 RpodlibItunesDb *rpodlib_itunesdb_parse_from_mountpoint(const char *mountpoint);
+
+/**
+ * Parse a mounted database and report the ancillary play-count import.
+ * The optional status is RPODLIB_PLAYCOUNTS_SOURCE_* on success, -1 if the
+ * ancillary import failed, or -2 if the database could not be parsed. The
+ * database remains available when the ancillary import fails. The optional
+ * warning receives a caller-owned string on ancillary failure, or NULL;
+ * release it with rpodlib_string_free. Outputs must not overlap.
+ */
+RpodlibItunesDb *rpodlib_itunesdb_parse_from_mountpoint_with_status(
+    const char *mountpoint, int32_t *status, char **warning);
+
+/**
+ * Parse a mounted database and report both ancillary imports. Play-count
+ * status follows the preceding function. OTG status is 0 for no base file,
+ * 1 for a complete import, -1 for an OTG failure, and -2 for database failure.
+ * File and playlist counts describe successfully processed files before any
+ * failure. All outputs are optional and must not overlap. Warning strings
+ * are caller-owned and must be released with rpodlib_string_free.
+ */
+RpodlibItunesDb *rpodlib_itunesdb_parse_from_mountpoint_with_import_status(
+    const char *mountpoint, int32_t *playcounts_status, char **playcounts_warning,
+    int32_t *otg_status, size_t *otg_files, size_t *otg_playlists, char **otg_warning);
 
 /**
  * Create a new empty RpodlibItunesDb with sensible defaults.
@@ -933,6 +965,11 @@ int rpodlib_itunesdb_cp_track_to_ipod(RpodlibItunesDb *db,
  * Mirrors playcounts_init() from itdb_itunesdb.c over an already-resolved
  * iTunes directory.  Search priority is "Play Counts", then "iTunesStats",
  * then "PlayCounts.plist"; path lookup uses libgpod-style case repair.
+ * Mac timestamps use the database mountpoint's device timezone (or the host
+ * timezone if device preferences are unavailable); without a mountpoint UTC
+ * is used. iTunesStats timestamps are unaffected. A mounted device selects
+ * the iTunesStats format by its shadow database version; without a mountpoint
+ * the library attempts to detect the format from the data.
  *
  * @param db          Mutable database handle.
  * @param itunes_dir  Directory containing iTunesDB ancillary files.
@@ -1277,6 +1314,8 @@ int64_t rpodlib_track_time_played(const RpodlibTrack *track);
 
 /** Return the user rating (0–100). */
 uint8_t rpodlib_track_rating(const RpodlibTrack *track);
+/** Full in-memory rating; rpodlib_track_rating returns its low byte. */
+uint32_t rpodlib_track_rating_u32(const RpodlibTrack *track);
 
 /** Return the release year. */
 uint32_t rpodlib_track_year(const RpodlibTrack *track);
@@ -1403,6 +1442,8 @@ void rpodlib_owned_track_set_size(RpodlibOwnedTrack *track, uint32_t value);
 void rpodlib_owned_track_set_play_count(RpodlibOwnedTrack *track, uint32_t value);
 /** Set the star rating (0–100; iTunes uses multiples of 20). */
 void rpodlib_owned_track_set_rating(RpodlibOwnedTrack *track, uint8_t value);
+/** Set the full in-memory rating; the iTunesDB record stores its low byte. */
+void rpodlib_owned_track_set_rating_u32(RpodlibOwnedTrack *track, uint32_t value);
 /** Set the BPM. */
 void rpodlib_owned_track_set_bpm(RpodlibOwnedTrack *track, uint16_t value);
 /** Set the media type (1=audio, 2=video, 4=podcast). */

@@ -672,7 +672,7 @@ fn merge_rating_updates_app_rating() {
 #[test]
 fn itunesstats_new_format_basic() {
     // New format: entry_num (u32 LE) at 0, seek starts at 8.
-    // One entry: entry_length=32, bookmark=0, playcount=3, time_played=MAC_2009, skip=1
+    // One entry: entry_length=32, bookmark=0, playcount=3, raw timestamp, skip=1.
     let entry_len: u32 = 32;
     let entry_num: u32 = 1;
     let mut data = Vec::new();
@@ -690,7 +690,7 @@ fn itunesstats_new_format_basic() {
     let pcs = parse_itunesstats(&data).expect("new iTunesStats should parse");
     assert_eq!(pcs.len(), 1);
     assert_eq!(pcs[0].playcount, 3);
-    assert_eq!(pcs[0].time_played, UNIX_2009);
+    assert_eq!(pcs[0].time_played, i64::from(MAC_2009));
     assert_eq!(pcs[0].skip_count, 1);
 }
 

@@ -28,11 +28,6 @@ Remaining out of scope:
 
 - thumbnail pixel packing/decoding (`db-artwork-*.c` ithmb writer path)
 - SQLite database generation
-- `itdb_init_ipod` (create blank iPod database + directory structure)
-- `ItunesDb::start_sync` / `ItunesDb::stop_sync` thin wrappers with nesting
-  (the underlying `iphone::start_sync` / `iphone::stop_sync` are ported; the
-  `ItunesDb`-level wrappers with `is_iphone_family` check and nest-level
-  tracking still need to be added)
 - complete libgpod C ABI parity beyond the explicitly migrated wrappers
 
 ## Source Map
@@ -603,16 +598,20 @@ chapter data duplication.
   `track->mark_unplayed = 0x01`.
 - When a file entry carries a rating different from `track.rating`, the old value is
   saved to `app_rating` before overwriting, matching C behaviour.
-- The iTunesStats new format (32-bit entries, `entry_num` at offset 0) is detected
-  heuristically: if the first entry's `entry_length` is ≥ 32 and the file is large
-  enough to hold all entries, the new format is assumed; otherwise the old Shuffle 2G
-  format (24-bit counts, `entry_num` as u24 at offset 0) is used.
+- Mountpoint iTunesStats imports use the device shadow database version to select
+  the old or new layout; standalone imports try a complete new-format parse first.
 
 ## On-The-Go Playlist Parity Decisions
 
 - `ItunesDb::add_otg_playlist` ports `process_OTG_file()` for already-loaded
-  `OTGPlaylistInfo*` bytes. File discovery and automatic numbering remain with
-  callers.
+  `OTGPlaylistInfo*` bytes. Mountpoint parsing discovers the base file and
+  consecutive `_1`, `_2`, ... files, stopping at the first missing file or
+  error. Numbering advances for empty files, and case repair is used.
+- `ItunesDbImport::otg` reports successful file and playlist counts and the
+  failing path and error, if any. The C `..._with_import_status` entry point
+  reports both play-count and OTG outcomes. As with the existing byte parser,
+  a malformed OTG file adds no partial playlist; earlier valid files remain.
+  This differs from libgpod, which can retain a partial failing playlist.
 - The parser accepts normal `mhpo` and reversed-endian `ophm` headers, matching
   libgpod's retry with `fcontents_set_reversed(TRUE)`.
 - Header lengths below `0x14` and entry lengths below `0x04` are rejected; longer
@@ -1630,11 +1629,70 @@ PhotoDB/track-thumbnail FFI functions that were flagged by `clippy::missing_safe
 **Parity decisions:**
 
 - `FlatSysInfo::from_bytes` splits on `\n`, trims trailing `\r`, finds the first `:` as the key/value separator (key must be non-empty), and strips leading whitespace from the value.  Mirrors the `fgets`/`strchr`/`g_strstrip` loop in `itdb_device_read_sysinfo`.
-- `FlatSysInfo::read` loads the flat file and then cross-populates `FirewireGuid` from `SysInfoExtended` when absent, exactly matching `itdb_device_read_sysinfo_extended`'s `g_hash_table_insert` logic.
+- `FlatSysInfo::read` loads the flat file and replaces `FirewireGuid` with the `SysInfoExtended` FireWire ID when present, matching `itdb_device_read_sysinfo_extended`'s `g_hash_table_insert` logic.
+- The iPhone sync wrappers use `SysInfoExtended.FamilyID` when available,
+  falling back to the flat model number otherwise. The extended FireWire ID
+  supplies the sync UUID even when the flat SysInfo file is missing.
+- `storage_info` and `rpodlib_storage_info` expose filesystem capacity and
+  free space in bytes. Windows reports space available to the calling user;
+  Unix reports total free space, matching libgpod's platform-specific calls.
+  The C ABI leaves outputs untouched on failure.
 - `FlatSysInfo::to_bytes` writes one `Key: Value\n` line per entry, mirroring `write_sysinfo_entry`.
 - `get_uuid` is a direct lookup of `"FirewireGuid"` — mirrors `g_hash_table_lookup(device->sysinfo, "FirewireGuid")` in `itdb_device_get_uuid`.
 - `get_hex_uuid` delegates to the existing `hex_uuid_from_str` (ported in Slice 56), matching `itdb_hex_from_string` (optional `0x` prefix, left-aligned zero-padded 20-byte array).
 - `parse_from_mountpoint` now calls `FlatSysInfo::read(mountpoint)` and stores the result in `itdb.sysinfo`, mirroring `itdb_device_set_mountpoint` calling `itdb_device_read_sysinfo`.
+- Play Counts binary and plist zero date fields remain zero, so merging them
+  does not replace existing track dates. New-format iTunesStats timestamps are
+  read as raw seconds. Mountpoint-based play-count merges use the device's
+  Preferences timezone, or the host timezone when unavailable, for nonzero Mac
+  dates. The standalone parser and merge APIs default to UTC; callers can use
+  `merge_playcounts_from_dir_with_timezone` to provide a device offset.
+  iTunesDB mountpoint reads and writes also use the device timezone.
+- Binary Play Counts validates the full declared record extent before
+  allocating or merging, rejecting truncation and impossible counts as
+  libgpod does. An empty record list remains valid even when its declared
+  header is longer than the file, since libgpod reads no records in that case.
+- `parse_from_mountpoint_with_status` returns the parsed database alongside a
+  no-source, merged-source, or ancillary-error status. The C counterpart
+  `rpodlib_itunesdb_parse_from_mountpoint_with_status` exposes the same status
+  and an owned warning string. The existing parse APIs preserve their historical
+  behavior of returning the database without reporting the ancillary error;
+  callers that need to avoid losing unmerged counts should use the status API
+  before a write, since successful writes retire ancillary files.
+- Mountpoint iTunesStats imports select the 24-bit layout for shadow database
+  version 1 and the 32-bit layout otherwise, as libgpod does. Standalone
+  callers can specify the layout with `parse_itunesstats_for_format`; the
+  existing auto-detect parser tries a complete 32-bit parse first. The reader
+  handles different record sizes and rejects incomplete declared records
+  before merging. It requires the complete declared record extent even for the
+  last record, a stricter check than libgpod's field-by-field reads.
+- Play-count merging retains the track's existing `last_skipped`, because
+  libgpod reads but does not apply the ancillary value. iTunesStats exposes
+  its raw `skipped` field as `PlayCount::skip_count` for inspection, but
+  `merge_itunesstats` and directory imports do not add it to track skip counts;
+  they reset the recent skip delta to zero, matching libgpod. Play Counts and
+  plist skip counts still merge normally. Counters wrap as libgpod's unsigned
+  fields do. Callers merging parsed iTunesStats directly should use
+  `merge_itunesstats` rather than the generic `merge_playcounts`.
+- Binary Play Counts treats rating `0xffffffff` as libgpod's `-1` sentinel;
+  plist ratings of zero or `-1` also mean no rating update. A binary zero
+  rating remains a real update. `PlayCount::rating` now uses `Option<i32>` and
+  `Track::rating` uses `u32`, matching libgpod's in-memory widths. Rating
+  comparisons and the byte-sized `app_rating` backup follow the C conversions;
+  iTunesDB stores only the low byte. Existing C byte accessors retain their ABI;
+  the new `_u32` accessors expose the full in-memory value. These Rust field
+  type changes require source updates for callers that explicitly use `u8`.
+- iTunesDB track, playlist, and absolute smart-rule timestamps preserve the
+  zero sentinel on read and write, matching libgpod's device-time conversion.
+  Mountpoint parsing and writing apply the device timezone to nonzero track,
+  playlist, and absolute smart-rule timestamps. Raw-byte parsing and ordinary
+  serialization default to UTC; `parse_with_timezone` and
+  `serialize_prepared_with_timezone` accept an explicit offset. Compressed
+  device staging uses the mountpoint timezone when one is present.
+- `ItunesDb::set_mountpoint(Some(path))` also reloads the destination's flat
+  SysInfo and extended FireWire ID, including when setting the same path again.
+  Clearing the mountpoint retains the current SysInfo, as libgpod does. When
+  the destination has no readable flat SysInfo, the Rust store becomes `None`.
 
 **New FFI wrappers:**
 
@@ -1729,7 +1787,7 @@ PhotoDB/track-thumbnail FFI functions that were flagged by `clippy::missing_safe
 - `start_sync`: if `iphone_sync_context` is already `Some`, increment `iphone_sync_nest_level` and return `Ok(())` without re-acquiring the lock.  Mirrors the C `iphone_sync_context != NULL` early-return.  Uses `device_is_iphone_family()` (resolves `ModelNumStr` from flat sysinfo via `resolve_ipod_info`) to decide whether to connect at all — non-iPhone/Touch devices are a silent no-op, matching C's `#ifdef HAVE_LIBIMOBILEDEVICE` guard.  UUID is read from `sysinfo.get_uuid()` (the `FirewireGuid` field populated by `FlatSysInfo::read`).
 - `stop_sync`: if `iphone_sync_nest_level > 0`, decrements without touching the session (mirrors the `iphone_sync_nest_level` decrement in C).  If the context is `None` on the final stop, returns an error matching C's `g_warning("Trying to unlock an already unlocked device")` + return FALSE.
 - `IphoneSyncContext` cannot be meaningfully cloned (it holds a live device connection).  A panicking `Clone` impl is provided so that `ItunesDb` (which derives `Clone`) compiles; `duplicate()` is documented as a stub matching C's `itdb_duplicate` (which also returned NULL/stub).
-- `create_directories`: constructs paths from the mountpoint, using `get_control_dir` to find an existing case-repaired control dir, falling back to `{mountpoint}/iPod_Control` for fresh mounts.  Artwork and Photos directories are created when `caps.supports_artwork()` / `caps.supports_photo()` or when the model resolves to `Unknown` or `Invalid` (covering both Rust's INVALID_IPOD_INFO and UNKNOWN_IPOD_INFO, matching C's `ITDB_IPOD_MODEL_UNKNOWN` check).  Calendar/Contacts/Notes are skipped for iPhone family and shuffle models.  Music `Fnn` count defaults to 20 when `info.musicdirs == 0` (C defaults to 20 when storage capacity cannot be queried — `itdb_device_get_storage_info` has no Rust port).  The SysInfo file is written via `FlatSysInfo::write` when `ModelNumStr` is present.
+- `create_directories`: constructs paths from the mountpoint, using `get_control_dir` to find an existing case-repaired control dir, falling back to `{mountpoint}/iPod_Control` for fresh mounts.  Artwork and Photos directories are created when `caps.supports_artwork()` / `caps.supports_photo()` or when the model resolves to `Unknown` or `Invalid` (covering both Rust's INVALID_IPOD_INFO and UNKNOWN_IPOD_INFO, matching C's `ITDB_IPOD_MODEL_UNKNOWN` check).  Calendar/Contacts/Notes are skipped for iPhone family and shuffle models.  When the model has no music-directory count, filesystem capacity below 20 GiB selects 20 directories and capacity at least 20 GiB selects 50; a failed capacity query defaults to 20.  The SysInfo file is written via `FlatSysInfo::write` when `ModelNumStr` is present.
 - `init_ipod`: creates an `ItunesDb::new()`, sets mountpoint, sets `ModelNumStr` via `FlatSysInfo::set`, calls `create_directories`, adds a master playlist named by `ipod_name` (default `"iPod"`) via `set_mpl()` + `add_playlist(_, None)`, writes iTunesDB only when `get_itunesdb_path` returns `None` (idempotent), writes iTunesSD for shuffles or when `model_number` is `None` (idempotent).  `is_2g_shuffle` derived from `DeviceCapabilities::shadow_db_version() == V1`.
 
 **Public re-export:** `init_ipod` is re-exported from `rpodlib::init_ipod`.

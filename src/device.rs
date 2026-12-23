@@ -727,7 +727,7 @@ const IPOD_CLASSIC_1_CHAPTER_IMAGE_INFO: &[ArtworkFormat] = &[
 /// Mirrors `Itdb_Device::sysinfo` (a `GHashTable`) from `itdb_device.c`.
 /// The file format is one `Key: Value` pair per line.  After loading the flat
 /// file, [`FlatSysInfo::read`] cross-populates `FirewireGuid` from
-/// `SysInfoExtended` when it is missing from the flat file, exactly as
+/// `SysInfoExtended` when present, exactly as
 /// `itdb_device_read_sysinfo_extended` does in C.
 #[derive(Debug, Clone, Default)]
 pub struct FlatSysInfo {
@@ -759,9 +759,8 @@ impl FlatSysInfo {
     ///
     /// Mirrors `itdb_device_read_sysinfo` + `itdb_device_read_sysinfo_extended`
     /// in `itdb_device.c`.  Returns `None` when the device directory or
-    /// `SysInfo` file cannot be found.  If `SysInfoExtended` is present and
-    /// `FirewireGuid` is absent from the flat file, it is populated from the
-    /// XML plist (`itdb_device_read_sysinfo_extended` cross-populate logic).
+    /// `SysInfo` file cannot be found. A FireWire ID in `SysInfoExtended`
+    /// replaces the flat file's `FirewireGuid`, as in libgpod.
     pub fn read(mountpoint: impl AsRef<std::path::Path>) -> Option<Self> {
         use crate::paths::{get_device_dir, resolve_path};
 
@@ -770,14 +769,11 @@ impl FlatSysInfo {
         let data = std::fs::read(sysinfo_path).ok()?;
         let mut info = Self::from_bytes(&data);
 
-        // Cross-populate FirewireGuid from SysInfoExtended when missing.
-        if !info.entries.contains_key("FirewireGuid") {
-            if let Some(ex_path) = resolve_path(&dev_dir, ["SysInfoExtended"]) {
-                if let Ok(props) = crate::sysinfo::SysInfoProperties::from_file(&ex_path) {
-                    if let Some(fwid) = props.firewire_id() {
-                        info.entries
-                            .insert("FirewireGuid".to_string(), fwid.to_string());
-                    }
+        if let Some(ex_path) = resolve_path(&dev_dir, ["SysInfoExtended"]) {
+            if let Ok(props) = crate::sysinfo::SysInfoProperties::from_file(&ex_path) {
+                if let Some(fwid) = props.firewire_id() {
+                    info.entries
+                        .insert("FirewireGuid".to_string(), fwid.to_string());
                 }
             }
         }
@@ -1093,6 +1089,34 @@ mod tests {
         let data = b"Key:   spaced value\n";
         let info = FlatSysInfo::from_bytes(data);
         assert_eq!(info.get("Key"), Some("spaced value"));
+    }
+
+    #[test]
+    fn flat_sysinfo_extended_firewire_guid_precedence() {
+        let root =
+            std::env::temp_dir().join(format!("rpodlib-sysinfo-precedence-{}", std::process::id()));
+        let device = root.join("iPod_Control").join("Device");
+        std::fs::create_dir_all(&device).unwrap();
+        std::fs::write(device.join("SysInfo"), b"FirewireGuid: flat-value\n").unwrap();
+        std::fs::write(
+            device.join("SysInfoExtended"),
+            include_bytes!("../tests/fixtures/sysinfo/ipod_classic_6g.xml"),
+        )
+        .unwrap();
+        assert_eq!(
+            FlatSysInfo::read(&root).unwrap().get_uuid(),
+            Some("0x0001234567890123")
+        );
+        std::fs::write(
+            device.join("SysInfoExtended"),
+            include_bytes!("../tests/fixtures/sysinfo/ipod_nano_3g.xml"),
+        )
+        .unwrap();
+        assert_eq!(
+            FlatSysInfo::read(&root).unwrap().get_uuid(),
+            Some("flat-value")
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

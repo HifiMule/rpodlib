@@ -40,7 +40,7 @@ use crate::paths::{
     musicdirs_number_by_mountpoint,
 };
 use crate::photodb::{PhotoAlbum, PhotoDb};
-use crate::playcounts::{merge_playcounts_from_dir, PlayCountsSource};
+use crate::playcounts::{merge_playcounts_from_dir_for_device, PlayCountsSource};
 use crate::sysinfo::{SysInfoProperties, ThumbFormat};
 use crate::tzinfo::read_prefs_timezone;
 use crate::zlib::compress_itunescdb;
@@ -1060,6 +1060,37 @@ pub extern "C" fn rpodlib_musicdirs_number_by_mountpoint(mountpoint: *const c_ch
     })
 }
 
+/// Query filesystem capacity and free space in bytes.
+///
+/// Returns 1 on success, or 0 without changing either output on failure.
+/// On Windows free space is available to the calling user; on Unix it is
+/// the filesystem's total free space, matching libgpod.
+///
+/// # Safety
+/// `mountpoint` must be null or a valid NUL-terminated UTF-8 string. Each
+/// non-null output must point to writable, aligned `u64` storage.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_storage_info(
+    mountpoint: *const c_char,
+    capacity: *mut u64,
+    free: *mut u64,
+) -> i32 {
+    catching_opt(0, || {
+        if capacity.is_null() || free.is_null() {
+            return None;
+        }
+        // SAFETY: the caller guarantees mountpoint is null or a valid C string.
+        let mountpoint = unsafe { cstr_to_str(mountpoint) }?;
+        let info = crate::storage::storage_info(mountpoint).ok()?;
+        // SAFETY: both non-null output pointers are writable and aligned.
+        unsafe {
+            capacity.write(info.capacity);
+            free.write(info.free);
+        }
+        Some(1)
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Timezone
 // ---------------------------------------------------------------------------
@@ -2067,6 +2098,100 @@ pub unsafe extern "C" fn rpodlib_itunesdb_parse_from_mountpoint(
     })
 }
 
+/// Parse a mounted database and report the ancillary play-count import status.
+/// Status is 0 for no usable source, 1–3 for a merged source, -1 for an
+/// ancillary failure, and -2 when the database itself could not be parsed.
+/// If requested, an ancillary error string is owned by the caller and must be
+/// freed with `rpodlib_string_free`. Output pointers may be null.
+///
+/// # Safety
+/// `mountpoint` must be null or a valid NUL-terminated UTF-8 string. Non-null
+/// outputs must be valid, writable, and not overlap each other or the input.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_itunesdb_parse_from_mountpoint_with_status(
+    mountpoint: *const c_char,
+    out_status: *mut i32,
+    out_warning: *mut *mut c_char,
+) -> *mut RpodlibItunesDb {
+    catching_opt(std::ptr::null_mut(), || {
+        // SAFETY: the caller guarantees that non-null outputs are writable.
+        unsafe {
+            if !out_status.is_null() { out_status.write(-2); }
+            if !out_warning.is_null() { out_warning.write(std::ptr::null_mut()); }
+        }
+        // SAFETY: mountpoint is null or a valid C string by caller contract.
+        let mountpoint = unsafe { cstr_to_str(mountpoint) }?;
+        let imported = ItunesDb::parse_from_mountpoint_with_status(mountpoint).ok()?;
+        let (status, warning) = match imported.playcounts {
+            crate::itunesdb::PlayCountsImportStatus::NoUsableSource => (0, None),
+            crate::itunesdb::PlayCountsImportStatus::Merged(PlayCountsSource::PlayCounts) => (1, None),
+            crate::itunesdb::PlayCountsImportStatus::Merged(PlayCountsSource::ItunesStats) => (2, None),
+            crate::itunesdb::PlayCountsImportStatus::Merged(PlayCountsSource::PlayCountsPlist) => (3, None),
+            crate::itunesdb::PlayCountsImportStatus::Failed(error) => (-1, Some(error.to_string())),
+        };
+        let db = itunesdb_into_ptr(imported.database);
+        // SAFETY: the caller guarantees that non-null outputs are writable.
+        unsafe {
+            if !out_status.is_null() { out_status.write(status); }
+            if !out_warning.is_null() { out_warning.write(opt_str_to_ptr(warning.as_deref())); }
+        }
+        Some(db)
+    })
+}
+
+/// Parse a mounted database and report both play-count and On-The-Go imports.
+/// See `rpodlib.h` for status values and ownership of warning strings.
+///
+/// # Safety
+/// The mountpoint must be null or a valid NUL-terminated UTF-8 string. All
+/// non-null output pointers must be writable and must not overlap each other
+/// or the input string.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_itunesdb_parse_from_mountpoint_with_import_status(
+    mountpoint: *const c_char,
+    out_playcounts: *mut i32,
+    out_playcounts_warning: *mut *mut c_char,
+    out_otg: *mut i32,
+    out_otg_files: *mut usize,
+    out_otg_playlists: *mut usize,
+    out_otg_warning: *mut *mut c_char,
+) -> *mut RpodlibItunesDb {
+    catching_opt(std::ptr::null_mut(), || {
+        // SAFETY: all non-null outputs are writable by caller contract.
+        unsafe {
+            if !out_playcounts.is_null() { out_playcounts.write(-2); }
+            if !out_playcounts_warning.is_null() { out_playcounts_warning.write(std::ptr::null_mut()); }
+            if !out_otg.is_null() { out_otg.write(-2); }
+            if !out_otg_files.is_null() { out_otg_files.write(0); }
+            if !out_otg_playlists.is_null() { out_otg_playlists.write(0); }
+            if !out_otg_warning.is_null() { out_otg_warning.write(std::ptr::null_mut()); }
+        }
+        // SAFETY: mountpoint is null or a valid C string by caller contract.
+        let mountpoint = unsafe { cstr_to_str(mountpoint) }?;
+        let imported = ItunesDb::parse_from_mountpoint_with_status(mountpoint).ok()?;
+        let (playcounts_status, playcounts_warning) = match imported.playcounts {
+            crate::itunesdb::PlayCountsImportStatus::NoUsableSource => (0, None),
+            crate::itunesdb::PlayCountsImportStatus::Merged(PlayCountsSource::PlayCounts) => (1, None),
+            crate::itunesdb::PlayCountsImportStatus::Merged(PlayCountsSource::ItunesStats) => (2, None),
+            crate::itunesdb::PlayCountsImportStatus::Merged(PlayCountsSource::PlayCountsPlist) => (3, None),
+            crate::itunesdb::PlayCountsImportStatus::Failed(error) => (-1, Some(error.to_string())),
+        };
+        let otg_status = if imported.otg.failure.is_some() { -1 } else if imported.otg.files_read > 0 { 1 } else { 0 };
+        let otg_warning = imported.otg.failure.as_ref().map(|failure| format!("{}: {}", failure.path.display(), failure.error));
+        let db = itunesdb_into_ptr(imported.database);
+        // SAFETY: all non-null outputs are writable by caller contract.
+        unsafe {
+            if !out_playcounts.is_null() { out_playcounts.write(playcounts_status); }
+            if !out_playcounts_warning.is_null() { out_playcounts_warning.write(opt_str_to_ptr(playcounts_warning.as_deref())); }
+            if !out_otg.is_null() { out_otg.write(otg_status); }
+            if !out_otg_files.is_null() { out_otg_files.write(imported.otg.files_read); }
+            if !out_otg_playlists.is_null() { out_otg_playlists.write(imported.otg.playlists_added); }
+            if !out_otg_warning.is_null() { out_otg_warning.write(opt_str_to_ptr(otg_warning.as_deref())); }
+        }
+        Some(db)
+    })
+}
+
 /// Create a new empty `ItunesDb` with sensible defaults.
 ///
 /// Mirrors `itdb_new()`: version `0x13`, random `id` and `pid`, language
@@ -2340,8 +2465,16 @@ pub unsafe extern "C" fn rpodlib_itunesdb_merge_playcounts_from_dir(
         let itunes_dir = unsafe { cstr_to_str(itunes_dir) }?;
         // SAFETY: `db` is non-null and from itunesdb_into_ptr, not yet freed.
         let db_ref = unsafe { &mut *db.cast::<ItunesDb>() };
-        let source =
-            merge_playcounts_from_dir(&mut db_ref.tracks, std::path::Path::new(itunes_dir)).ok()?;
+        let timezone = db_ref.mountpoint.as_ref().map_or(0, crate::tzinfo::timezone_for_mountpoint);
+        let format = db_ref.mountpoint.as_deref().map(|mountpoint| {
+            crate::playcounts::itunesstats_format_for_mountpoint(mountpoint, db_ref.sysinfo.as_ref())
+        });
+        let source = merge_playcounts_from_dir_for_device(
+            &mut db_ref.tracks,
+            std::path::Path::new(itunes_dir),
+            timezone,
+            format,
+        ).ok()?;
         Some(playcounts_source_to_c(source))
     })
 }
@@ -3025,9 +3158,18 @@ pub extern "C" fn rpodlib_track_time_played(track: *const RpodlibTrack) -> i64 {
     })
 }
 
-/// Return the user rating (0–100).  Returns 0 on NULL `track`.
+/// Return the low byte of the user rating. Returns 0 on NULL `track`.
 #[no_mangle]
 pub extern "C" fn rpodlib_track_rating(track: *const RpodlibTrack) -> u8 {
+    catching(0, || {
+        // SAFETY: `track` is null or borrowed from a live ItunesDb.
+        unsafe { ptr_to_track(track) }.map_or(0, |t| t.rating as u8)
+    })
+}
+
+/// Return the full in-memory user rating. Returns 0 on NULL `track`.
+#[no_mangle]
+pub extern "C" fn rpodlib_track_rating_u32(track: *const RpodlibTrack) -> u32 {
     catching(0, || {
         // SAFETY: `track` is null or borrowed from a live ItunesDb.
         unsafe { ptr_to_track(track) }.map_or(0, |t| t.rating)
@@ -3559,6 +3701,20 @@ pub unsafe extern "C" fn rpodlib_owned_track_set_play_count(
 #[no_mangle]
 pub unsafe extern "C" fn rpodlib_owned_track_set_rating(track: *mut RpodlibOwnedTrack, value: u8) {
     catching((), || {
+        if let Some(t) = unsafe { ptr_to_owned_track_mut(track) } {
+            t.rating = u32::from(value);
+        }
+    });
+}
+
+/// Set the full in-memory user rating.
+///
+/// # Safety
+/// `track` must be from `rpodlib_track_new` and not yet consumed.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_owned_track_set_rating_u32(track: *mut RpodlibOwnedTrack, value: u32) {
+    catching((), || {
+        // SAFETY: the caller guarantees the handle is valid and owned.
         if let Some(t) = unsafe { ptr_to_owned_track_mut(track) } {
             t.rating = value;
         }
@@ -4596,6 +4752,31 @@ mod tests {
     }
 
     #[test]
+    fn merge_playcounts_ffi_uses_database_device_timezone() {
+        let root = std::env::temp_dir().join(format!("rpodlib-ffi-playcounts-tz-{}", std::process::id()));
+        let device = root.join("iPod_Control/Device");
+        let itunes = root.join("iPod_Control/iTunes");
+        std::fs::create_dir_all(&device).unwrap();
+        std::fs::create_dir_all(&itunes).unwrap();
+        let mut prefs = vec![0u8; 2924];
+        prefs[0xb22..0xb24].copy_from_slice(&540i16.to_le_bytes());
+        std::fs::write(device.join("Preferences"), prefs).unwrap();
+        let mut counts = build_play_counts(1, 0);
+        counts[0x64..0x68].copy_from_slice(&(2_082_844_800u32 + 5000).to_le_bytes());
+        std::fs::write(itunes.join("Play Counts"), counts).unwrap();
+        let db = itunesdb_into_ptr(ItunesDb { mountpoint: Some(root.clone()), tracks: vec![Track::new()], ..Default::default() });
+        let dir = cstr(itunes.to_str().unwrap());
+        // SAFETY: db and the directory string are valid for these calls.
+        unsafe {
+            assert_eq!(rpodlib_itunesdb_merge_playcounts_from_dir(db, dir.as_ptr()), 1);
+            let db_ref = &*db.cast::<ItunesDb>();
+            assert_eq!(db_ref.tracks[0].time_played, 1400);
+            rpodlib_itunesdb_free(db);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn track_finalize_copy_ffi_updates_existing_track() {
         let root = std::env::temp_dir().join(format!(
             "rpodlib-ffi-finalize-{}-{}",
@@ -4799,6 +4980,69 @@ mod tests {
     fn musicdirs_nonexistent_mountpoint_returns_zero() {
         let mp = cstr("/does/not/exist/rpodlib-test");
         assert_eq!(rpodlib_musicdirs_number_by_mountpoint(mp.as_ptr()), 0);
+    }
+
+    #[test]
+    fn wide_rating_ffi_preserves_existing_byte_accessor() {
+        let db = rpodlib_itunesdb_new();
+        let track = rpodlib_track_new();
+        // SAFETY: handles are live and ownership is transferred once.
+        unsafe {
+            rpodlib_owned_track_set_rating_u32(track, 0x1234);
+            let id = rpodlib_itunesdb_add_track(db, track, 0, -1);
+            let borrowed = rpodlib_itunesdb_track_by_id(db, id);
+            assert_eq!(rpodlib_track_rating_u32(borrowed), 0x1234);
+            assert_eq!(rpodlib_track_rating(borrowed), 0x34);
+            rpodlib_itunesdb_free(db);
+        }
+        assert_eq!(rpodlib_track_rating_u32(std::ptr::null()), 0);
+    }
+
+    #[test]
+    fn storage_info_ffi_reports_capacity_and_preserves_outputs_on_failure() {
+        let root = std::env::temp_dir();
+        let path = cstr(root.to_str().unwrap());
+        let expected = crate::storage::storage_info(&root).unwrap();
+        let (mut capacity, mut free) = (11, 22);
+        // SAFETY: strings and output pointers remain valid for each call.
+        unsafe {
+            assert_eq!(
+                rpodlib_storage_info(path.as_ptr(), &mut capacity, &mut free),
+                1
+            );
+            assert_eq!(capacity, expected.capacity);
+            assert!(free <= capacity);
+            capacity = 11;
+            free = 22;
+            assert_eq!(
+                rpodlib_storage_info(std::ptr::null(), &mut capacity, &mut free),
+                0
+            );
+            assert_eq!(
+                rpodlib_storage_info(path.as_ptr(), std::ptr::null_mut(), &mut free),
+                0
+            );
+            assert_eq!(
+                rpodlib_storage_info(path.as_ptr(), &mut capacity, std::ptr::null_mut()),
+                0
+            );
+            let missing = cstr(
+                root.join(format!("rpodlib-no-storage-{}", std::process::id()))
+                    .join("missing")
+                    .to_str()
+                    .unwrap(),
+            );
+            assert_eq!(
+                rpodlib_storage_info(missing.as_ptr(), &mut capacity, &mut free),
+                0
+            );
+            let invalid = [0xffu8, 0];
+            assert_eq!(
+                rpodlib_storage_info(invalid.as_ptr().cast(), &mut capacity, &mut free),
+                0
+            );
+        }
+        assert_eq!((capacity, free), (11, 22));
     }
 
     #[test]
@@ -5245,19 +5489,21 @@ pub unsafe extern "C" fn rpodlib_itunesdb_set_mountpoint(
     db: *mut RpodlibItunesDb,
     mountpoint: *const c_char,
 ) {
-    if db.is_null() {
-        return;
-    }
-    // SAFETY: `db` is non-null and from itunesdb_into_ptr, not yet freed.
-    let db_ref = unsafe { &mut *db.cast::<ItunesDb>() };
-    let mp = if mountpoint.is_null() {
-        None
-    } else {
-        // SAFETY: caller guarantees valid NUL-terminated C string.
-        let s = unsafe { std::ffi::CStr::from_ptr(mountpoint) };
-        s.to_str().ok().map(std::path::PathBuf::from)
-    };
-    db_ref.set_mountpoint(mp);
+    catching((), || {
+        if db.is_null() {
+            return;
+        }
+        // SAFETY: `db` is non-null and from itunesdb_into_ptr, not yet freed.
+        let db_ref = unsafe { &mut *db.cast::<ItunesDb>() };
+        let mp = if mountpoint.is_null() {
+            None
+        } else {
+            // SAFETY: caller guarantees valid NUL-terminated C string.
+            let s = unsafe { std::ffi::CStr::from_ptr(mountpoint) };
+            s.to_str().ok().map(std::path::PathBuf::from)
+        };
+        db_ref.set_mountpoint(mp);
+    });
 }
 
 /// Return the current mountpoint of `db`, or NULL when none is set.
