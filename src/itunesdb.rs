@@ -364,6 +364,11 @@ pub struct Track {
     /// 0x0001 for Audible, 0x0000 for WAV and unrecognised formats.
     pub unk126: u16,
     pub artwork_size: u32,
+    /// ArtworkDB record ID associated with this track, or zero when unknown.
+    /// This is populated from ArtworkDB rather than the iTunesDB track header.
+    pub artwork_id: u32,
+    /// File or memory image waiting to be generated at the next artwork write.
+    pub pending_artwork: Option<crate::artwork::Thumb>,
     pub sample_rate2: f32,
     pub time_released: i64,
     /// Unknown field at binary offset 144.  Values: 0x000c (MP3), 0x0033 (AAC),
@@ -1294,6 +1299,9 @@ pub struct ItunesDb {
     /// `None` when the database was opened without a mountpoint or the
     /// `SysInfo` file is absent.  Mirrors `Itdb_Device::sysinfo` in libgpod.
     pub sysinfo: Option<crate::device::FlatSysInfo>,
+    /// Explicit logical dimensions for UYVY format IDs with known even
+    /// physical device canvases. This runtime configuration is not serialized.
+    pub uyvy_logical_sizes: std::collections::BTreeMap<i32, (u32, u32)>,
     /// Active iPhone sync context held between [`start_sync`][Self::start_sync]
     /// and [`stop_sync`][Self::stop_sync].  `None` on non-iPhone devices or
     /// before the first `start_sync` call.  Mirrors
@@ -1309,7 +1317,414 @@ pub struct ItunesDb {
     pub iphone_sync_nest_level: u32,
 }
 
+/// Identifiers assigned once for the binary database and SQLite companion.
+/// All vectors follow the database's track order.
+#[derive(Debug, Clone)]
+pub struct PreparedWriteIds {
+    /// Persistent track identifiers, used to validate the original track order.
+    pub track_dbids: Vec<u64>,
+    /// Album identifiers, one per track in database order.
+    pub album_sql_ids: Vec<u64>,
+    /// Artist identifiers, one per track in database order.
+    pub artist_sql_ids: Vec<u64>,
+    /// Composer identifiers, one per track in database order.
+    pub composer_sql_ids: Vec<u64>,
+}
+
+struct PendingArtworkWrite {
+    directory: PathBuf,
+    generated: crate::artworkdb::GeneratedArtwork,
+    previous_database: Option<Vec<u8>>,
+}
+
 impl ItunesDb {
+    fn snapshot_for_write(&self) -> Self {
+        Self {
+            version: self.version,
+            id: self.id,
+            tz_offset: self.tz_offset,
+            pid: self.pid,
+            lang: self.lang,
+            platform: self.platform,
+            genius_cuid: self.genius_cuid.clone(),
+            id_0x24: self.id_0x24,
+            tracks: self.tracks.clone(),
+            playlists: self.playlists.clone(),
+            mhsd5_playlists: self.mhsd5_playlists.clone(),
+            mountpoint: self.mountpoint.clone(),
+            sysinfo: self.sysinfo.clone(),
+            uyvy_logical_sizes: self.uyvy_logical_sizes.clone(),
+            #[cfg(feature = "iphone")]
+            iphone_sync_context: None,
+            #[cfg(feature = "iphone")]
+            iphone_sync_nest_level: 0,
+        }
+    }
+
+    fn prepare_pending_artwork(
+        &self,
+        mountpoint: &Path,
+        caps: &crate::device::DeviceCapabilities<'_>,
+    ) -> crate::Result<Option<(Self, PendingArtworkWrite)>> {
+        let has_pending = self
+            .tracks
+            .iter()
+            .any(|track| track.pending_artwork.is_some());
+        let mut track_id_counts = std::collections::HashMap::new();
+        for track in &self.tracks {
+            *track_id_counts.entry(track.dbid).or_insert(0usize) += 1;
+        }
+        if self.tracks.iter().any(|track| {
+            track.pending_artwork.is_some()
+                && (track.dbid == 0 || track_id_counts.get(&track.dbid) != Some(&1))
+        }) {
+            return Err(itunes_err(
+                "pending artwork requires a unique nonzero persistent track ID",
+            ));
+        }
+        let directory = match crate::paths::get_artwork_dir(mountpoint) {
+            Some(directory) => directory,
+            None if !has_pending => return Ok(None),
+            None => {
+                return Err(itunes_err(
+                    "artwork directory not found for pending thumbnails",
+                ))
+            }
+        };
+        let formats = caps.cover_art_formats();
+        let existing_path = crate::paths::get_path(&directory, "ArtworkDB");
+        if existing_path.is_none() && !has_pending {
+            return Ok(None);
+        }
+        let existing_bytes = existing_path.as_ref().map(std::fs::read).transpose()?;
+        let existing = existing_bytes
+            .as_ref()
+            .map(|bytes| crate::artworkdb::parse_photo_db(bytes))
+            .transpose()?;
+        let owner_bindings: std::collections::HashSet<(u64, u32)> = existing
+            .as_ref()
+            .map(|db| {
+                let by_owner: std::collections::HashMap<u64, u32> = db
+                    .photos
+                    .iter()
+                    .map(|image| (image.dbid, image.id))
+                    .collect();
+                self.tracks
+                    .iter()
+                    .filter(|track| track.pending_artwork.is_none() && track.has_artwork != 2)
+                    .filter_map(|track| {
+                        let id = if track.mhii_link != 0 {
+                            track.mhii_link
+                        } else if track.artwork_id != 0 {
+                            track.artwork_id
+                        } else if track.has_artwork == 1 {
+                            by_owner.get(&track.dbid).copied().unwrap_or(0)
+                        } else {
+                            0
+                        };
+                        (id != 0).then_some((track.dbid, id))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !has_pending {
+            let db = existing.as_ref().unwrap();
+            let orphaned = db
+                .photos
+                .iter()
+                .any(|image| !owner_bindings.contains(&(image.dbid, image.id)));
+            let mut seen = std::collections::HashSet::new();
+            let split_shared = !caps.supports_sparse_artwork()
+                && self
+                    .tracks
+                    .iter()
+                    .filter(|track| track.has_artwork != 2)
+                    .map(|track| {
+                        if track.mhii_link != 0 {
+                            track.mhii_link
+                        } else {
+                            track.artwork_id
+                        }
+                    })
+                    .filter(|id| *id != 0)
+                    .any(|id| !seen.insert(id));
+            if !orphaned && !split_shared {
+                return Ok(None);
+            }
+        }
+        if formats.is_empty() {
+            return Err(itunes_err("device has no supported artwork formats"));
+        }
+        if has_pending {
+            for (&id, &(width, height)) in &self.uyvy_logical_sizes {
+                let format = formats
+                    .iter()
+                    .find(|format| format.format_id == id)
+                    .ok_or_else(|| {
+                        itunes_err("logical UYVY configuration refers to an unknown device format")
+                    })?;
+                let physical_width = width
+                    .checked_add(width % 2)
+                    .and_then(|value| i32::try_from(value).ok());
+                let physical_height = height
+                    .checked_add(height % 2)
+                    .and_then(|value| i32::try_from(value).ok());
+                if width == 0
+                    || height == 0
+                    || !matches!(
+                        format.format,
+                        crate::sysinfo::ThumbFormat::UyvyLe | crate::sysinfo::ThumbFormat::UyvyBe
+                    )
+                    || physical_width != Some(format.width)
+                    || physical_height != Some(format.height)
+                {
+                    return Err(itunes_err(
+                        "logical UYVY dimensions do not match the device's even physical canvas",
+                    ));
+                }
+            }
+        }
+        let processor = if has_pending {
+            Some(crate::image::GdkThumbnailProcessor::from_environment()?)
+        } else {
+            None
+        };
+        if existing.is_none()
+            && self.tracks.iter().any(|track| {
+                track.pending_artwork.is_none()
+                    && (track.has_artwork == 1 || track.artwork_id != 0 || track.mhii_link != 0)
+            })
+        {
+            return Err(itunes_err("existing track artwork requires an ArtworkDB"));
+        }
+        let mut next_id = existing
+            .as_ref()
+            .map(|db| {
+                db.photos
+                    .iter()
+                    .map(|image| image.id)
+                    .max()
+                    .unwrap_or(63)
+                    .max(63)
+            })
+            .unwrap_or(63);
+        let mut snapshot = self.snapshot_for_write();
+        let mut additions = Vec::new();
+        #[derive(Hash, PartialEq, Eq)]
+        enum SparseSource<'a> {
+            File(&'a [u8]),
+            Memory(&'a [u8]),
+        }
+        let mut sparse_ids = std::collections::HashMap::new();
+        for (track, original) in snapshot.tracks.iter_mut().zip(&self.tracks) {
+            if let Some(thumb) = track.pending_artwork.take() {
+                if track.dbid == 0 {
+                    return Err(itunes_err("pending artwork requires a persistent track ID"));
+                }
+                let key = if caps.supports_sparse_artwork() {
+                    let source = match original.pending_artwork.as_ref().unwrap() {
+                        crate::artwork::Thumb::File { filename, .. } => {
+                            Some(SparseSource::File(filename.as_os_str().as_encoded_bytes()))
+                        }
+                        crate::artwork::Thumb::Memory { data, .. } => {
+                            Some(SparseSource::Memory(data))
+                        }
+                        crate::artwork::Thumb::Ipod { .. } => None,
+                    };
+                    // libgpod hashes the album as a NUL-terminated C string.
+                    let album = original
+                        .album
+                        .as_deref()
+                        .unwrap_or("")
+                        .split('\0')
+                        .next()
+                        .unwrap_or("");
+                    source.map(|source| (album, source))
+                } else {
+                    None
+                };
+                if let Some(id) = key.as_ref().and_then(|key| sparse_ids.get(key)).copied() {
+                    track.artwork_id = id;
+                    track.mhii_link = id;
+                    continue;
+                }
+                next_id = next_id
+                    .checked_add(1)
+                    .ok_or_else(|| itunes_err("artwork ID overflow"))?;
+                track.artwork_id = next_id;
+                track.mhii_link = next_id;
+                if let Some(key) = key {
+                    sparse_ids.insert(key, next_id);
+                }
+                additions.push(crate::artwork::Artwork {
+                    id: next_id,
+                    dbid: track.dbid,
+                    artwork_size: track.artwork_size,
+                    thumbnail: Some(thumb),
+                    ..Default::default()
+                });
+            }
+        }
+        let (generated, previous_database) = if existing_path.is_some() {
+            let photos = &existing.as_ref().unwrap().photos;
+            let owners_by_dbid: std::collections::HashMap<u64, u32> =
+                photos.iter().map(|image| (image.dbid, image.id)).collect();
+            let mut replacements: Vec<u64> = self
+                .tracks
+                .iter()
+                .filter(|track| track.pending_artwork.is_some() || track.has_artwork == 2)
+                .filter_map(|track| {
+                    owners_by_dbid
+                        .contains_key(&track.dbid)
+                        .then_some(track.dbid)
+                })
+                .collect();
+            for image in photos
+                .iter()
+                .filter(|image| !owner_bindings.contains(&(image.dbid, image.id)))
+            {
+                replacements.push(image.dbid);
+            }
+            let mut image_ids = std::collections::HashSet::new();
+            let mut image_owners = std::collections::HashSet::new();
+            if photos.iter().any(|image| {
+                image.id == 0
+                    || image.dbid == 0
+                    || !image_ids.insert(image.id)
+                    || !image_owners.insert(image.dbid)
+            }) {
+                return Err(itunes_err(
+                    "existing ArtworkDB has duplicate or invalid artwork ownership",
+                ));
+            }
+            let mut references: std::collections::HashMap<u32, Vec<usize>> =
+                std::collections::HashMap::new();
+            for (index, track) in self
+                .tracks
+                .iter()
+                .enumerate()
+                .filter(|(_, track)| track.pending_artwork.is_none())
+            {
+                let id = if track.mhii_link != 0 {
+                    track.mhii_link
+                } else if track.artwork_id != 0 {
+                    track.artwork_id
+                } else if track.has_artwork == 1 {
+                    owners_by_dbid.get(&track.dbid).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                if id != 0 {
+                    if !image_ids.contains(&id) {
+                        return Err(itunes_err("track references missing artwork"));
+                    }
+                    references.entry(id).or_default().push(index);
+                }
+            }
+            let mut occupied: std::collections::HashSet<u64> =
+                additions.iter().map(|image| image.dbid).collect();
+            let mut reassigned = Vec::new();
+            let mut copied_records = Vec::new();
+            for image in photos
+                .iter()
+                .filter(|image| references.contains_key(&image.id))
+            {
+                let shared = &references[&image.id];
+                let valid = |index: &&usize| {
+                    let dbid = self.tracks[**index].dbid;
+                    dbid != 0 && track_id_counts.get(&dbid) == Some(&1) && !occupied.contains(&dbid)
+                };
+                let owner = shared
+                    .iter()
+                    .filter(valid)
+                    .find(|&&index| self.tracks[index].dbid == image.dbid)
+                    .or_else(|| shared.iter().find(valid))
+                    .ok_or_else(|| {
+                        itunes_err("shared artwork has no unambiguous surviving owner")
+                    })?;
+                let dbid = self.tracks[*owner].dbid;
+                occupied.insert(dbid);
+                if dbid != image.dbid || replacements.contains(&image.dbid) {
+                    reassigned.push((image.id, dbid));
+                }
+                for &index in shared {
+                    let id = if caps.supports_sparse_artwork() || index == *owner {
+                        image.id
+                    } else {
+                        let track_dbid = self.tracks[index].dbid;
+                        if track_dbid == 0
+                            || track_id_counts.get(&track_dbid) != Some(&1)
+                            || !occupied.insert(track_dbid)
+                        {
+                            return Err(itunes_err(
+                                "shared artwork has no unambiguous surviving owner",
+                            ));
+                        }
+                        next_id = next_id
+                            .checked_add(1)
+                            .ok_or_else(|| itunes_err("artwork ID overflow"))?;
+                        let mut copy = image.as_ref().clone();
+                        copy.id = next_id;
+                        copy.dbid = track_dbid;
+                        copied_records.push(copy);
+                        next_id
+                    };
+                    snapshot.tracks[index].artwork_id = id;
+                    snapshot.tracks[index].mhii_link = id;
+                }
+            }
+            let mut removed_ids = Vec::new();
+            for image in photos
+                .iter()
+                .filter(|image| !references.contains_key(&image.id))
+            {
+                if replacements.contains(&image.dbid) || occupied.contains(&image.dbid) {
+                    removed_ids.push(image.id);
+                } else {
+                    occupied.insert(image.dbid);
+                }
+            }
+            let merged = crate::artworkdb::merge_existing_artwork_replacing(
+                &directory,
+                &additions,
+                &formats,
+                processor.as_ref(),
+                256_000_000,
+                &replacements,
+                &reassigned,
+                &removed_ids,
+                &copied_records,
+                &self.uyvy_logical_sizes,
+            )?;
+            if existing_bytes.as_deref() != Some(merged.original_database()) {
+                return Err(itunes_err(
+                    "ArtworkDB changed while preparing shared artwork",
+                ));
+            }
+            let previous = merged.original_database().to_vec();
+            (merged.generated, Some(previous))
+        } else {
+            (
+                crate::artworkdb::generate_artwork_configured(
+                    &additions,
+                    &formats,
+                    processor.as_ref().ok_or_else(|| {
+                        itunes_err("thumbnail processor is required for new artwork")
+                    })?,
+                    &self.uyvy_logical_sizes,
+                )?,
+                None,
+            )
+        };
+        Ok(Some((
+            snapshot,
+            PendingArtworkWrite {
+                directory,
+                generated,
+                previous_database,
+            },
+        )))
+    }
     /// Create a new empty database with sensible defaults.
     ///
     /// Mirrors `itdb_new()` in `itdb_itunesdb.c`: version `0x13`, random `id`
@@ -1337,6 +1752,7 @@ impl ItunesDb {
             mhsd5_playlists: Vec::new(),
             mountpoint: None,
             sysinfo: None,
+            uyvy_logical_sizes: std::collections::BTreeMap::new(),
             #[cfg(feature = "iphone")]
             iphone_sync_context: None,
             #[cfg(feature = "iphone")]
@@ -1403,7 +1819,8 @@ impl ItunesDb {
     /// for `iTunesCDB` first (compressed database), then `iTunesDB`.  The
     /// `mountpoint` field of the returned database is set to `mountpoint`.
     ///
-    /// Artwork parsing (`ipod_parse_artwork_db`) is out of scope.
+    /// ArtworkDB record IDs are associated by persistent track ID and sparse
+    /// artwork link when an ArtworkDB is present.
     pub fn parse_from_mountpoint(mountpoint: impl AsRef<Path>) -> Result<Self> {
         let mountpoint = mountpoint.as_ref();
         let db_path = get_itunesdb_path(mountpoint).ok_or_else(|| {
@@ -1415,10 +1832,40 @@ impl ItunesDb {
         let mut itdb = Self::parse_file(&db_path)?;
         itdb.mountpoint = Some(mountpoint.to_owned());
         itdb.sysinfo = crate::device::FlatSysInfo::read(mountpoint);
+        if let Some(path) = crate::paths::get_artworkdb_path(mountpoint) {
+            let artwork = crate::artworkdb::parse_photo_db(&std::fs::read(path)?)?;
+            itdb.associate_artwork_ids(&artwork.photos);
+        }
         if let Some(itunes_dir) = get_itunes_dir(mountpoint) {
             let _ = crate::playcounts::merge_playcounts_from_dir(&mut itdb.tracks, itunes_dir);
         }
         Ok(itdb)
+    }
+
+    /// Associate ArtworkDB IDs with tracks, using the sparse `mhii_link`
+    /// when present and the track's persistent ID otherwise.
+    pub fn associate_artwork_ids(&mut self, artwork: &[std::sync::Arc<crate::artwork::Artwork>]) {
+        use std::collections::{HashMap, HashSet};
+        let mut tracks_by_dbid = HashMap::new();
+        for (index, track) in self.tracks.iter().enumerate() {
+            tracks_by_dbid.insert(track.dbid, index);
+        }
+        let mut ids = HashSet::new();
+        for image in artwork {
+            ids.insert(image.id);
+            if let Some(&index) = tracks_by_dbid.get(&image.dbid) {
+                self.tracks[index].artwork_id = image.id;
+            }
+        }
+        for track in &mut self.tracks {
+            if track.mhii_link != 0 {
+                if ids.contains(&track.mhii_link) {
+                    track.artwork_id = track.mhii_link;
+                } else {
+                    track.remove_thumbnails();
+                }
+            }
+        }
     }
 
     /// Serialize this database to a valid little-endian iTunesDB binary.
@@ -1429,6 +1876,12 @@ impl ItunesDb {
     /// Checksums and zlib compression are NOT written here; callers that need
     /// hash58 can apply [`crate::hash::write_hash58`] to the returned bytes.
     pub fn serialize(&self) -> crate::Result<Vec<u8>> {
+        self.serialize_prepared().map(|(data, _)| data)
+    }
+
+    /// Serialize the database and return the SQL identifiers assigned during
+    /// this write. Companion records must use these same identifiers.
+    pub fn serialize_prepared(&self) -> crate::Result<(Vec<u8>, PreparedWriteIds)> {
         use std::collections::HashMap;
 
         // ----------------------------------------------------------------
@@ -1529,6 +1982,47 @@ impl ItunesDb {
         // How many unique albums and artists?
         let num_albums = next_album_id - 1;
         let num_artists = next_artist_id - 1;
+
+        let mut used: std::collections::HashSet<u64> = self.tracks.iter().map(|t| t.dbid).collect();
+        let mut generate_ids = |count: u32| -> Vec<u64> {
+            (0..count)
+                .map(|_| {
+                    let id = unique_id(&used);
+                    used.insert(id);
+                    id
+                })
+                .collect()
+        };
+        let album_sql = generate_ids(num_albums);
+        let artist_sql = generate_ids(num_artists);
+        let composer_sql = generate_ids(next_composer_id - 1);
+        let mut album_reps = vec![usize::MAX; num_albums as usize];
+        let mut artist_reps = vec![usize::MAX; num_artists as usize];
+        for (index, (&album, &artist)) in album_ids.iter().zip(&artist_ids).enumerate() {
+            let album_rep = &mut album_reps[album as usize - 1];
+            if *album_rep == usize::MAX {
+                *album_rep = index;
+            }
+            let artist_rep = &mut artist_reps[artist as usize - 1];
+            if *artist_rep == usize::MAX {
+                *artist_rep = index;
+            }
+        }
+        let prepared = PreparedWriteIds {
+            track_dbids: self.tracks.iter().map(|track| track.dbid).collect(),
+            album_sql_ids: album_ids
+                .iter()
+                .map(|id| album_sql[*id as usize - 1])
+                .collect(),
+            artist_sql_ids: artist_ids
+                .iter()
+                .map(|id| artist_sql[*id as usize - 1])
+                .collect(),
+            composer_sql_ids: composer_ids
+                .iter()
+                .map(|id| composer_sql[*id as usize - 1])
+                .collect(),
+        };
 
         // ----------------------------------------------------------------
         // Step 2: Determine mhsd count.
@@ -1814,26 +2308,50 @@ impl ItunesDb {
             w.put_zeros(24);
 
             // mhla
-            let mhla_start = w.pos();
             w.put_header(b"mhla");
             w.put_u32_le(92);
-            let mhla_total_pos = w.pos();
-            w.put_u32_le(0xFFFF_FFFF);
             w.put_u32_le(num_albums);
             w.put_zeros(80);
 
             for album_id in 1..=num_albums {
-                // mhia: 40 bytes
+                let track = &self.tracks[album_reps[album_id as usize - 1]];
+                let start = w.pos();
                 w.put_header(b"mhia");
-                w.put_u32_le(40);
-                w.put_u32_le(40); // total = hdr_size (no children)
-                w.put_u32_le(0); // unk8
+                w.put_u32_le(88);
+                w.put_u32_le(0);
+                w.put_u32_le(0);
                 w.put_u32_le(album_id);
-                w.put_zeros(24); // padding to 40
+                w.put_u64_le(album_sql[album_id as usize - 1]);
+                w.put_u32_le(2);
+                w.put_zeros(56);
+                let mut count = 0;
+                for (kind, value) in [
+                    (200, track.album.as_deref()),
+                    (
+                        201,
+                        track
+                            .album_artist
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .or(track.artist.as_deref()),
+                    ),
+                    (
+                        202,
+                        track
+                            .sort_album_artist
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .or(track.sort_artist.as_deref()),
+                    ),
+                ] {
+                    if let Some(value) = value.filter(|s| !s.is_empty()) {
+                        write_string_mhod(&mut w, kind, value);
+                        count += 1;
+                    }
+                }
+                w.fill_u32_le_at(start + 8, (w.pos() - start) as u32);
+                w.fill_u32_le_at(start + 12, count);
             }
-
-            let mhla_total = (w.pos() - mhla_start) as u32;
-            w.fill_u32_le_at(mhla_total_pos, mhla_total);
             let mhsd4_total = (w.pos() - mhsd4_start) as u32;
             w.fill_u32_le_at(mhsd4_total_pos, mhsd4_total);
         }
@@ -1849,26 +2367,28 @@ impl ItunesDb {
             w.put_zeros(24);
 
             // mhli
-            let mhli_start = w.pos();
             w.put_header(b"mhli");
             w.put_u32_le(92);
-            let mhli_total_pos = w.pos();
-            w.put_u32_le(0xFFFF_FFFF);
             w.put_u32_le(num_artists);
             w.put_zeros(80);
 
             for artist_id in 1..=num_artists {
-                // mhii: 40 bytes
+                let track = &self.tracks[artist_reps[artist_id as usize - 1]];
+                let start = w.pos();
                 w.put_header(b"mhii");
-                w.put_u32_le(40);
-                w.put_u32_le(40);
-                w.put_u32_le(0); // unk8
+                w.put_u32_le(80);
+                w.put_u32_le(0);
+                w.put_u32_le(0);
                 w.put_u32_le(artist_id);
-                w.put_zeros(24); // padding to 40
+                w.put_u64_le(artist_sql[artist_id as usize - 1]);
+                w.put_u32_le(2);
+                w.put_zeros(48);
+                if let Some(artist) = track.artist.as_deref().filter(|s| !s.is_empty()) {
+                    write_string_mhod(&mut w, 300, artist);
+                    w.fill_u32_le_at(start + 12, 1);
+                }
+                w.fill_u32_le_at(start + 8, (w.pos() - start) as u32);
             }
-
-            let mhli_total = (w.pos() - mhli_start) as u32;
-            w.fill_u32_le_at(mhli_total_pos, mhli_total);
             let mhsd8_total = (w.pos() - mhsd8_start) as u32;
             w.fill_u32_le_at(mhsd8_total_pos, mhsd8_total);
         }
@@ -1907,7 +2427,7 @@ impl ItunesDb {
         let total_size = w.pos() as u32;
         w.fill_u32_le_at(mhbd_total_pos, total_size);
 
-        Ok(w.buf)
+        Ok((w.buf, prepared))
     }
 
     /// Serialize this database and write it to `path`.
@@ -1917,21 +2437,51 @@ impl ItunesDb {
     /// temporary sibling file that is renamed into place on success.
     pub fn write_file(&self, path: &Path) -> crate::Result<()> {
         let data = self.serialize()?;
+        Self::write_serialized_file(path, &data)
+    }
+
+    /// Write a zlib-compressed iTunesCDB to `path`.
+    ///
+    /// This writes the binary format only. Devices that require a checksum or
+    /// companion SQLite databases need those steps performed separately.
+    pub fn write_compressed_file(&self, path: &Path) -> crate::Result<()> {
+        let data = crate::zlib::compress_itunescdb(&self.serialize()?)?;
+        Self::write_serialized_file(path, &data)
+    }
+
+    /// Serialize in the format selected by the device's capabilities.
+    /// The returned bytes do not include a device checksum.
+    pub fn serialize_for_device(
+        &self,
+        capabilities: &crate::device::DeviceCapabilities<'_>,
+    ) -> crate::Result<Vec<u8>> {
+        let data = self.serialize()?;
+        if capabilities.supports_compressed_itunesdb() {
+            crate::zlib::compress_itunescdb(&data)
+        } else {
+            Ok(data)
+        }
+    }
+
+    fn write_serialized_file(path: &Path, data: &[u8]) -> crate::Result<()> {
         // Write to a temp sibling then rename for atomic replace.
         let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, &data)?;
+        std::fs::write(&tmp, data)?;
         std::fs::rename(&tmp, path)?;
         Ok(())
     }
 
     /// Write this database to the mountpoint stored in `self.mountpoint`.
     ///
-    /// Mirrors `itdb_write()` from `itdb_itunesdb.c` — without artwork writing
-    /// or `libimobiledevice` sync signals (both are out of scope for rpodlib).
-    /// The database is always written as an uncompressed `iTunesDB`; callers
-    /// that need a compressed `iTunesCDB` must compress the output separately.
+    /// Based on `itdb_write()` from `itdb_itunesdb.c`, including pending artwork.
+    /// Shuffle devices also receive an iTunesSD companion database. Devices
+    /// requiring SQLite companion databases are staged, signed and installed
+    /// as a set. iPhone-family devices require the `iphone` feature.
     ///
     /// Requires `self.mountpoint` to be set; returns an error otherwise.
+    /// This shared-reference API leaves pending artwork in memory after a
+    /// successful write. Use [`Self::write_to_mountpoint_and_refresh`] or
+    /// reload the database before writing it again.
     /// After writing the database, calls [`Self::rename_post_write_files`] to
     /// retire `Play Counts`, `OTGPlaylistInfo`, `iTunesShuffle`, and
     /// `iTunesStats`, mirroring the C post-write cleanup.
@@ -1948,8 +2498,356 @@ impl ItunesDb {
                 ),
             ))
         })?;
-        self.write_file(&itunes_dir.join("iTunesDB"))?;
+        let flat = self
+            .sysinfo
+            .clone()
+            .or_else(|| crate::device::FlatSysInfo::read(mountpoint));
+        let info = crate::ipod_info::resolve_ipod_info(
+            flat.as_ref().and_then(|s| s.get("SerialNumber")),
+            flat.as_ref().and_then(|s| s.get("ModelNumStr")),
+        );
+        let extended_path = crate::paths::get_device_dir(mountpoint)
+            .and_then(|dir| crate::resolve_path(&dir, ["SysInfoExtended"]));
+        let extended = extended_path
+            .as_ref()
+            .map(crate::sysinfo::SysInfoProperties::from_file)
+            .transpose()?;
+        let caps = match extended.as_ref() {
+            Some(props) => crate::device::DeviceCapabilities::with_sysinfo(info.generation, props),
+            None => crate::device::DeviceCapabilities::new(info.generation),
+        };
+        if caps.supports_sqlite() {
+            if caps.is_iphone_family() {
+                #[cfg(feature = "iphone")]
+                return self.write_iphone_compressed_to_mountpoint(
+                    mountpoint,
+                    &itunes_dir,
+                    &caps,
+                    flat.as_ref(),
+                    extended.as_ref(),
+                );
+                #[cfg(not(feature = "iphone"))]
+                return Err(itunes_err(
+                    "iPhone compressed writes require the iphone feature",
+                ));
+            }
+            return self.write_compressed_to_mountpoint(
+                mountpoint,
+                &itunes_dir,
+                &caps,
+                flat.as_ref(),
+                extended.as_ref(),
+                None,
+            );
+        }
+        let pending = self.prepare_pending_artwork(mountpoint, &caps)?;
+        let database = pending.as_ref().map_or(self, |(db, _)| db);
+        let mut data = database.serialize_for_device(&caps)?;
+        match caps.checksum_type() {
+            crate::device::ChecksumType::None => {}
+            crate::device::ChecksumType::Hash58 => {
+                let uuid = flat
+                    .as_ref()
+                    .and_then(|s| s.get_uuid())
+                    .or_else(|| extended.as_ref().and_then(|s| s.firewire_id()))
+                    .ok_or_else(|| {
+                        itunes_err("device FirewireGuid is required for database signing")
+                    })?;
+                crate::hash::write_hash58(&mut data, uuid)?;
+            }
+            _ => {
+                return Err(itunes_err(
+                    "device checksum type is not supported by the mountpoint writer",
+                ))
+            }
+        }
+        let shuffle = if caps.is_shuffle() {
+            match caps.shadow_db_version() {
+                crate::device::ShadowDbVersion::V1 => Some(database.serialize_itunessd(true)?),
+                crate::device::ShadowDbVersion::V2 => Some(database.serialize_itunessd(false)?),
+                _ => return Err(itunes_err("unsupported Shuffle database version")),
+            }
+        } else {
+            None
+        };
+        if let Some((_, artwork)) = pending.as_ref() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+            let staging = loop {
+                let path = itunes_dir.join(format!(
+                    ".rpodlib-stage-{}-{}",
+                    std::process::id(),
+                    NEXT_STAGE.fetch_add(1, Ordering::Relaxed)
+                ));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => break path,
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => return Err(error.into()),
+                }
+            };
+            let result = (|| {
+                std::fs::write(staging.join("iTunesDB"), &data)?;
+                if let Some(bytes) = shuffle.as_ref() {
+                    std::fs::write(staging.join("iTunesSD"), bytes)?;
+                }
+                let artwork_stage = staging.join("artwork");
+                std::fs::create_dir(&artwork_stage)?;
+                artwork.generated.install_new(&artwork_stage)?;
+                let names: Vec<String> = artwork
+                    .generated
+                    .files
+                    .iter()
+                    .map(|file| file.filename.clone())
+                    .collect();
+                crate::sqlite::install_staged_uncompressed_with_artwork(
+                    &staging,
+                    &itunes_dir,
+                    shuffle.is_some(),
+                    crate::sqlite::ArtworkInstall {
+                        directory: &artwork.directory,
+                        filenames: &names,
+                        expected_database: artwork.previous_database.as_deref(),
+                    },
+                )?;
+                Self::rename_post_write_files(mountpoint)
+            })();
+            if !staging.join(".rpodlib-backup").exists() {
+                for name in ["iTunesDB", "iTunesSD"] {
+                    let _ = std::fs::remove_file(staging.join(name));
+                }
+                let artwork_stage = staging.join("artwork");
+                for file in &artwork.generated.files {
+                    if let Some(name) = file.filename.strip_prefix(':') {
+                        let _ = std::fs::remove_file(artwork_stage.join(name));
+                    }
+                }
+                let _ = std::fs::remove_file(artwork_stage.join("ArtworkDB"));
+                let _ = std::fs::remove_dir(&artwork_stage);
+                let _ = std::fs::remove_dir(&staging);
+            }
+            return result;
+        }
+        if let Some(shuffle) = shuffle {
+            Self::write_serialized_file(&itunes_dir.join("iTunesSD"), &shuffle)?;
+        }
+        Self::write_serialized_file(&itunes_dir.join("iTunesDB"), &data)?;
         Self::rename_post_write_files(mountpoint)
+    }
+
+    /// Write to the mountpoint and refresh successfully installed artwork IDs
+    /// in this in-memory database. If refresh fails after installation, the
+    /// error describes a post-write failure and pending artwork is retained.
+    pub fn write_to_mountpoint_and_refresh(&mut self) -> crate::Result<()> {
+        let pending: Vec<u64> = self
+            .tracks
+            .iter()
+            .filter(|track| track.pending_artwork.is_some())
+            .map(|track| track.dbid)
+            .collect();
+        let removed = self.tracks.iter().any(|track| track.has_artwork == 2);
+        let artwork_links = self
+            .tracks
+            .iter()
+            .any(|track| track.artwork_id != 0 || track.mhii_link != 0);
+        self.write_to_mountpoint()?;
+        if pending.is_empty() && !removed && !artwork_links {
+            return Ok(());
+        }
+        let mountpoint = self
+            .mountpoint
+            .as_deref()
+            .ok_or_else(|| itunes_err("missing mountpoint after write"))?;
+        let updated = Self::parse_from_mountpoint(mountpoint).map_err(|error| {
+            itunes_err(format!(
+                "database was written but artwork refresh failed: {error}"
+            ))
+        })?;
+        let ids: std::collections::HashMap<u64, (u32, u32)> = updated
+            .tracks
+            .iter()
+            .map(|track| (track.dbid, (track.artwork_id, track.mhii_link)))
+            .collect();
+        if pending
+            .iter()
+            .any(|dbid| ids.get(dbid).is_none_or(|(id, _)| *id == 0))
+        {
+            return Err(itunes_err(
+                "database was written but installed artwork could not be refreshed",
+            ));
+        }
+        for track in &mut self.tracks {
+            if track.pending_artwork.is_some() {
+                let (id, link) = ids[&track.dbid];
+                track.artwork_id = id;
+                track.mhii_link = link;
+                track.pending_artwork = None;
+            } else if let Some(&(id, link)) = ids.get(&track.dbid) {
+                if id != 0 {
+                    track.artwork_id = id;
+                    track.mhii_link = link;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write_compressed_to_mountpoint(
+        &self,
+        mountpoint: &Path,
+        itunes_dir: &Path,
+        caps: &crate::device::DeviceCapabilities<'_>,
+        flat: Option<&crate::device::FlatSysInfo>,
+        extended: Option<&crate::sysinfo::SysInfoProperties>,
+        supplied_commands: Option<Vec<String>>,
+    ) -> crate::Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+
+        let pending = self.prepare_pending_artwork(mountpoint, caps)?;
+        let database = pending.as_ref().map_or(self, |(db, _)| db);
+        if database
+            .tracks
+            .iter()
+            .any(|track| track.has_artwork == 1 && track.artwork_id == 0)
+        {
+            return Err(itunes_err(
+                "compressed write requires associated ArtworkDB IDs for tracks with artwork",
+            ));
+        }
+        let guid = flat
+            .and_then(|s| s.get_uuid())
+            .or_else(|| extended.and_then(|s| s.firewire_id()))
+            .ok_or_else(|| itunes_err("device FirewireGuid is required for database signing"))?;
+        let hash_info = crate::paths::get_device_dir(mountpoint)
+            .and_then(|dir| crate::resolve_path(&dir, ["HashInfo"]));
+        let commands = match supplied_commands {
+            Some(commands) => commands,
+            None => crate::sqlite::discover_postprocess_commands(mountpoint)?,
+        };
+        let commands: Vec<&str> = commands.iter().map(String::as_str).collect();
+        let locale = ["LC_ALL", "LC_COLLATE", "LANG"]
+            .into_iter()
+            .filter_map(|name| std::env::var(name).ok())
+            .find(|value| !value.is_empty())
+            .unwrap_or_else(|| "und".to_owned());
+        let collator = crate::sqlite::LibraryCollator::for_host(&locale)?;
+        let staging = loop {
+            let path = itunes_dir.join(format!(
+                ".rpodlib-stage-{}-{}",
+                std::process::id(),
+                NEXT_STAGE.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => break path,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        let result = (|| {
+            crate::sqlite::create_compressed_device_stage(
+                &staging,
+                database,
+                caps.checksum_type(),
+                guid,
+                hash_info.as_deref(),
+                &commands,
+                caps.is_iphone_family(),
+                |a, b| collator.compare(a, b),
+            )?;
+            if let Some((_, artwork)) = pending.as_ref() {
+                let artwork_stage = staging.join("artwork");
+                std::fs::create_dir(&artwork_stage)?;
+                artwork.generated.install_new(&artwork_stage)?;
+                let names: Vec<String> = artwork
+                    .generated
+                    .files
+                    .iter()
+                    .map(|file| file.filename.clone())
+                    .collect();
+                crate::sqlite::install_staged_device_write_with_artwork(
+                    &staging,
+                    itunes_dir,
+                    crate::sqlite::ArtworkInstall {
+                        directory: &artwork.directory,
+                        filenames: &names,
+                        expected_database: artwork.previous_database.as_deref(),
+                    },
+                )?;
+            } else {
+                crate::sqlite::install_staged_device_write(&staging, itunes_dir)?;
+            }
+            Self::rename_post_write_files(mountpoint)
+        })();
+        // A failed rollback leaves backups in staging for manual recovery.
+        if !staging.join(".rpodlib-backup").exists() {
+            for name in [
+                "Dynamic.itdb",
+                "Extras.itdb",
+                "Genius.itdb",
+                "Library.itdb",
+                "Locations.itdb",
+                "Locations.itdb.cbk",
+                "iTunesCDB",
+                "iTunesDB",
+            ] {
+                let _ = std::fs::remove_file(staging.join(name));
+            }
+            if let Some((_, artwork)) = pending.as_ref() {
+                let artwork_stage = staging.join("artwork");
+                for file in &artwork.generated.files {
+                    if let Some(name) = file.filename.strip_prefix(':') {
+                        let _ = std::fs::remove_file(artwork_stage.join(name));
+                    }
+                }
+                let _ = std::fs::remove_file(artwork_stage.join("ArtworkDB"));
+                let _ = std::fs::remove_dir(artwork_stage);
+            }
+            let _ = std::fs::remove_dir(&staging);
+        }
+        result
+    }
+
+    #[cfg(feature = "iphone")]
+    fn write_iphone_compressed_to_mountpoint(
+        &self,
+        mountpoint: &Path,
+        itunes_dir: &Path,
+        caps: &crate::device::DeviceCapabilities<'_>,
+        flat: Option<&crate::device::FlatSysInfo>,
+        extended: Option<&crate::sysinfo::SysInfoProperties>,
+    ) -> crate::Result<()> {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(itunes_err(
+                "synchronous iPhone writes cannot run inside a Tokio runtime",
+            ));
+        }
+        let guid = flat
+            .and_then(|s| s.get_uuid())
+            .or_else(|| extended.and_then(|s| s.firewire_id()))
+            .ok_or_else(|| itunes_err("device FirewireGuid is required for iPhone sync"))?;
+        let runtime = tokio::runtime::Runtime::new().map_err(crate::Error::from)?;
+        let sync = if self.iphone_sync_context.is_some() {
+            None
+        } else {
+            Some(runtime.block_on(crate::iphone::start_sync(guid))?)
+        };
+        let result = runtime
+            .block_on(crate::iphone::discover_postprocess_commands(guid))
+            .and_then(|commands| {
+                self.write_compressed_to_mountpoint(
+                    mountpoint,
+                    itunes_dir,
+                    caps,
+                    flat,
+                    extended,
+                    Some(commands),
+                )
+            });
+        let stop_result = match sync {
+            Some(sync) => runtime.block_on(crate::iphone::stop_sync(sync)),
+            None => Ok(()),
+        };
+        result.and(stop_result)
     }
 
     /// Rename and remove post-write ancillary files on a mounted iPod.
@@ -3024,9 +3922,7 @@ impl ItunesDb {
                 .sysinfo
                 .as_ref()
                 .and_then(|s| s.get_uuid())
-                .ok_or_else(|| {
-                    crate::Error::parse(crate::ErrorKind::Io, "no UUID in sysinfo")
-                })?
+                .ok_or_else(|| crate::Error::parse(crate::ErrorKind::Io, "no UUID in sysinfo"))?
                 .to_string();
             let rt = tokio::runtime::Runtime::new()
                 .map_err(|e| crate::Error::parse(crate::ErrorKind::Io, e.to_string()))?;
@@ -3500,6 +4396,8 @@ impl Track {
     pub fn remove_thumbnails(&mut self) {
         self.artwork_size = 0;
         self.artwork_count = 0;
+        self.artwork_id = 0;
+        self.pending_artwork = None;
         self.mhii_link = 0;
         self.has_artwork = 0x02; // 0x02 = "no artwork present"
     }
@@ -3512,12 +4410,15 @@ impl Track {
     /// via [`Self::remove_thumbnails`] and `false` is returned.
     ///
     /// Mirrors the track-metadata side of `itdb_track_set_thumbnails()` from
-    /// `itdb_track.c`.  Pixel decoding and ArtworkDB write are out of scope.
+    /// `itdb_track.c`. The source is retained for mountpoint writes.
     pub fn set_thumbnails_from_file(&mut self, filename: &str) -> bool {
         match std::fs::metadata(filename) {
             Ok(m) => {
                 self.artwork_size = m.len() as u32;
                 self.artwork_count = 1;
+                self.artwork_id = 0;
+                self.mhii_link = 0;
+                self.pending_artwork = Some(crate::artwork::Thumb::new_from_file(filename));
                 self.has_artwork = 0x01;
                 true
             }
@@ -3535,10 +4436,13 @@ impl Track {
     ///
     /// Mirrors the track-metadata side of
     /// `itdb_track_set_thumbnails_from_data()` from `itdb_track.c`.
-    /// Pixel decoding and ArtworkDB write are out of scope.
+    /// The source is retained for mountpoint writes.
     pub fn set_thumbnails_from_data(&mut self, data: &[u8]) -> bool {
         self.artwork_size = data.len() as u32;
         self.artwork_count = 1;
+        self.artwork_id = 0;
+        self.mhii_link = 0;
+        self.pending_artwork = Some(crate::artwork::Thumb::new_from_data(data));
         self.has_artwork = 0x01;
         true
     }
@@ -3794,6 +4698,14 @@ fn write_mhod_chapterdata(w: &mut Writer, cd: &ChapterData) {
     w.fill_u32_be_at(sean_total_pos, sean_total);
     let mhod_total = (end - mhod_start) as u32;
     w.fill_u32_le_at(total_pos, mhod_total);
+}
+
+/// Chapter blob stored in the SQLite Extras database, without the mhod header.
+pub(crate) fn sqlite_chapter_blob(chapters: &ChapterData) -> Vec<u8> {
+    let mut writer = Writer::new();
+    write_mhod_chapterdata(&mut writer, chapters);
+    writer.buf.drain(..24);
+    writer.buf
 }
 
 /// Write MHOD type 50: smart-playlist preferences.
@@ -4100,6 +5012,7 @@ fn parse_mhbd(r: &Reader<'_>) -> Result<ItunesDb> {
         mhsd5_playlists,
         mountpoint: None,
         sysinfo: None,
+        uyvy_logical_sizes: std::collections::BTreeMap::new(),
         #[cfg(feature = "iphone")]
         iphone_sync_context: None,
         #[cfg(feature = "iphone")]
@@ -4460,6 +5373,8 @@ fn parse_mhit(r: &Reader<'_>, seek: usize) -> Result<(Track, usize)> {
         artwork_count,
         unk126,
         artwork_size,
+        artwork_id: 0,
+        pending_artwork: None,
         sample_rate2,
         time_released,
         unk144,
@@ -5476,15 +6391,16 @@ mod tests {
         assert_eq!(t.artwork_size, 2048);
         assert_eq!(t.artwork_count, 1);
         assert_eq!(t.has_artwork, 0x01);
+        assert!(
+            matches!(&t.pending_artwork, Some(crate::artwork::Thumb::Memory { data, .. }) if data == &vec![0; 2048])
+        );
         assert!(t.has_thumbnails());
     }
 
     #[test]
     fn set_thumbnails_from_file_existing_file() {
-        let path = std::env::temp_dir().join(format!(
-            "rpodlib-thumb-test-{}.jpg",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("rpodlib-thumb-test-{}.jpg", std::process::id()));
         std::fs::write(&path, b"fakeimage").unwrap();
         let mut t = Track::default();
         let ok = t.set_thumbnails_from_file(path.to_str().unwrap());
@@ -6464,6 +7380,163 @@ mod tests {
     }
 
     #[test]
+    fn write_compressed_file_round_trips_and_sets_header() {
+        let dir = tempdir_fixture();
+        let path = dir.path().join("iTunesCDB");
+        let mut db = ItunesDb::new();
+        db.add_track(
+            Track {
+                title: Some("Compressed track".into()),
+                ..Track::default()
+            },
+            None,
+            false,
+        );
+        db.write_compressed_file(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[..4], b"mhbd");
+        assert_eq!(bytes[0xa8], 1);
+        assert_eq!(
+            u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize,
+            bytes.len()
+        );
+        let parsed = ItunesDb::parse_file(&path).unwrap();
+        assert_eq!(parsed.tracks[0].title.as_deref(), Some("Compressed track"));
+    }
+
+    #[test]
+    fn prepared_album_and_artist_ids_match_binary_records() {
+        let mut db = ItunesDb::new();
+        db.tracks = vec![
+            Track {
+                id: 1,
+                dbid: 10,
+                album: Some("Album".into()),
+                artist: Some("Artist".into()),
+                ..Track::default()
+            },
+            Track {
+                id: 2,
+                dbid: 11,
+                album: Some("Album".into()),
+                artist: Some("Artist".into()),
+                ..Track::default()
+            },
+        ];
+        let (bytes, ids) = db.serialize_prepared().unwrap();
+        assert_eq!(ids.album_sql_ids[0], ids.album_sql_ids[1]);
+        assert_eq!(ids.artist_sql_ids[0], ids.artist_sql_ids[1]);
+        assert_eq!(ids.composer_sql_ids[0], ids.composer_sql_ids[1]);
+        for (tag, header, id) in [
+            (b"mhia", 88u32, ids.album_sql_ids[0]),
+            (b"mhii", 80u32, ids.artist_sql_ids[0]),
+        ] {
+            let pos = bytes.windows(4).position(|bytes| bytes == tag).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()),
+                header
+            );
+            assert_eq!(
+                u64::from_le_bytes(bytes[pos + 20..pos + 28].try_into().unwrap()),
+                id
+            );
+            assert_ne!(
+                u32::from_le_bytes(bytes[pos + 12..pos + 16].try_into().unwrap()),
+                0
+            );
+        }
+        assert_eq!(ItunesDb::parse(&bytes).unwrap().tracks.len(), 2);
+    }
+
+    #[test]
+    fn artwork_ids_associate_by_dbid_then_sparse_link() {
+        use std::sync::Arc;
+        let mut db = ItunesDb::new();
+        db.tracks = vec![
+            Track {
+                dbid: 10,
+                mhii_link: 99,
+                has_artwork: 1,
+                ..Track::default()
+            },
+            Track {
+                dbid: 11,
+                mhii_link: 123,
+                has_artwork: 1,
+                ..Track::default()
+            },
+            Track {
+                dbid: 12,
+                ..Track::default()
+            },
+        ];
+        let images = vec![
+            Arc::new(crate::artwork::Artwork {
+                id: 33,
+                dbid: 10,
+                ..Default::default()
+            }),
+            Arc::new(crate::artwork::Artwork {
+                id: 99,
+                dbid: 12,
+                ..Default::default()
+            }),
+        ];
+        db.associate_artwork_ids(&images);
+        assert_eq!(db.tracks[0].artwork_id, 99);
+        assert_eq!(db.tracks[1].artwork_id, 0);
+        assert_eq!(db.tracks[1].has_artwork, 2);
+        assert_eq!(db.tracks[2].artwork_id, 99);
+    }
+
+    #[test]
+    fn mountpoint_parse_loads_artwork_ids() {
+        use std::sync::Arc;
+        let dir = tempdir_fixture();
+        let control = dir.path().join("iPod_Control");
+        let itunes = control.join("iTunes");
+        let artwork_dir = control.join("Artwork");
+        std::fs::create_dir_all(&itunes).unwrap();
+        std::fs::create_dir_all(&artwork_dir).unwrap();
+        let mut db = ItunesDb::new();
+        db.tracks.push(Track {
+            id: 1,
+            dbid: 42,
+            has_artwork: 1,
+            ..Track::default()
+        });
+        db.write_file(&itunes.join("iTunesDB")).unwrap();
+        let mut artdb = crate::photodb::PhotoDb::new();
+        artdb.photos.push(Arc::new(crate::artwork::Artwork {
+            id: 40,
+            ..Default::default()
+        }));
+        std::fs::write(
+            artwork_dir.join("ArtworkDB"),
+            crate::artworkdb::serialize_photo_db(&artdb).unwrap(),
+        )
+        .unwrap();
+        let parsed = ItunesDb::parse_from_mountpoint(dir.path()).unwrap();
+        assert_eq!(parsed.tracks[0].artwork_id, 40);
+    }
+
+    #[test]
+    fn sqlite_chapter_blob_contains_payload_without_mhod_header() {
+        let mut chapters = ChapterData::new();
+        chapters.add_chapter(500, "Intro");
+        let blob = sqlite_chapter_blob(&chapters);
+        assert_eq!(&blob[..12], &[0; 12]);
+        assert_eq!(&blob[16..20], b"sean");
+        assert_eq!(
+            u32::from_be_bytes(blob[12..16].try_into().unwrap()) as usize,
+            blob.len() - 12
+        );
+        assert!(blob
+            .windows(10)
+            .any(|bytes| bytes == [0, 73, 0, 110, 0, 116, 0, 114, 0, 111]));
+    }
+
+    #[test]
     fn rename_post_write_files_renames_play_counts() {
         let dir = tempdir_fixture();
         let itunes_dir = dir.path().join("iPod_Control").join("iTunes");
@@ -6606,6 +7679,155 @@ mod tests {
         let db = ItunesDb::default();
         // No mountpoint — must return an error.
         assert!(db.write_to_mountpoint().is_err());
+    }
+
+    #[test]
+    fn compressed_mountpoint_write_creates_signed_companions_and_runs_device_sql() {
+        let dir = tempdir_fixture();
+        let control = dir.path().join("iPod_Control");
+        let itunes = control.join("iTunes");
+        let device = control.join("Device");
+        std::fs::create_dir_all(&itunes).unwrap();
+        std::fs::create_dir_all(&device).unwrap();
+        std::fs::write(device.join("SysInfoExtended"), r#"<?xml version="1.0"?><plist version="1.0"><dict>
+            <key>SQLiteDB</key><true/><key>DBVersion</key><integer>5</integer>
+            <key>FireWireGUID</key><string>00112233445566778899aabbccddeeff00112233</string>
+            <key>com.apple.mobile.iTunes.SQLMusicLibraryPostProcessCommands</key><dict>
+            <key>SQLCommands</key><dict><key>marker</key><string>CREATE TABLE test_marker (value INTEGER);</string></dict>
+            <key>UserVersionCommandSets</key><dict><key>9</key><dict><key>Commands</key><array><string>marker</string></array></dict></dict>
+            </dict></dict></plist>"#).unwrap();
+        std::fs::write(itunes.join("Play Counts"), b"counts").unwrap();
+        let mut db = ItunesDb::new();
+        db.mountpoint = Some(dir.path().to_owned());
+        db.tracks.push(Track {
+            id: 1,
+            dbid: 42,
+            title: Some("Track".into()),
+            ipod_path: Some(":iPod_Control:Music:F00:Song.mp3".into()),
+            ..Track::default()
+        });
+        db.playlists.push(Playlist {
+            id: 7,
+            name: "Device".into(),
+            is_master: true,
+            is_podcast: false,
+            sort_order: 0,
+            timestamp: 0,
+            track_ids: vec![1],
+            is_spl: false,
+            spl_pref: None,
+            spl_rules: None,
+            mhsd5_type: None,
+        });
+        db.write_to_mountpoint().unwrap();
+        let cdb = std::fs::read(itunes.join("iTunesCDB")).unwrap();
+        assert_eq!(cdb[0xa8], 1);
+        assert_eq!(ItunesDb::parse(&cdb).unwrap().tracks.len(), 1);
+        assert_eq!(std::fs::metadata(itunes.join("iTunesDB")).unwrap().len(), 0);
+        let library_dir = itunes.join("iTunes Library.itlp");
+        assert!(library_dir.join("Locations.itdb.cbk").is_file());
+        let conn = rusqlite::Connection::open(library_dir.join("Library.itdb")).unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name='test_marker'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(itunes.join("Play Counts.bak").exists());
+        assert!(!std::fs::read_dir(&itunes).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".rpodlib-stage-")));
+    }
+
+    #[test]
+    fn compressed_write_rejects_unassigned_artwork_before_touching_device() {
+        let dir = tempdir_fixture();
+        let control = dir.path().join("iPod_Control");
+        let itunes = control.join("iTunes");
+        let device = control.join("Device");
+        std::fs::create_dir_all(&itunes).unwrap();
+        std::fs::create_dir_all(&device).unwrap();
+        std::fs::write(
+            device.join("SysInfoExtended"),
+            r#"<?xml version="1.0"?><plist version="1.0"><dict>
+            <key>SQLiteDB</key><true/><key>DBVersion</key><integer>5</integer>
+            <key>FireWireGUID</key><string>00112233445566778899aabbccddeeff00112233</string>
+            </dict></plist>"#,
+        )
+        .unwrap();
+        std::fs::write(itunes.join("iTunesCDB"), b"original").unwrap();
+        std::fs::write(itunes.join("Play Counts"), b"counts").unwrap();
+        let mut db = ItunesDb::new();
+        db.mountpoint = Some(dir.path().to_owned());
+        db.tracks.push(Track {
+            id: 1,
+            dbid: 42,
+            has_artwork: 1,
+            artwork_id: 0,
+            ..Track::default()
+        });
+        assert!(db.write_to_mountpoint().is_err());
+        assert_eq!(
+            std::fs::read(itunes.join("iTunesCDB")).unwrap(),
+            b"original"
+        );
+        assert!(itunes.join("Play Counts").exists());
+        assert!(!itunes.join("iTunes Library.itlp").exists());
+    }
+
+    #[test]
+    fn serialize_for_device_selects_compression() {
+        use crate::device::{DeviceCapabilities, IpodGeneration};
+        let db = ItunesDb::new();
+        let plain = db
+            .serialize_for_device(&DeviceCapabilities::new(IpodGeneration::Video1))
+            .unwrap();
+        let compressed = db
+            .serialize_for_device(&DeviceCapabilities::new(IpodGeneration::Touch1))
+            .unwrap();
+        assert_eq!(plain[0xa8], 0);
+        assert_eq!(compressed[0xa8], 1);
+        assert_eq!(ItunesDb::parse(&compressed).unwrap().id, db.id);
+    }
+
+    #[test]
+    fn mountpoint_writer_generates_shuffle_companion() {
+        let dir = tempdir_fixture();
+        let itunes = dir.path().join("iPod_Control").join("iTunes");
+        std::fs::create_dir_all(&itunes).unwrap();
+        let mut db = ItunesDb::new();
+        db.mountpoint = Some(dir.path().to_owned());
+        db.sysinfo = Some(crate::device::FlatSysInfo::from_bytes(
+            b"ModelNumStr: MA546\n",
+        ));
+        let expected = db.serialize_itunessd(true).unwrap();
+        db.write_to_mountpoint().unwrap();
+        assert_eq!(std::fs::read(itunes.join("iTunesSD")).unwrap(), expected);
+        assert!(itunes.join("iTunesDB").exists());
+    }
+
+    #[test]
+    fn sqlite_device_write_fails_without_modifying_existing_files() {
+        let dir = tempdir_fixture();
+        let control = dir.path().join("iPod_Control");
+        let itunes = control.join("iTunes");
+        let device = control.join("Device");
+        std::fs::create_dir_all(&itunes).unwrap();
+        std::fs::create_dir_all(&device).unwrap();
+        std::fs::write(device.join("SysInfoExtended"),
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>SQLiteDB</key><true/></dict></plist>").unwrap();
+        std::fs::write(itunes.join("iTunesDB"), b"original").unwrap();
+        std::fs::write(itunes.join("Play Counts"), b"counts").unwrap();
+        let mut db = ItunesDb::new();
+        db.mountpoint = Some(dir.path().to_owned());
+        assert!(db.write_to_mountpoint().is_err());
+        assert_eq!(std::fs::read(itunes.join("iTunesDB")).unwrap(), b"original");
+        assert!(itunes.join("Play Counts").exists());
+        assert!(!itunes.join("iTunesCDB").exists());
     }
 
     // -----------------------------------------------------------------------
@@ -6971,43 +8193,85 @@ mod tests {
         };
         let mut db = ItunesDb::new();
         db.tracks = vec![
-            Track { id: 1, artist: Some("Artist A".into()), transferred: true, ..Default::default() },
-            Track { id: 2, artist: Some("Artist B".into()), transferred: true, ..Default::default() },
-            Track { id: 3, artist: Some("Other".into()), transferred: true, ..Default::default() },
+            Track {
+                id: 1,
+                artist: Some("Artist A".into()),
+                transferred: true,
+                ..Default::default()
+            },
+            Track {
+                id: 2,
+                artist: Some("Artist B".into()),
+                transferred: true,
+                ..Default::default()
+            },
+            Track {
+                id: 3,
+                artist: Some("Other".into()),
+                transferred: true,
+                ..Default::default()
+            },
         ];
         db.playlists = vec![
             Playlist {
-                id: 10, name: "MPL".into(), is_master: true,
-                is_podcast: false, sort_order: 0, timestamp: 0,
-                track_ids: vec![1, 2, 3], is_spl: false,
-                spl_pref: None, spl_rules: None, mhsd5_type: None,
+                id: 10,
+                name: "MPL".into(),
+                is_master: true,
+                is_podcast: false,
+                sort_order: 0,
+                timestamp: 0,
+                track_ids: vec![1, 2, 3],
+                is_spl: false,
+                spl_pref: None,
+                spl_rules: None,
+                mhsd5_type: None,
             },
             Playlist {
-                id: 20, name: "Smart".into(), is_master: false,
-                is_podcast: false, sort_order: 0, timestamp: 0,
-                track_ids: vec![], is_spl: true,
+                id: 20,
+                name: "Smart".into(),
+                is_master: false,
+                is_podcast: false,
+                sort_order: 0,
+                timestamp: 0,
+                track_ids: vec![],
+                is_spl: true,
                 spl_pref: Some(SplPref {
-                    live_update: true, check_rules: true, check_limits: false,
-                    limit_type: LimitType::Songs, limit_sort: LimitSort::SongName,
-                    limit_value: 10, match_checked_only: false,
+                    live_update: true,
+                    check_rules: true,
+                    check_limits: false,
+                    limit_type: LimitType::Songs,
+                    limit_sort: LimitSort::SongName,
+                    limit_value: 10,
+                    match_checked_only: false,
                 }),
                 spl_rules: Some(SplRules {
-                    unk004: 0, match_operator: SplMatch::And,
+                    unk004: 0,
+                    match_operator: SplMatch::And,
                     rules: vec![artist_rule.clone()],
                 }),
                 mhsd5_type: None,
             },
             Playlist {
-                id: 30, name: "SmartNoLive".into(), is_master: false,
-                is_podcast: false, sort_order: 0, timestamp: 0,
-                track_ids: vec![], is_spl: true,
+                id: 30,
+                name: "SmartNoLive".into(),
+                is_master: false,
+                is_podcast: false,
+                sort_order: 0,
+                timestamp: 0,
+                track_ids: vec![],
+                is_spl: true,
                 spl_pref: Some(SplPref {
-                    live_update: false, check_rules: true, check_limits: false,
-                    limit_type: LimitType::Songs, limit_sort: LimitSort::SongName,
-                    limit_value: 10, match_checked_only: false,
+                    live_update: false,
+                    check_rules: true,
+                    check_limits: false,
+                    limit_type: LimitType::Songs,
+                    limit_sort: LimitSort::SongName,
+                    limit_value: 10,
+                    match_checked_only: false,
                 }),
                 spl_rules: Some(SplRules {
-                    unk004: 0, match_operator: SplMatch::And,
+                    unk004: 0,
+                    match_operator: SplMatch::And,
                     rules: vec![artist_rule],
                 }),
                 mhsd5_type: None,
@@ -7095,7 +8359,10 @@ mod tests {
         let td = TempDirGuard::new();
         init_ipod(td.path(), None, None).unwrap();
         let ctrl = td.path().join("iPod_Control");
-        assert!(ctrl.join("Artwork").is_dir(), "Artwork dir must exist for unknown model");
+        assert!(
+            ctrl.join("Artwork").is_dir(),
+            "Artwork dir must exist for unknown model"
+        );
         assert!(
             td.path().join("Photos").join("Thumbs").is_dir(),
             "Photos/Thumbs must exist for unknown model"
@@ -7137,7 +8404,10 @@ mod tests {
             .join("iPod_Control")
             .join("Device")
             .join("SysInfo");
-        assert!(sysinfo_path.exists(), "SysInfo must be written when model_number is set");
+        assert!(
+            sysinfo_path.exists(),
+            "SysInfo must be written when model_number is set"
+        );
         let contents = std::fs::read_to_string(&sysinfo_path).unwrap();
         assert!(
             contents.contains("ModelNumStr: MA450"),

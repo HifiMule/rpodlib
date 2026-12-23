@@ -28,18 +28,18 @@
 //! 4. Sending `AfcOpcode::FileClose` in `stop_sync`.
 
 use idevice::{
-    IdeviceError, IdeviceService,
     afc::{
-        AfcClient, MAGIC,
         errors::AfcError,
         file::OwnedFileDescriptor,
         opcode::{AfcFopenMode, AfcOpcode},
         packet::{AfcPacket, AfcPacketHeader},
+        AfcClient, MAGIC,
     },
     lockdown::LockdownClient,
     notification_proxy::NotificationProxyClient,
     provider::{IdeviceProvider, UsbmuxdProvider},
     usbmuxd::{UsbmuxdAddr, UsbmuxdConnection},
+    IdeviceError, IdeviceService,
 };
 
 // Notification strings from libgpod/itdb_iphone.c (mirrors NP_SYNC_* macros).
@@ -114,11 +114,7 @@ async fn post_notification(
 /// The `idevice` crate does not yet expose `file_lock` at the high-level API.
 /// The wire format is `[fd as u64 LE, op as u64 LE]` in the header payload,
 /// matching libimobiledevice's `afc_file_lock` implementation.
-async fn afc_file_lock_raw(
-    afc: &mut AfcClient,
-    fd: u64,
-    op: u64,
-) -> Result<(), IdeviceError> {
+async fn afc_file_lock_raw(afc: &mut AfcClient, fd: u64, op: u64) -> Result<(), IdeviceError> {
     let header_payload = [fd.to_le_bytes(), op.to_le_bytes()].concat();
     let header_len = header_payload.len() as u64 + AfcPacketHeader::LEN;
     let packet = AfcPacket {
@@ -251,6 +247,34 @@ pub async fn start_sync(uuid: &str) -> crate::Result<IphoneSyncContext> {
         lock_fd,
         provider,
     })
+}
+
+/// Retrieve the device-provided SQLite post-processing commands via lockdown.
+pub async fn discover_postprocess_commands(uuid: &str) -> crate::Result<Vec<String>> {
+    let mut muxd = UsbmuxdConnection::default().await.map_err(idevice_err)?;
+    let device = muxd.get_device(uuid).await.map_err(idevice_err)?;
+    let provider = device.to_provider(UsbmuxdAddr::default(), "rpodlib");
+    let mut lockdown = LockdownClient::connect(&provider)
+        .await
+        .map_err(idevice_err)?;
+    let value = lockdown
+        .get_value(
+            None,
+            Some("com.apple.mobile.iTunes.SQLMusicLibraryPostProcessCommands"),
+        )
+        .await
+        .map_err(idevice_err)?;
+    let mut xml = Vec::new();
+    value
+        .to_writer_xml(&mut xml)
+        .map_err(|e| crate::Error::parse(crate::ErrorKind::Plist, e.to_string()))?;
+    let xml = String::from_utf8(xml)
+        .map_err(|e| crate::Error::parse(crate::ErrorKind::Plist, e.to_string()))?;
+    let value = crate::plist::parse_xml(&xml)?;
+    Ok(crate::sqlite::select_postprocess_commands(&value)
+        .into_iter()
+        .map(str::to_owned)
+        .collect())
 }
 
 /// Release the iTunes sync lock, clean up temp files, and notify the device

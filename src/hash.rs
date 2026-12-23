@@ -560,7 +560,7 @@ fn wasm_ptr(value: std::result::Result<i32, wasmi::Error>, name: &str) -> Result
         .map_err(|_| hash_err(format!("hashAB wasm {name} returned negative pointer")))
 }
 
-fn sha1_digest(data: &[u8]) -> [u8; 20] {
+pub(crate) fn sha1_digest(data: &[u8]) -> [u8; 20] {
     let mut state = [
         0x6745_2301u32,
         0xefcd_ab89,

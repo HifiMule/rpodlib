@@ -54,6 +54,12 @@ typedef struct RpodlibIpodInfo RpodlibIpodInfo;
  */
 typedef struct RpodlibSysInfo RpodlibSysInfo;
 
+/** Owned flat SysInfo key/value store; free with rpodlib_flat_sysinfo_free. */
+typedef struct RpodlibFlatSysInfo RpodlibFlatSysInfo;
+
+/** Owned snapshot of retained PhotoDB or SysInfo recovery entries. */
+typedef struct RpodlibPhotoDbRecoveryEntries RpodlibPhotoDbRecoveryEntries;
+
 /**
  * Opaque handle for a parsed iTunesDB.
  *
@@ -832,18 +838,38 @@ void rpodlib_itunesdb_free(RpodlibItunesDb *db);
  * @return      1 on success, 0 on error (NULL db, NULL path, or I/O failure).
  */
 int rpodlib_itunesdb_write_file(const RpodlibItunesDb *db, const char *path);
+/* Writes compressed binary data only; signing and companion databases are separate. */
+int rpodlib_itunesdb_write_compressed_file(const RpodlibItunesDb *db, const char *path);
 
 /**
  * Write db to its stored mountpoint.
  *
- * Mirrors itdb_write() from itdb_itunesdb.c, without artwork or
- * libimobiledevice sync hooks.  The handle must have a mountpoint set.
+ * Writes a device-appropriate database and its supported companions.
+ * Pending artwork is generated and installed with the database. iPhone sync
+ * requires the optional iphone feature. The handle must have a mountpoint set.
+ * Use the refresh variant when the handle will be written again.
  *
  * @param db  Handle produced by rpodlib_itunesdb_parse_from_mountpoint,
  *            rpodlib_itunesdb_parse, or rpodlib_itunesdb_new.
  * @return    1 on success, 0 on error.
  */
 int rpodlib_itunesdb_write_to_mountpoint(const RpodlibItunesDb *db);
+
+/* Write and update the database handle with installed artwork IDs. */
+int rpodlib_itunesdb_write_to_mountpoint_and_refresh(RpodlibItunesDb *db);
+
+/**
+ * Configure logical UYVY dimensions for a device format with a known even
+ * physical canvas. Dimensions must round up to that canvas. Pass zero for
+ * both dimensions to clear the override. The setting is not serialized and
+ * must be reapplied after parsing a database. Returns 1 on valid input and 0
+ * on invalid input; the device format is checked during the write. Device
+ * compatibility must be established by the caller.
+ */
+int rpodlib_itunesdb_set_uyvy_logical_size(RpodlibItunesDb *db,
+                                           int32_t format_id,
+                                           uint32_t width,
+                                           uint32_t height);
 
 /**
  * Rename and remove post-write ancillary files under mountpoint.
@@ -1195,6 +1221,9 @@ void rpodlib_track_list_free(RpodlibTrackList *list);
 
 /** Return the iPod-internal track ID. */
 uint32_t rpodlib_track_id(const RpodlibTrack *track);
+
+/** Return the associated ArtworkDB ID, or zero when absent or NULL. */
+uint32_t rpodlib_track_artwork_id(const RpodlibTrack *track);
 
 /** Return the title, or NULL if absent.  Free with rpodlib_string_free. */
 char *rpodlib_track_title(const RpodlibTrack *track);
@@ -2072,13 +2101,14 @@ uint64_t rpodlib_artwork_dbid(const RpodlibArtwork *artwork);
 uint32_t rpodlib_artwork_artwork_size(const RpodlibArtwork *artwork);
 
 /**
- * Return the image creation date as a Unix timestamp (PhotoDB only).
- * Returns 0 on NULL.
+ * Return the stored PhotoDB creation date as a raw Mac-epoch value.
+ * For a pending photo this is provisional and may exceed the 32-bit device
+ * range until the destination write commits. Returns 0 on NULL.
  */
 int64_t rpodlib_artwork_creation_date(const RpodlibArtwork *artwork);
 
 /**
- * Return the image digitized date (EXIF, PhotoDB only) as a Unix timestamp.
+ * Return the stored PhotoDB digitized date (EXIF) as a raw Mac-epoch value.
  * Returns 0 on NULL.
  */
 int64_t rpodlib_artwork_digitized_date(const RpodlibArtwork *artwork);
@@ -2231,6 +2261,8 @@ int rpodlib_track_has_thumbnails(const RpodlibTrack *track);
 
 /**
  * Clear artwork thumbnail metadata on the track identified by track_id.
+ * A later mountpoint write updates the ArtworkDB and preserves references
+ * held by other tracks.
  * Returns 1 on success, 0 on NULL db or unknown track_id.
  *
  * Mirrors itdb_track_remove_thumbnails().
@@ -2244,8 +2276,7 @@ int rpodlib_itunesdb_track_remove_thumbnails(RpodlibItunesDb *db,
  * Returns 1 on success, 0 on NULL db, unknown track, NULL filename, or
  * missing file.
  *
- * Mirrors the track-metadata side of itdb_track_set_thumbnails().
- * Pixel decoding and ArtworkDB write are out of scope.
+ * Retains the source for a later mountpoint write.
  */
 int rpodlib_itunesdb_track_set_thumbnails_from_file(RpodlibItunesDb *db,
                                                      uint32_t track_id,
@@ -2256,8 +2287,7 @@ int rpodlib_itunesdb_track_set_thumbnails_from_file(RpodlibItunesDb *db,
  * Sets artwork_size = len, artwork_count = 1, has_artwork = 0x01.
  * Returns 1 on success, 0 on NULL db, unknown track, or NULL data.
  *
- * Mirrors the track-metadata side of itdb_track_set_thumbnails_from_data().
- * Pixel decoding and ArtworkDB write are out of scope.
+ * Retains a copy of the source for a later mountpoint write.
  */
 int rpodlib_itunesdb_track_set_thumbnails_from_data(RpodlibItunesDb *db,
                                                      uint32_t track_id,
@@ -2301,6 +2331,18 @@ RpodlibPhotoDb *rpodlib_photodb_new(void);
 RpodlibPhotoDb *rpodlib_photodb_create(const char *mountpoint);
 
 /**
+ * Attach a UTF-8 mountpoint to an existing PhotoDB, or clear it with NULL.
+ * Returns 1 on success, 0 for invalid input. No device files are read.
+ * Byte order, detached albums, and queued SysInfo are preserved; callers must
+ * ensure queued information belongs to the selected device and set byte order
+ * explicitly when needed. A non-UTF-8 path leaves the previous path unchanged.
+ * Pending photo source times are converted for the destination on commit.
+ */
+int rpodlib_photodb_set_mountpoint(RpodlibPhotoDb *db, const char *mountpoint);
+/** Return an owned UTF-8 mountpoint, or NULL if unset; free with rpodlib_string_free. */
+char *rpodlib_photodb_get_mountpoint(const RpodlibPhotoDb *db);
+
+/**
  * Free a PhotoDB handle.  NULL is a no-op.
  */
 void rpodlib_photodb_free(RpodlibPhotoDb *db);
@@ -2313,11 +2355,158 @@ void rpodlib_photodb_free(RpodlibPhotoDb *db);
  */
 RpodlibPhotoDb *rpodlib_parse_photo_db(const uint8_t *data, size_t len);
 
+/** Read the PhotoDB from a mountpoint; free the result with rpodlib_photodb_free. */
+RpodlibPhotoDb *rpodlib_photodb_parse_from_mountpoint(const char *mountpoint);
+
+/**
+ * Write a PhotoDB and its pending thumbnails, then update its IDs. File and
+ * memory thumbnails require GdkPixbuf runtime configuration and device photo
+ * formats. A queued SysInfo copy is installed after the database commits.
+ * Photo creation and digitized dates must fit the unsigned 32-bit device
+ * fields after pending creation dates are rebased to the destination.
+ * Borrowed photo and album pointers may become invalid even when this returns
+ * 0: the database may have committed before cleanup or SysInfo failed.
+ * Returns 1 on complete success, 0 otherwise; prevent concurrent synchronization.
+ * Retained PhotoDB or SysInfo staging entries block later writes until the
+ * caller inspects and resolves them; they are not removed automatically.
+ */
+int rpodlib_photodb_write_to_mountpoint(RpodlibPhotoDb *db);
+
+/* Status values for rpodlib_photodb_write_to_mountpoint_status. */
+#define RPODLIB_PHOTODB_WRITE_FAILED 0
+#define RPODLIB_PHOTODB_WRITE_COMPLETE 1
+#define RPODLIB_PHOTODB_WRITE_COMMITTED_CLEANUP_FAILED 2
+
+/**
+ * Write a PhotoDB with explicit commit/cleanup status. Without queued SysInfo,
+ * returns COMPLETE, COMMITTED_CLEANUP_FAILED, or FAILED. With queued SysInfo,
+ * it may also return COMMITTED_SYSINFO_FAILED or
+ * COMMITTED_CLEANUP_AND_SYSINFO_FAILED. FAILED can include an uncertain
+ * rollback. Borrowed pointers may become invalid for any result.
+ */
+int rpodlib_photodb_write_to_mountpoint_status(RpodlibPhotoDb *db);
+
+/** Create or read a flat device SysInfo store. Returned handles are owned. */
+RpodlibFlatSysInfo *rpodlib_flat_sysinfo_new(void);
+RpodlibFlatSysInfo *rpodlib_flat_sysinfo_read(const char *mountpoint);
+void rpodlib_flat_sysinfo_free(RpodlibFlatSysInfo *info);
+/** Set a value, or remove it by passing NULL. */
+void rpodlib_flat_sysinfo_set(RpodlibFlatSysInfo *info, const char *field, const char *value);
+/** Return an owned value, or NULL; free it with rpodlib_string_free. */
+char *rpodlib_flat_sysinfo_get(const RpodlibFlatSysInfo *info, const char *field);
+/** Write the flat store separately; returns 1 on success. */
+int rpodlib_flat_sysinfo_write(const RpodlibFlatSysInfo *info, const char *mountpoint);
+
+/* Additional results for rpodlib_photodb_write_with_sysinfo_status. */
+#define RPODLIB_PHOTODB_WRITE_COMMITTED_SYSINFO_FAILED 3
+#define RPODLIB_PHOTODB_WRITE_COMMITTED_CLEANUP_AND_SYSINFO_FAILED 4
+
+/* Kinds returned by rpodlib_photodb_recovery_entry_kind. */
+#define RPODLIB_PHOTODB_RECOVERY_INVALID 0
+#define RPODLIB_PHOTODB_RECOVERY_PHOTO_DATABASE 1
+#define RPODLIB_PHOTODB_RECOVERY_SYSINFO 2
+
+/* File types observed without following the entry; zero means invalid. */
+#define RPODLIB_PHOTODB_RECOVERY_TYPE_INVALID 0
+#define RPODLIB_PHOTODB_RECOVERY_TYPE_DIRECTORY 1
+#define RPODLIB_PHOTODB_RECOVERY_TYPE_FILE 2
+#define RPODLIB_PHOTODB_RECOVERY_TYPE_SYMLINK 3
+#define RPODLIB_PHOTODB_RECOVERY_TYPE_OTHER 4
+
+/**
+ * Take a read-only snapshot of retained staging entries. Returns NULL on
+ * error; a non-NULL empty snapshot has count zero. File types are observed
+ * without following links; entries are not opened or removed. These are
+ * snapshot observations and can become stale. Prevent concurrent sync.
+ * If the database is missing, an in-memory handle created for the mountpoint
+ * can be used to inspect retained entries without creating or writing files.
+ */
+RpodlibPhotoDbRecoveryEntries *rpodlib_photodb_recovery_entries(const RpodlibPhotoDb *db);
+size_t rpodlib_photodb_recovery_entries_count(const RpodlibPhotoDbRecoveryEntries *entries);
+int rpodlib_photodb_recovery_entry_kind(const RpodlibPhotoDbRecoveryEntries *entries, size_t index);
+int rpodlib_photodb_recovery_entry_file_type(const RpodlibPhotoDbRecoveryEntries *entries, size_t index);
+/** Return an owned UTF-8 path or NULL on error; free with rpodlib_string_free. */
+char *rpodlib_photodb_recovery_entry_path(const RpodlibPhotoDbRecoveryEntries *entries, size_t index);
+/* Result values for rpodlib_photodb_recovery_entry_read_note. */
+#define RPODLIB_PHOTODB_RECOVERY_NOTE_ERROR 0
+#define RPODLIB_PHOTODB_RECOVERY_NOTE_ABSENT 1
+#define RPODLIB_PHOTODB_RECOVERY_NOTE_READ 2
+#define RPODLIB_PHOTODB_RECOVERY_NOTE_MAX_BYTES (1024u * 1024u)
+/* Compare raw bytes, excluding the terminating NUL. The end marker's absence
+ * may mean an interrupted write or an older note. A truncation marker directly
+ * before the end marker means details were omitted. These are advisory; files
+ * may have changed since the note was written. */
+#define RPODLIB_PHOTODB_RECOVERY_NOTE_END_MARKER "[End of recovery note]\n"
+#define RPODLIB_PHOTODB_RECOVERY_NOTE_TRUNCATED_MARKER "\n[Recovery note truncated; inspect retained files for omitted details.]\n"
+/**
+ * Read recovery.txt from a current directory entry, limited to 1 MiB. Returns
+ * NOTE_READ with an owned byte buffer, NOTE_ABSENT when missing, or NOTE_ERROR.
+ * On NOTE_READ, free *out_data with rpodlib_photodb_bytes_free(*out_data,
+ * *out_len), including for an empty note. Outputs are reset on other results.
+ * Snapshot paths may be stale. The entry and note must still be a directory and
+ * regular file, respectively. A single case-equivalent note name is accepted;
+ * multiple case-equivalent names are an error. Prevent concurrent changes to
+ * the note, the entry, and its parents. On Unix and Windows the final note component is
+ * opened without following links.
+ */
+int rpodlib_photodb_recovery_entry_read_note(const RpodlibPhotoDbRecoveryEntries *entries,
+                                              size_t index, uint8_t **out_data, size_t *out_len);
+/* Classify only the raw ending; no note or file contents are validated.
+ * NO_END may mean an interrupted write or a legacy note. NULL with zero
+ * length is an empty note; NULL with nonzero length is invalid. */
+#define RPODLIB_PHOTODB_NOTE_ENDING_INVALID 0
+#define RPODLIB_PHOTODB_NOTE_ENDING_NO_END 1
+#define RPODLIB_PHOTODB_NOTE_ENDING_MARKED 2
+#define RPODLIB_PHOTODB_NOTE_ENDING_TRUNCATED 3
+int rpodlib_photodb_recovery_note_ending(const uint8_t *data, size_t len);
+void rpodlib_photodb_recovery_entries_free(RpodlibPhotoDbRecoveryEntries *entries);
+
+/**
+ * Queue a copy of changed SysInfo for the next ordinary PhotoDB write. Passing
+ * NULL clears the queue. Returns 1 for a valid PhotoDB handle, 0 otherwise.
+ * The input is not consumed. A database or SysInfo failure leaves it queued;
+ * success clears it even when thumbnail cleanup fails. An explicit
+ * write_with_sysinfo_status call does not alter this queue.
+ */
+int rpodlib_photodb_set_pending_sysinfo(RpodlibPhotoDb *db, const RpodlibFlatSysInfo *info);
+/** Returns 1 if a changed SysInfo copy is queued, otherwise 0. */
+int rpodlib_photodb_has_pending_sysinfo(const RpodlibPhotoDb *db);
+
+/**
+ * Write a PhotoDB using explicitly changed device information for format
+ * discovery, then install SysInfo after the PhotoDB commits. Results 1 through
+ * 4 indicate a committed PhotoDB; 2 indicates thumbnail cleanup failed, 3
+ * indicates SysInfo failed, and 4 indicates both failed. Result 0 means the
+ * PhotoDB write failed and can include an uncertain rollback. For results 3
+ * and 4, SysInfo itself may already be committed or its rollback uncertain.
+ * Passing info explicitly requests a write; the caller owns it and it is not
+ * consumed. Borrowed PhotoDB pointers may be invalidated.
+ */
+int rpodlib_photodb_write_with_sysinfo_status(RpodlibPhotoDb *db, const RpodlibFlatSysInfo *info);
+
+/**
+ * Return an owned copy of the last PhotoDB write error, or NULL after success,
+ * before any write, on NULL input, or on allocation failure. Free a non-NULL
+ * result with rpodlib_string_free. All PhotoDB mountpoint write entry points update this value.
+ */
+char *rpodlib_photodb_last_write_error(const RpodlibPhotoDb *db);
+
+/** Set PhotoDB byte order: 0 = little-endian, 1 = big-endian. */
+int rpodlib_photodb_set_byte_order(RpodlibPhotoDb *db, int order);
+
+/** Add a pending photo; returns its index or SIZE_MAX on failure. Decoding is deferred. */
+size_t rpodlib_photodb_add_photo_from_file(RpodlibPhotoDb *db, const char *filename,
+                                          int32_t position, uint32_t rotation);
+size_t rpodlib_photodb_add_photo_from_data(RpodlibPhotoDb *db, const uint8_t *data,
+                                          size_t len, int32_t position, uint32_t rotation);
+
 /**
  * Serialize a PhotoDB to a binary blob.
  * On success writes the byte count to *out_len and returns the buffer.
  * Free the buffer with rpodlib_photodb_bytes_free(ptr, *out_len).
  * Returns NULL on NULL input or serialization error.
+ * Pending thumbnail sources and their source-time bookkeeping are not included;
+ * retain the in-memory PhotoDB until the device write commits.
  * Mirrors itdb_photodb_write() (binary path only).
  */
 uint8_t *rpodlib_serialize_photo_db(const RpodlibPhotoDb *db, size_t *out_len);
@@ -2369,7 +2558,7 @@ size_t rpodlib_photodb_create_album(RpodlibPhotoDb *db, const char *name, int32_
 
 /**
  * Remove the album at album_idx.  When remove_pics is non-zero the photos
- * that are exclusively in this album are also removed from the master list.
+ * in this album are removed from the database and all other albums.
  * Returns 1 on success, 0 on error.
  * Mirrors itdb_photodb_photoalbum_remove().
  */
@@ -2445,10 +2634,40 @@ RpodlibOwnedPhotoAlbum *rpodlib_photodb_photoalbum_new(const char *name);
  */
 void rpodlib_photodb_photoalbum_free(RpodlibOwnedPhotoAlbum *album);
 
+/** Return the number of members in an owned album, or 0 for NULL. */
+size_t rpodlib_photodb_owned_album_member_count(const RpodlibOwnedPhotoAlbum *album);
+
+/**
+ * Return 1 if the member can be reattached to db. Returns 0 for a removed
+ * member, a foreign database, NULL input, or an out-of-range index.
+ */
+int rpodlib_photodb_owned_album_member_is_live(const RpodlibPhotoDb *db,
+                                                const RpodlibOwnedPhotoAlbum *album,
+                                                size_t index);
+
+/**
+ * Remove all owned-album members that cannot be reattached to db. Returns the
+ * number removed, or SIZE_MAX for NULL input or a different origin handle.
+ * On failure the album is unchanged. The DB is not modified; retained members
+ * keep their order.
+ */
+size_t rpodlib_photodb_owned_album_prune_stale(const RpodlibPhotoDb *db,
+                                               RpodlibOwnedPhotoAlbum *album);
+
+/**
+ * Remove one member by index from an owned album. Returns 1 on success, or 0
+ * for NULL or an out-of-range index. The photo itself is not removed from a DB.
+ */
+int rpodlib_photodb_owned_album_remove_member(RpodlibOwnedPhotoAlbum *album, size_t index);
+
 /**
  * Add album to db at position pos (0-based).  Pass pos = -1 to append.
- * Ownership of album is transferred; do not use or free it afterwards.
- * Returns the resulting album index on success, SIZE_MAX on NULL input.
+ * On success ownership transfers; do not use or free album afterwards.
+ * On failure the caller retains ownership and must free or retry it.
+ * Albums detached from this handle can be reattached after writes while their
+ * photos remain in the database. A removed photo is not rebound by ID.
+ * Returns the album index on success, or SIZE_MAX for NULL input or an album
+ * containing a photo that does not belong to this database.
  *
  * Mirrors itdb_photodb_photoalbum_add().
  */

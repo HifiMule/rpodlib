@@ -14,17 +14,23 @@ pub mod chapterdata;
 pub mod device;
 #[allow(unsafe_code)]
 pub mod ffi;
+#[allow(unsafe_code)]
+mod gdk_pixbuf;
+#[allow(unsafe_code)]
+mod glib_collation;
 pub mod hash;
 pub mod image;
-pub mod ipod_info;
-pub mod itunesdb;
 #[cfg(feature = "iphone")]
 #[allow(unsafe_code)]
 pub mod iphone;
+pub mod ipod_info;
+pub mod itunesdb;
 pub mod paths;
 pub mod photodb;
+mod photodb_be;
 pub mod playcounts;
 pub mod plist;
+pub mod sqlite;
 pub mod sysinfo;
 pub mod tzinfo;
 
@@ -33,7 +39,10 @@ mod error;
 mod zlib;
 
 pub use artwork::{Artwork, IpodThumbItem, Thumb};
-pub use artworkdb::{parse_photo_db, serialize_photo_db};
+pub use artworkdb::{
+    generate_artwork, generate_artwork_with_limit, merge_existing_artwork, parse_photo_db,
+    serialize_artwork_db, serialize_photo_db, GeneratedArtwork, GeneratedIthmb, MergedArtwork,
+};
 pub use chapterdata::{Chapter, ChapterData};
 pub use device::{ChecksumType, DeviceCapabilities, FlatSysInfo, IpodGeneration, ShadowDbVersion};
 pub use error::{Error, ErrorKind, Result};
@@ -51,10 +60,9 @@ pub use ipod_info::{
     resolve_ipod_info, IpodInfo, IpodModel, INVALID_IPOD_INFO, UNKNOWN_IPOD_INFO,
 };
 pub use itunesdb::{
-    cp_file, init_ipod, time_get_mac_time, time_host_to_mac, time_mac_to_host, ItunesDb,
-    LimitSort, LimitType, Playlist, SortOrder, SplAction, SplActionType, SplField, SplFieldType,
-    SplMatch, SplPref, SplRule, SplRuleValue, SplRules, Track, MEDIA_TYPE_AUDIOBOOK,
-    MEDIA_TYPE_PODCAST,
+    cp_file, init_ipod, time_get_mac_time, time_host_to_mac, time_mac_to_host, ItunesDb, LimitSort,
+    LimitType, Playlist, SortOrder, SplAction, SplActionType, SplField, SplFieldType, SplMatch,
+    SplPref, SplRule, SplRuleValue, SplRules, Track, MEDIA_TYPE_AUDIOBOOK, MEDIA_TYPE_PODCAST,
 };
 pub use paths::{
     filename_fs_to_ipod, filename_ipod_to_fs, get_artwork_dir, get_artworkdb_path, get_control_dir,
@@ -62,10 +70,16 @@ pub use paths::{
     get_music_dir, get_path, get_photodb_path, get_photos_dir, get_photos_thumb_dir,
     musicdirs_number_by_mountpoint, resolve_path,
 };
-pub use photodb::{PhotoAlbum, PhotoDb};
+pub use photodb::{
+    PhotoAlbum, PhotoDb, PhotoDbDeviceWriteStatus, PhotoDbRecoveryEntry, PhotoDbRecoveryFileType,
+    PhotoDbRecoveryKind, PhotoDbRecoveryNoteEnding, PhotoDbSysInfoQueue, PhotoDbWriteStatus,
+    PHOTO_DB_RECOVERY_NOTE_END_MARKER, PHOTO_DB_RECOVERY_NOTE_MAX_BYTES,
+    PHOTO_DB_RECOVERY_NOTE_TRUNCATED_MARKER,
+};
 pub use playcounts::{
     merge_playcounts, merge_playcounts_by_dbid, merge_playcounts_from_dir, PlayCount,
     PlayCountsSource,
 };
 pub use sysinfo::{ArtworkFormat, SysInfoProperties, ThumbFormat};
 pub use tzinfo::read_prefs_timezone;
+pub use zlib::compress_itunescdb;

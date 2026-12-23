@@ -1,14 +1,12 @@
 //! ArtworkDB / PhotoDB binary parse + serialize.
 //!
 //! Ports the file-format layer from `db-artwork-parser.c` and
-//! `db-artwork-writer.c`.  The iTunesDB artwork-association path
-//! (`mhfd_associate_itunesdb_artwork`, `ipod_write_artwork_db`) and all
-//! pixel / `.ithmb` processing are out of scope.
+//! `db-artwork-writer.c`. Device installation and pixel processing are
+//! provided by the PhotoDB and image modules.
 //!
 //! # Byte-order
-//! The format is assumed to be little-endian throughout (all real iPod
-//! Classic / Photo / Nano devices).  Big-endian mobile-phone support is
-//! explicitly out of scope.
+//! PhotoDB records support both little-endian and reversed-tag big-endian
+//! encodings. ArtworkDB serialization currently writes little-endian.
 //!
 //! # Timestamps
 //! The raw 32-bit Mac-epoch values in `mhii` records are stored directly in
@@ -21,6 +19,7 @@ use std::sync::Arc;
 
 use crate::artwork::{Artwork, IpodThumbItem, Thumb};
 use crate::error::ErrorKind;
+use crate::image::ByteOrder;
 use crate::photodb::{PhotoAlbum, PhotoDb};
 use crate::{Error, Result};
 
@@ -38,48 +37,54 @@ fn u8_at(data: &[u8], off: usize) -> Result<u8> {
         .ok_or_else(|| adb_err("record truncated"))
 }
 
-fn u16_le(data: &[u8], off: usize) -> Result<u16> {
-    data.get(off..off + 2)
+fn read_u16(data: &[u8], off: usize, order: ByteOrder) -> Result<u16> {
+    let bytes: [u8; 2] = data
+        .get(off..off + 2)
         .and_then(|b| b.try_into().ok())
-        .map(u16::from_le_bytes)
-        .ok_or_else(|| adb_err("record truncated"))
+        .ok_or_else(|| adb_err("record truncated"))?;
+    Ok(match order {
+        ByteOrder::Little => u16::from_le_bytes(bytes),
+        ByteOrder::Big => u16::from_be_bytes(bytes),
+    })
 }
-
-fn i16_le(data: &[u8], off: usize) -> Result<i16> {
-    u16_le(data, off).map(|v| v as i16)
+fn read_i16(data: &[u8], off: usize, order: ByteOrder) -> Result<i16> {
+    Ok(read_u16(data, off, order)? as i16)
 }
-
-fn u32_le(data: &[u8], off: usize) -> Result<u32> {
-    data.get(off..off + 4)
+fn read_u32(data: &[u8], off: usize, order: ByteOrder) -> Result<u32> {
+    let bytes: [u8; 4] = data
+        .get(off..off + 4)
         .and_then(|b| b.try_into().ok())
-        .map(u32::from_le_bytes)
-        .ok_or_else(|| adb_err("record truncated"))
+        .ok_or_else(|| adb_err("record truncated"))?;
+    Ok(match order {
+        ByteOrder::Little => u32::from_le_bytes(bytes),
+        ByteOrder::Big => u32::from_be_bytes(bytes),
+    })
 }
-
-fn i32_le(data: &[u8], off: usize) -> Result<i32> {
-    u32_le(data, off).map(|v| v as i32)
+fn read_i32(data: &[u8], off: usize, order: ByteOrder) -> Result<i32> {
+    Ok(read_u32(data, off, order)? as i32)
 }
-
-fn u64_le(data: &[u8], off: usize) -> Result<u64> {
-    data.get(off..off + 8)
+fn read_u64(data: &[u8], off: usize, order: ByteOrder) -> Result<u64> {
+    let bytes: [u8; 8] = data
+        .get(off..off + 8)
         .and_then(|b| b.try_into().ok())
-        .map(u64::from_le_bytes)
-        .ok_or_else(|| adb_err("record truncated"))
+        .ok_or_else(|| adb_err("record truncated"))?;
+    Ok(match order {
+        ByteOrder::Little => u64::from_le_bytes(bytes),
+        ByteOrder::Big => u64::from_be_bytes(bytes),
+    })
 }
-
-fn i64_le(data: &[u8], off: usize) -> Result<i64> {
-    u64_le(data, off).map(|v| v as i64)
+fn read_i64(data: &[u8], off: usize, order: ByteOrder) -> Result<i64> {
+    Ok(read_u64(data, off, order)? as i64)
 }
-
-fn check_magic(data: &[u8], magic: &[u8; 4]) -> Result<()> {
-    if data.get(..4) == Some(magic.as_ref()) {
+fn check_magic_order(data: &[u8], magic: &[u8; 4], order: ByteOrder) -> Result<()> {
+    let expected = match order {
+        ByteOrder::Little => *magic,
+        ByteOrder::Big => [magic[3], magic[2], magic[1], magic[0]],
+    };
+    if data.get(..4) == Some(expected.as_ref()) {
         Ok(())
     } else {
-        Err(adb_err(format!(
-            "expected magic {:?}, got {:?}",
-            std::str::from_utf8(magic).unwrap_or("????"),
-            std::str::from_utf8(data.get(..4).unwrap_or(b"????")).unwrap_or("????")
-        )))
+        Err(adb_err("unexpected PhotoDB record tag"))
     }
 }
 
@@ -128,14 +133,14 @@ struct ParseState {
 ///
 /// Returns `(mhod_type, string)` on success, or `None` when the record is too
 /// short to contain string data.  Mirrors `parse_mhod_string()`.
-fn parse_mhod_string(data: &[u8]) -> Result<Option<(u16, String)>> {
-    check_magic(data, b"mhod")?;
-    let total_len = u32_le(data, 8)? as usize;
+fn parse_mhod_string(data: &[u8], order: ByteOrder) -> Result<Option<(u16, String)>> {
+    check_magic_order(data, b"mhod", order)?;
+    let total_len = read_u32(data, 8, order)? as usize;
     if total_len < 36 {
         return Ok(None);
     }
-    let mhod_type = u16_le(data, 12)?;
-    let string_len = u32_le(data, 24)? as usize;
+    let mhod_type = read_u16(data, 12, order)?;
+    let string_len = read_u32(data, 24, order)? as usize;
     let encoding = u8_at(data, 28)?;
 
     if data.len() < 36 + string_len {
@@ -150,7 +155,10 @@ fn parse_mhod_string(data: &[u8]) -> Result<Option<(u16, String)>> {
             }
             let units: Vec<u16> = raw
                 .chunks_exact(2)
-                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .map(|b| match order {
+                    ByteOrder::Little => u16::from_le_bytes([b[0], b[1]]),
+                    ByteOrder::Big => u16::from_be_bytes([b[0], b[1]]),
+                })
                 .collect();
             String::from_utf16_lossy(&units).to_owned()
         }
@@ -162,25 +170,25 @@ fn parse_mhod_string(data: &[u8]) -> Result<Option<(u16, String)>> {
 /// Parse one mhni record and append the resulting `IpodThumbItem` to `thumb`.
 ///
 /// Mirrors `parse_photo_mhni()`.
-fn parse_photo_mhni(data: &[u8], thumb: &mut Thumb) -> Result<()> {
-    check_magic(data, b"mhni")?;
-    let header_len = u32_le(data, 4)? as usize;
-    let total_len = u32_le(data, 8)? as usize;
-    let num_children = i32_le(data, 12)?;
-    let format_id = i32_le(data, 16)?;
-    let offset = u32_le(data, 20)?;
-    let size = u32_le(data, 24)?;
-    let vertical_padding = i16_le(data, 28)?;
-    let horizontal_padding = i16_le(data, 30)?;
-    let height = i16_le(data, 32)?;
-    let width = i16_le(data, 34)?;
+fn parse_photo_mhni(data: &[u8], thumb: &mut Thumb, order: ByteOrder) -> Result<()> {
+    check_magic_order(data, b"mhni", order)?;
+    let header_len = read_u32(data, 4, order)? as usize;
+    let total_len = read_u32(data, 8, order)? as usize;
+    let num_children = read_i32(data, 12, order)?;
+    let format_id = read_i32(data, 16, order)?;
+    let offset = read_u32(data, 20, order)?;
+    let size = read_u32(data, 24, order)?;
+    let vertical_padding = read_i16(data, 28, order)?;
+    let horizontal_padding = read_i16(data, 30, order)?;
+    let height = read_i16(data, 32, order)?;
+    let width = read_i16(data, 34, order)?;
 
     // Parse the type-3 mhod child (filename), if present.
     let mut filename = String::new();
     if num_children > 0 && total_len > header_len {
         let child = data.get(header_len..total_len).unwrap_or_default();
-        if child.len() >= 12 && child.get(..4) == Some(b"mhod") {
-            if let Ok(Some((3, fname))) = parse_mhod_string(child) {
+        if child.len() >= 12 && check_magic_order(child, b"mhod", order).is_ok() {
+            if let Ok(Some((3, fname))) = parse_mhod_string(child, order) {
                 filename = fname;
             }
         }
@@ -203,54 +211,54 @@ fn parse_photo_mhni(data: &[u8], thumb: &mut Thumb) -> Result<()> {
 ///
 /// Only type-2 (MHOD_ARTWORK_TYPE_THUMBNAIL) containers are handled; other
 /// types are skipped.  Mirrors `parse_photo_mhod()`.
-fn parse_photo_mhod(data: &[u8], thumb: &mut Thumb) -> Result<()> {
-    check_magic(data, b"mhod")?;
-    let header_len = u32_le(data, 4)? as usize;
-    let total_len = u32_le(data, 8)? as usize;
-    let mhod_type = i16_le(data, 12)?;
+fn parse_photo_mhod(data: &[u8], thumb: &mut Thumb, order: ByteOrder) -> Result<()> {
+    check_magic_order(data, b"mhod", order)?;
+    let header_len = read_u32(data, 4, order)? as usize;
+    let total_len = read_u32(data, 8, order)? as usize;
+    let mhod_type = read_i16(data, 12, order)?;
 
     if mhod_type == 2 {
         // MHOD_ARTWORK_TYPE_THUMBNAIL — contains one mhni child
         let child = data.get(header_len..total_len).unwrap_or_default();
         if !child.is_empty() {
-            parse_photo_mhni(child, thumb)?;
+            parse_photo_mhni(child, thumb, order)?;
         }
     }
     Ok(())
 }
 
 /// Parse one mhif record and record its format.  Mirrors `parse_mhif()`.
-fn parse_mhif(data: &[u8], state: &mut ParseState) -> Result<()> {
-    check_magic(data, b"mhif")?;
-    let format_id = i32_le(data, 16)?;
-    let image_size = u32_le(data, 20)?;
+fn parse_mhif(data: &[u8], state: &mut ParseState, order: ByteOrder) -> Result<()> {
+    check_magic_order(data, b"mhif", order)?;
+    let format_id = read_i32(data, 16, order)?;
+    let image_size = read_u32(data, 20, order)?;
     state.file_formats.push((format_id, image_size));
     Ok(())
 }
 
 /// Parse one mhia record and return its image_id.  Mirrors `parse_mhia()`.
-fn parse_mhia(data: &[u8]) -> Result<u32> {
-    check_magic(data, b"mhia")?;
-    u32_le(data, 16)
+fn parse_mhia(data: &[u8], order: ByteOrder) -> Result<u32> {
+    check_magic_order(data, b"mhia", order)?;
+    read_u32(data, 16, order)
 }
 
 /// Parse one mhii record (a photo entry).  Mirrors `parse_mhii()` for the
 /// `DB_TYPE_PHOTO` path.
-fn parse_mhii(data: &[u8], state: &mut ParseState) -> Result<()> {
-    check_magic(data, b"mhii")?;
-    let header_len = u32_le(data, 4)? as usize;
-    let total_len = u32_le(data, 8)? as usize;
-    let num_children = i32_le(data, 12)?;
-    let image_id = u32_le(data, 16)?;
+fn parse_mhii(data: &[u8], state: &mut ParseState, order: ByteOrder) -> Result<()> {
+    check_magic_order(data, b"mhii", order)?;
+    let header_len = read_u32(data, 4, order)? as usize;
+    let total_len = read_u32(data, 8, order)? as usize;
+    let num_children = read_i32(data, 12, order)?;
+    let image_id = read_u32(data, 16, order)?;
     // MhiiHeader is __packed__ in C; song_id at offset 20 may be unaligned.
     // u64_le reads byte-by-byte via slice indexing — no alignment assumption.
-    let song_id = u64_le(data, 20)?;
-    let unk028 = i32_le(data, 28)?;
-    let rating = u32_le(data, 32)?;
-    let unk036 = i32_le(data, 36)?;
-    let orig_date = u32_le(data, 40)?;
-    let digitized_date = u32_le(data, 44)?;
-    let artwork_size = u32_le(data, 48)?;
+    let song_id = read_u64(data, 20, order)?;
+    let unk028 = read_i32(data, 28, order)?;
+    let rating = read_u32(data, 32, order)?;
+    let unk036 = read_i32(data, 36, order)?;
+    let orig_date = read_u32(data, 40, order)?;
+    let digitized_date = read_u32(data, 44, order)?;
+    let artwork_size = read_u32(data, 48, order)?;
 
     let mut artwork = Artwork::new();
     artwork.id = image_id;
@@ -270,12 +278,12 @@ fn parse_mhii(data: &[u8], state: &mut ParseState) -> Result<()> {
             Some(s) if s.len() >= 12 => s,
             _ => break,
         };
-        let child_total = u32_le(child, 8)? as usize;
+        let child_total = read_u32(child, 8, order)? as usize;
         if child_total == 0 || cur + child_total > total_len {
             break;
         }
         if let Some(thumb) = artwork.thumbnail.as_mut() {
-            parse_photo_mhod(&child[..child_total], thumb)?;
+            parse_photo_mhod(&child[..child_total], thumb, order)?;
         }
         cur += child_total;
         remaining -= 1;
@@ -286,27 +294,27 @@ fn parse_mhii(data: &[u8], state: &mut ParseState) -> Result<()> {
 }
 
 /// Parse one mhba record (a photo album).  Mirrors `parse_mhba()`.
-fn parse_mhba(data: &[u8], state: &mut ParseState) -> Result<()> {
-    check_magic(data, b"mhba")?;
-    let header_len = u32_le(data, 4)? as usize;
-    let total_len = u32_le(data, 8)? as usize;
-    let num_mhods = i32_le(data, 12)?;
-    let num_mhias = i32_le(data, 16)?;
-    let album_id = i32_le(data, 20)?;
-    let unk024 = i32_le(data, 24)?;
-    let unk028 = i16_le(data, 28)?;
+fn parse_mhba(data: &[u8], state: &mut ParseState, order: ByteOrder) -> Result<()> {
+    check_magic_order(data, b"mhba", order)?;
+    let header_len = read_u32(data, 4, order)? as usize;
+    let total_len = read_u32(data, 8, order)? as usize;
+    let num_mhods = read_i32(data, 12, order)?;
+    let num_mhias = read_i32(data, 16, order)?;
+    let album_id = read_i32(data, 20, order)?;
+    let unk024 = read_i32(data, 24, order)?;
+    let unk028 = read_i16(data, 28, order)?;
     let album_type = u8_at(data, 30)?;
     let playmusic = u8_at(data, 31)? != 0;
     let repeat = u8_at(data, 32)? != 0;
     let random = u8_at(data, 33)? != 0;
     let show_titles = u8_at(data, 34)? != 0;
     let transition_direction = u8_at(data, 35)?;
-    let slide_duration = i32_le(data, 36)?;
-    let transition_duration = i32_le(data, 40)?;
-    let unk044 = i32_le(data, 44)?;
-    let unk048 = i32_le(data, 48)?;
-    let song_id = i64_le(data, 52)?;
-    let prev_album_id = i32_le(data, 60)?;
+    let slide_duration = read_i32(data, 36, order)?;
+    let transition_duration = read_i32(data, 40, order)?;
+    let unk044 = read_i32(data, 44, order)?;
+    let unk048 = read_i32(data, 48, order)?;
+    let song_id = read_i64(data, 52, order)?;
+    let prev_album_id = read_i32(data, 60, order)?;
 
     let mut name = String::new();
 
@@ -318,11 +326,11 @@ fn parse_mhba(data: &[u8], state: &mut ParseState) -> Result<()> {
             Some(s) if s.len() >= 12 => s,
             _ => break,
         };
-        let child_total = u32_le(child, 8)? as usize;
+        let child_total = read_u32(child, 8, order)? as usize;
         if child_total == 0 || cur + child_total > total_len {
             break;
         }
-        if let Ok(Some((1, n))) = parse_mhod_string(&child[..child_total]) {
+        if let Ok(Some((1, n))) = parse_mhod_string(&child[..child_total], order) {
             name = n;
         }
         cur += child_total;
@@ -337,11 +345,11 @@ fn parse_mhba(data: &[u8], state: &mut ParseState) -> Result<()> {
             Some(s) if s.len() >= 20 => s,
             _ => break,
         };
-        let child_total = u32_le(child, 8)? as usize;
+        let child_total = read_u32(child, 8, order)? as usize;
         if child_total == 0 || cur + child_total > total_len {
             break;
         }
-        if let Ok(id) = parse_mhia(&child[..child_total]) {
+        if let Ok(id) = parse_mhia(&child[..child_total], order) {
             member_ids.push(id);
         }
         cur += child_total;
@@ -376,12 +384,17 @@ fn parse_mhba(data: &[u8], state: &mut ParseState) -> Result<()> {
 /// `data` is the full slice of the list record; `total_extent` is how many
 /// bytes of `data` are available (equals the parent mhsd's allocated child
 /// region). These records have no `total_len` field of their own.
-fn parse_mhl<F>(data: &[u8], total_extent: usize, mut parse_child: F) -> Result<()>
+fn parse_mhl<F>(
+    data: &[u8],
+    total_extent: usize,
+    order: ByteOrder,
+    mut parse_child: F,
+) -> Result<()>
 where
     F: FnMut(&[u8]) -> Result<()>,
 {
-    let header_len = u32_le(data, 4)? as usize;
-    let num_children = i32_le(data, 8)?;
+    let header_len = read_u32(data, 4, order)? as usize;
+    let num_children = read_i32(data, 8, order)?;
     let mut cur = header_len;
     let mut remaining = num_children;
     while remaining > 0 && cur < total_extent {
@@ -389,7 +402,7 @@ where
             Some(s) if s.len() >= 12 => s,
             _ => break,
         };
-        let child_total = u32_le(child, 8)? as usize;
+        let child_total = read_u32(child, 8, order)? as usize;
         if child_total == 0 || cur + child_total > total_extent {
             break;
         }
@@ -401,11 +414,11 @@ where
 }
 
 /// Parse one mhsd section.  Mirrors `parse_mhsd()`.
-fn parse_mhsd(data: &[u8], state: &mut ParseState) -> Result<()> {
-    check_magic(data, b"mhsd")?;
-    let header_len = u32_le(data, 4)? as usize;
-    let total_len = u32_le(data, 8)? as usize;
-    let index = i16_le(data, 12)?;
+fn parse_mhsd(data: &[u8], state: &mut ParseState, order: ByteOrder) -> Result<()> {
+    check_magic_order(data, b"mhsd", order)?;
+    let header_len = read_u32(data, 4, order)? as usize;
+    let total_len = read_u32(data, 8, order)? as usize;
+    let index = read_i16(data, 12, order)?;
 
     if total_len > data.len() {
         return Err(adb_err("mhsd total_len exceeds buffer"));
@@ -417,16 +430,16 @@ fn parse_mhsd(data: &[u8], state: &mut ParseState) -> Result<()> {
 
     match index {
         1 => {
-            check_magic(child, b"mhli")?;
-            parse_mhl(child, child.len(), |c| parse_mhii(c, state))?;
+            check_magic_order(child, b"mhli", order)?;
+            parse_mhl(child, child.len(), order, |c| parse_mhii(c, state, order))?;
         }
         2 => {
-            check_magic(child, b"mhla")?;
-            parse_mhl(child, child.len(), |c| parse_mhba(c, state))?;
+            check_magic_order(child, b"mhla", order)?;
+            parse_mhl(child, child.len(), order, |c| parse_mhba(c, state, order))?;
         }
         3 => {
-            check_magic(child, b"mhlf")?;
-            parse_mhl(child, child.len(), |c| parse_mhif(c, state))?;
+            check_magic_order(child, b"mhlf", order)?;
+            parse_mhl(child, child.len(), order, |c| parse_mhif(c, state, order))?;
         }
         _ => {} // unknown section index — skip
     }
@@ -442,10 +455,15 @@ fn parse_mhsd(data: &[u8], state: &mut ParseState) -> Result<()> {
 /// The returned `PhotoDb::mountpoint` is always `None`; callers that loaded
 /// the data from a path should set it afterwards.
 pub fn parse_photo_db(data: &[u8]) -> Result<PhotoDb> {
-    check_magic(data, b"mhfd")?;
-    let header_len = u32_le(data, 4)? as usize;
-    let total_len = u32_le(data, 8)? as usize;
-    let num_children = i32_le(data, 20)?;
+    let order = match data.get(..4) {
+        Some(b"mhfd") => ByteOrder::Little,
+        Some(b"dfhm") => ByteOrder::Big,
+        _ => return Err(adb_err("missing PhotoDB magic")),
+    };
+    check_magic_order(data, b"mhfd", order)?;
+    let header_len = read_u32(data, 4, order)? as usize;
+    let total_len = read_u32(data, 8, order)? as usize;
+    let num_children = read_i32(data, 20, order)?;
 
     if total_len > data.len() {
         return Err(adb_err("mhfd total_len exceeds buffer"));
@@ -464,11 +482,11 @@ pub fn parse_photo_db(data: &[u8]) -> Result<PhotoDb> {
             Some(s) if s.len() >= 12 => s,
             _ => break,
         };
-        let child_total = u32_le(child, 8)? as usize;
+        let child_total = read_u32(child, 8, order)? as usize;
         if child_total == 0 || cur + child_total > total_len {
             break;
         }
-        parse_mhsd(&child[..child_total], &mut state)?;
+        parse_mhsd(&child[..child_total], &mut state, order)?;
         cur += child_total;
         remaining -= 1;
     }
@@ -494,6 +512,7 @@ pub fn parse_photo_db(data: &[u8]) -> Result<PhotoDb> {
 
     Ok(PhotoDb {
         mountpoint: None,
+        byte_order: order,
         photos: state.photos,
         photo_albums,
         file_formats: state.file_formats,
@@ -587,7 +606,7 @@ fn write_mhod_container(item: &IpodThumbItem) -> Vec<u8> {
 
 /// Write one mhii record.  For PhotoDB `song_id = artwork.id + 2`, matching
 /// the `DB_TYPE_PHOTO` branch of `write_mhii()`.
-fn write_mhii(photo: &Artwork) -> Vec<u8> {
+fn write_mhii(photo: &Artwork, song_id: u64) -> Vec<u8> {
     let items = photo
         .thumbnail
         .as_ref()
@@ -604,7 +623,7 @@ fn write_mhii(photo: &Artwork) -> Vec<u8> {
     put_u32_le(&mut out, 16, photo.id);
     // mhii is __packed__ in C; song_id at offset 20 may be unaligned.
     // Write bytes directly to avoid any alignment assumption.
-    out[20..28].copy_from_slice(&(photo.id as u64 + 2).to_le_bytes());
+    out[20..28].copy_from_slice(&song_id.to_le_bytes());
     put_i32_le(&mut out, 28, photo.unk028);
     put_u32_le(&mut out, 32, photo.rating);
     put_i32_le(&mut out, 36, photo.unk036);
@@ -617,7 +636,10 @@ fn write_mhii(photo: &Artwork) -> Vec<u8> {
 
 /// Write the mhli (image-list) section.  Mirrors `write_mhli()`.
 fn write_mhli(photos: &[Arc<Artwork>]) -> Vec<u8> {
-    let body: Vec<u8> = photos.iter().flat_map(|p| write_mhii(p)).collect();
+    let body: Vec<u8> = photos
+        .iter()
+        .flat_map(|p| write_mhii(p, p.id as u64 + 2))
+        .collect();
     let mut out = vec![0u8; 0x5c];
     out[0..4].copy_from_slice(b"mhli");
     put_u32_le(&mut out, 4, 0x5c);
@@ -725,9 +747,12 @@ fn write_mhsd(index: u16, body: Vec<u8>) -> Vec<u8> {
 /// Serialize a `PhotoDb` into the binary PhotoDB format.
 ///
 /// IDs (`Artwork::id`, `PhotoAlbum::album_id`) must be set before calling;
-/// this function writes them as-is.  Mirrors `ipod_write_photo_db()` without
-/// the `.ithmb` writing step (pixel data is out of scope).
+/// this function writes them as-is. Thumbnail generation and installation
+/// are handled by the mountpoint writer.
 pub fn serialize_photo_db(db: &PhotoDb) -> Result<Vec<u8>> {
+    if db.byte_order == ByteOrder::Big {
+        return Ok(crate::photodb_be::serialize(db));
+    }
     let mhsd1 = write_mhsd(1, write_mhli(&db.photos));
     let mhsd2 = write_mhsd(2, write_mhla(&db.photo_albums));
     let mhsd3 = write_mhsd(3, write_mhlf(&db.file_formats));
@@ -753,6 +778,543 @@ pub fn serialize_photo_db(db: &PhotoDb) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Serialize on-device cover-art records as an ArtworkDB.
+///
+/// Each nonzero `dbid` identifies the associated track. Thumbnails must
+/// already have been converted to `Thumb::Ipod` items and assigned nonzero
+/// artwork IDs. Records with `dbid == 0` are shared sparse-artwork references
+/// and are not emitted, matching libgpod's artwork writer. The caller must
+/// stage and install the referenced `.ithmb` files separately. Dates are raw
+/// on-disk Mac-epoch values, as in [`parse_photo_db`].
+pub fn serialize_artwork_db(
+    artwork: &[Artwork],
+    formats: &[crate::sysinfo::ArtworkFormat],
+) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    let mut count = 0i32;
+    let mut highest_id = 0u32;
+    for image in artwork {
+        highest_id = highest_id.max(image.id);
+        if image.dbid == 0 {
+            continue;
+        }
+        if image.id == 0 || !matches!(&image.thumbnail, Some(Thumb::Ipod { .. })) {
+            return Err(adb_err(
+                "ArtworkDB requires assigned IDs and on-iPod thumbnails",
+            ));
+        }
+        body.extend(write_mhii(image, image.dbid));
+        count = count
+            .checked_add(1)
+            .ok_or_else(|| adb_err("too many ArtworkDB records"))?;
+    }
+    let mut mhli = vec![0u8; 0x5c];
+    mhli[0..4].copy_from_slice(b"mhli");
+    put_u32_le(&mut mhli, 4, 0x5c);
+    put_i32_le(&mut mhli, 8, count);
+    mhli.extend(body);
+    let sizes: Vec<(i32, u32)> = formats
+        .iter()
+        .map(|format| {
+            let size = u32::try_from(format.width)
+                .ok()
+                .and_then(|w| {
+                    u32::try_from(format.height)
+                        .ok()
+                        .and_then(|h| w.checked_mul(h))
+                })
+                .and_then(|n| n.checked_mul(2))
+                .ok_or_else(|| adb_err("invalid artwork format dimensions"))?;
+            Ok((format.format_id, size))
+        })
+        .collect::<Result<_>>()?;
+    let sections = [
+        write_mhsd(1, mhli),
+        write_mhsd(2, write_mhla(&[])),
+        write_mhsd(3, write_mhlf(&sizes)),
+    ];
+    let total = sections
+        .iter()
+        .try_fold(0x84usize, |n, section| n.checked_add(section.len()))
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| adb_err("ArtworkDB size overflow"))?;
+    let mut output = vec![0u8; 0x84];
+    output[..4].copy_from_slice(b"mhfd");
+    put_u32_le(&mut output, 4, 0x84);
+    put_u32_le(&mut output, 8, total);
+    put_i32_le(&mut output, 16, 2);
+    put_i32_le(&mut output, 20, 3);
+    put_u32_le(&mut output, 28, highest_id);
+    output[48] = 2;
+    for section in sections {
+        output.extend(section);
+    }
+    Ok(output)
+}
+
+/// A generated thumbnail file and its iPod-style filename.
+pub struct GeneratedIthmb {
+    pub filename: String,
+    pub bytes: Vec<u8>,
+}
+
+/// In-memory ArtworkDB and `.ithmb` files ready for staging.
+pub struct GeneratedArtwork {
+    pub database: Vec<u8>,
+    pub files: Vec<GeneratedIthmb>,
+    pub records: Vec<Artwork>,
+}
+
+/// A proposed ArtworkDB update based on an existing snapshot.
+pub struct MergedArtwork {
+    pub generated: GeneratedArtwork,
+    original_database: Vec<u8>,
+}
+
+fn validate_generated_filenames(files: &[GeneratedIthmb]) -> Result<()> {
+    use std::collections::HashSet;
+    let mut names = HashSet::new();
+    for file in files {
+        let name = file
+            .filename
+            .strip_prefix(":F")
+            .and_then(|v| v.strip_suffix(".ithmb"))
+            .ok_or_else(|| adb_err("invalid artwork thumbnail filename"))?;
+        let (format, index) = name
+            .split_once('_')
+            .ok_or_else(|| adb_err("invalid artwork thumbnail filename"))?;
+        if format.is_empty()
+            || index.is_empty()
+            || !format.bytes().all(|b| b.is_ascii_digit())
+            || !index.bytes().all(|b| b.is_ascii_digit())
+            || !names.insert(file.filename.to_ascii_lowercase())
+        {
+            return Err(adb_err("invalid or duplicate artwork thumbnail filename"));
+        }
+    }
+    Ok(())
+}
+
+impl MergedArtwork {
+    pub(crate) fn original_database(&self) -> &[u8] {
+        &self.original_database
+    }
+    /// Install an append-only update if the ArtworkDB still matches the
+    /// snapshot used to create it. Existing thumbnail files are never replaced.
+    /// Callers must prevent concurrent device sync. Ordinary failures are
+    /// rolled back; a crash may leave a backup directory for recovery.
+    pub fn install(&self, artwork_dir: &std::path::Path) -> Result<()> {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        validate_generated_filenames(&self.generated.files)?;
+        let target = crate::paths::get_path(artwork_dir, "ArtworkDB")
+            .ok_or_else(|| adb_err("existing ArtworkDB not found"))?;
+        if !std::fs::symlink_metadata(&target)?.file_type().is_file()
+            || std::fs::read(&target)? != self.original_database
+        {
+            return Err(adb_err("ArtworkDB changed since the merge was prepared"));
+        }
+        let stage = loop {
+            let path = artwork_dir.join(format!(
+                ".rpodlib-artwork-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => break path,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        let new_db = stage.join("ArtworkDB.new");
+        let backup = stage.join("ArtworkDB.previous");
+        let mut created = Vec::new();
+        let mut backed_up = false;
+        let result: Result<()> = (|| {
+            let mut output = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&new_db)?;
+            output.write_all(&self.generated.database)?;
+            output.sync_all()?;
+            drop(output);
+            for file in &self.generated.files {
+                let name = &file.filename[1..];
+                if crate::paths::get_path(artwork_dir, name).is_some() {
+                    return Err(adb_err(format!("thumbnail {name} already exists")));
+                }
+                let path = artwork_dir.join(name);
+                let mut output = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)?;
+                created.push(path);
+                output.write_all(&file.bytes)?;
+                output.sync_all()?;
+            }
+            if std::fs::read(&target)? != self.original_database {
+                return Err(adb_err("ArtworkDB changed during installation"));
+            }
+            std::fs::rename(&target, &backup)?;
+            backed_up = true;
+            std::fs::rename(&new_db, &target)?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            if backed_up {
+                let restore = match std::fs::symlink_metadata(&target) {
+                    Ok(_) => Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "ArtworkDB path was replaced concurrently",
+                    )),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        std::fs::rename(&backup, &target)
+                    }
+                    Err(error) => Err(error),
+                };
+                if let Err(restore) = restore {
+                    return Err(adb_err(format!("installation failed: {error}; rollback failed: {restore}; backup retained in {}", stage.display())));
+                }
+            }
+            for path in created {
+                let _ = std::fs::remove_file(path);
+            }
+            let _ = std::fs::remove_file(&new_db);
+            let _ = std::fs::remove_dir(&stage);
+            return Err(error);
+        }
+        std::fs::remove_file(&backup).map_err(|error| {
+            adb_err(format!(
+                "ArtworkDB installed but backup cleanup failed at {}: {error}",
+                backup.display()
+            ))
+        })?;
+        std::fs::remove_dir(&stage)?;
+        Ok(())
+    }
+}
+
+/// Prepare new artwork alongside an existing ArtworkDB without modifying its
+/// thumbnail files. Existing records must be losslessly representable by the
+/// current serializer; duplicate track or artwork IDs are rejected. New
+/// files use names not already present in `artwork_dir`.
+pub fn merge_existing_artwork(
+    artwork_dir: &std::path::Path,
+    additions: &[Artwork],
+    formats: &[crate::sysinfo::ArtworkFormat],
+    processor: &crate::image::GdkThumbnailProcessor,
+    max_file_size: usize,
+) -> Result<MergedArtwork> {
+    merge_existing_artwork_replacing(
+        artwork_dir,
+        additions,
+        formats,
+        Some(processor),
+        max_file_size,
+        &[],
+        &[],
+        &[],
+        &[],
+        &std::collections::BTreeMap::new(),
+    )
+}
+
+pub(crate) fn merge_existing_artwork_replacing(
+    artwork_dir: &std::path::Path,
+    additions: &[Artwork],
+    formats: &[crate::sysinfo::ArtworkFormat],
+    processor: Option<&crate::image::GdkThumbnailProcessor>,
+    max_file_size: usize,
+    replacements: &[u64],
+    reassigned_owners: &[(u32, u64)],
+    removed_ids: &[u32],
+    copied_records: &[Artwork],
+    logical_uyvy_sizes: &std::collections::BTreeMap<i32, (u32, u32)>,
+) -> Result<MergedArtwork> {
+    use std::collections::HashSet;
+    let path = crate::paths::get_path(artwork_dir, "ArtworkDB")
+        .ok_or_else(|| adb_err("existing ArtworkDB not found"))?;
+    if !std::fs::symlink_metadata(&path)?.file_type().is_file() {
+        return Err(adb_err("existing ArtworkDB must be a regular file"));
+    }
+    let original_database = std::fs::read(path)?;
+    let parsed = parse_photo_db(&original_database)?;
+    let mut existing: Vec<Artwork> = parsed
+        .photos
+        .iter()
+        .map(|image| image.as_ref().clone())
+        .collect();
+    if serialize_artwork_db(&existing, formats)? != original_database {
+        return Err(adb_err(
+            "existing ArtworkDB contains data that cannot be preserved losslessly",
+        ));
+    }
+    let existing_ids: HashSet<_> = existing.iter().map(|image| image.id).collect();
+    let existing_dbids: HashSet<_> = existing
+        .iter()
+        .filter(|image| image.dbid != 0)
+        .map(|image| image.dbid)
+        .collect();
+    if additions.iter().any(|image| {
+        image.dbid != 0
+            && (existing_ids.contains(&image.id)
+                || (existing_dbids.contains(&image.dbid) && !replacements.contains(&image.dbid)))
+    }) {
+        return Err(adb_err(
+            "new artwork conflicts with an existing artwork or track ID",
+        ));
+    }
+    let mut reserved = HashSet::new();
+    for entry in std::fs::read_dir(artwork_dir)? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str() {
+            reserved.insert(name.to_ascii_lowercase());
+        }
+    }
+    let mut generated = if additions.is_empty() {
+        GeneratedArtwork {
+            database: Vec::new(),
+            files: Vec::new(),
+            records: Vec::new(),
+        }
+    } else {
+        generate_artwork_reserved(
+            additions,
+            formats,
+            processor.ok_or_else(|| adb_err("thumbnail processor is required for new artwork"))?,
+            max_file_size,
+            reserved,
+            logical_uyvy_sizes,
+        )?
+    };
+    existing.retain_mut(|image| {
+        if removed_ids.contains(&image.id) {
+            return false;
+        }
+        if let Some((_, owner)) = reassigned_owners.iter().find(|(id, _)| *id == image.id) {
+            image.dbid = *owner;
+            true
+        } else {
+            !replacements.contains(&image.dbid)
+        }
+    });
+    existing.extend_from_slice(copied_records);
+    existing.append(&mut generated.records);
+    generated.database = serialize_artwork_db(&existing, formats)?;
+    generated.records = existing;
+    Ok(MergedArtwork {
+        generated,
+        original_database,
+    })
+}
+
+impl GeneratedArtwork {
+    /// Install into a new artwork database directory without replacing any
+    /// existing files. The ArtworkDB is written last. On ordinary I/O errors,
+    /// files created by this call are removed; a process interruption can leave
+    /// unused `.ithmb` files. Updating an existing ArtworkDB requires a
+    /// separate merge and is deliberately rejected by this operation.
+    pub fn install_new(&self, artwork_dir: &std::path::Path) -> Result<()> {
+        use std::io::Write;
+        validate_generated_filenames(&self.files)?;
+        if crate::paths::get_path(artwork_dir, "ArtworkDB").is_some() {
+            return Err(adb_err("refusing to replace an existing ArtworkDB"));
+        }
+        let mut created = Vec::new();
+        let result = (|| {
+            for file in &self.files {
+                let path = artwork_dir.join(&file.filename[1..]);
+                let mut output = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)?;
+                created.push(path);
+                output.write_all(&file.bytes)?;
+                output.flush()?;
+            }
+            let path = artwork_dir.join("ArtworkDB");
+            let mut output = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)?;
+            created.push(path);
+            output.write_all(&self.database)?;
+            output.flush()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            for path in created {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        result
+    }
+}
+
+/// Generate ArtworkDB and RGB thumbnail files from pending file/memory images.
+///
+/// Callers must assign nonzero artwork IDs and track DBIDs first. A record with
+/// `dbid == 0` is a sparse shared reference and is not written again. Existing
+/// on-device thumbnails cannot be mixed into this new-file generator. Each
+/// format is split after a file reaches libgpod's 256,000,000-byte limit;
+/// installation is separate.
+pub fn generate_artwork(
+    artwork: &[Artwork],
+    formats: &[crate::sysinfo::ArtworkFormat],
+    processor: &crate::image::GdkThumbnailProcessor,
+) -> Result<GeneratedArtwork> {
+    generate_artwork_with_limit(artwork, formats, processor, 256_000_000)
+}
+
+/// Generate artwork with a configurable thumbnail file split threshold.
+/// Splitting occurs before the next image when the current file has reached
+/// the threshold, matching libgpod; the final image may exceed the threshold.
+pub fn generate_artwork_with_limit(
+    artwork: &[Artwork],
+    formats: &[crate::sysinfo::ArtworkFormat],
+    processor: &crate::image::GdkThumbnailProcessor,
+    max_file_size: usize,
+) -> Result<GeneratedArtwork> {
+    generate_artwork_reserved(
+        artwork,
+        formats,
+        processor,
+        max_file_size,
+        std::collections::HashSet::new(),
+        &std::collections::BTreeMap::new(),
+    )
+}
+
+pub(crate) fn generate_artwork_configured(
+    artwork: &[Artwork],
+    formats: &[crate::sysinfo::ArtworkFormat],
+    processor: &crate::image::GdkThumbnailProcessor,
+    logical_uyvy_sizes: &std::collections::BTreeMap<i32, (u32, u32)>,
+) -> Result<GeneratedArtwork> {
+    generate_artwork_reserved(
+        artwork,
+        formats,
+        processor,
+        256_000_000,
+        std::collections::HashSet::new(),
+        logical_uyvy_sizes,
+    )
+}
+
+fn generate_artwork_reserved(
+    artwork: &[Artwork],
+    formats: &[crate::sysinfo::ArtworkFormat],
+    processor: &crate::image::GdkThumbnailProcessor,
+    max_file_size: usize,
+    mut reserved: std::collections::HashSet<String>,
+    logical_uyvy_sizes: &std::collections::BTreeMap<i32, (u32, u32)>,
+) -> Result<GeneratedArtwork> {
+    use std::collections::HashSet;
+    if max_file_size == 0 {
+        return Err(adb_err("thumbnail split threshold must be nonzero"));
+    }
+    let mut ids = HashSet::new();
+    let mut dbids = HashSet::new();
+    for image in artwork.iter().filter(|image| image.dbid != 0) {
+        if image.id == 0 || !ids.insert(image.id) || !dbids.insert(image.dbid) {
+            return Err(adb_err(
+                "new artwork needs unique nonzero artwork and track IDs",
+            ));
+        }
+        if !matches!(
+            image.thumbnail,
+            Some(Thumb::File { .. } | Thumb::Memory { .. })
+        ) {
+            return Err(adb_err(
+                "new artwork requires a pending file or memory thumbnail",
+            ));
+        }
+    }
+    if formats.is_empty() && !ids.is_empty() {
+        return Err(adb_err("no artwork formats were provided"));
+    }
+    let mut format_ids = HashSet::new();
+    if formats
+        .iter()
+        .any(|format| !format_ids.insert(format.format_id))
+    {
+        return Err(adb_err("duplicate artwork format ID"));
+    }
+    let mut records = artwork.to_vec();
+    let mut items: Vec<Vec<IpodThumbItem>> = vec![Vec::new(); artwork.len()];
+    let mut files = Vec::new();
+    for format in formats {
+        let mut file_index = 1u32;
+        let mut next_builder = |index: &mut u32| -> Result<crate::image::IthmbBuilder> {
+            loop {
+                let builder = crate::image::IthmbBuilder::new(
+                    format.clone(),
+                    *index,
+                    crate::image::IthmbKind::Artwork,
+                )?;
+                if reserved.insert(builder.filename()[1..].to_ascii_lowercase()) {
+                    return Ok(builder);
+                }
+                *index = index
+                    .checked_add(1)
+                    .ok_or_else(|| adb_err("thumbnail file index overflow"))?;
+            }
+        };
+        let mut builder = next_builder(&mut file_index)?;
+        for (index, image) in artwork
+            .iter()
+            .enumerate()
+            .filter(|(_, image)| image.dbid != 0)
+        {
+            if builder.as_bytes().len() >= max_file_size {
+                file_index = file_index
+                    .checked_add(1)
+                    .ok_or_else(|| adb_err("thumbnail file index overflow"))?;
+                let next = next_builder(&mut file_index)?;
+                let finished = std::mem::replace(&mut builder, next);
+                let filename = finished.filename().to_owned();
+                files.push(GeneratedIthmb {
+                    filename,
+                    bytes: finished.into_bytes(),
+                });
+            }
+            let item = if let Some(&(width, height)) = logical_uyvy_sizes.get(&format.format_id) {
+                builder.push_thumb_logical_uyvy(
+                    processor,
+                    image.thumbnail.as_ref().unwrap(),
+                    width as usize,
+                    height as usize,
+                )?
+            } else {
+                builder.push_thumb(processor, image.thumbnail.as_ref().unwrap())?
+            };
+            items[index].push(item);
+        }
+        if !builder.as_bytes().is_empty() {
+            let filename = builder.filename().to_owned();
+            files.push(GeneratedIthmb {
+                filename,
+                bytes: builder.into_bytes(),
+            });
+        }
+    }
+    for (record, thumbnails) in records.iter_mut().zip(items) {
+        if record.dbid != 0 {
+            record.thumbnail = Some(Thumb::Ipod {
+                items: thumbnails,
+                rotation: 0,
+            });
+        }
+    }
+    let database = serialize_artwork_db(&records, formats)?;
+    Ok(GeneratedArtwork {
+        database,
+        files,
+        records,
+    })
+}
+
 // ─── tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -760,6 +1322,96 @@ mod tests {
     use super::*;
     use crate::artwork::{Artwork, IpodThumbItem, Thumb};
     use crate::photodb::{PhotoAlbum, PhotoDb};
+
+    #[test]
+    fn new_artwork_install_preserves_existing_files_and_cleans_failed_attempts() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rpod-art-install-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let generated = GeneratedArtwork {
+            database: b"db".to_vec(),
+            records: vec![],
+            files: vec![
+                GeneratedIthmb {
+                    filename: ":F7_1.ithmb".into(),
+                    bytes: b"new7".to_vec(),
+                },
+                GeneratedIthmb {
+                    filename: ":F8_1.ithmb".into(),
+                    bytes: b"new8".to_vec(),
+                },
+            ],
+        };
+        std::fs::write(dir.join("F8_1.ithmb"), b"existing").unwrap();
+        assert!(generated.install_new(&dir).is_err());
+        assert!(!dir.join("F7_1.ithmb").exists());
+        assert_eq!(std::fs::read(dir.join("F8_1.ithmb")).unwrap(), b"existing");
+        assert!(!dir.join("ArtworkDB").exists());
+        std::fs::remove_file(dir.join("F8_1.ithmb")).unwrap();
+        generated.install_new(&dir).unwrap();
+        assert_eq!(std::fs::read(dir.join("ArtworkDB")).unwrap(), b"db");
+        assert_eq!(std::fs::read(dir.join("F7_1.ithmb")).unwrap(), b"new7");
+        assert!(generated.install_new(&dir).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn artworkdb_serializes_track_ids_and_skips_shared_references() {
+        let thumb = Thumb::Ipod {
+            items: vec![make_item(7, 12, 64, ":F7_1.ithmb")],
+            rotation: 0,
+        };
+        let records = vec![
+            Artwork {
+                id: 64,
+                dbid: 0x1234_5678,
+                thumbnail: Some(thumb.clone()),
+                ..Default::default()
+            },
+            Artwork {
+                id: 64,
+                dbid: 0,
+                thumbnail: Some(thumb),
+                ..Default::default()
+            },
+        ];
+        let bytes = serialize_artwork_db(&records, &[]).unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[28..32].try_into().unwrap()), 64);
+        let parsed = parse_photo_db(&bytes).unwrap();
+        assert_eq!(parsed.photos.len(), 1);
+        assert_eq!(
+            (parsed.photos[0].id, parsed.photos[0].dbid),
+            (64, 0x1234_5678)
+        );
+        assert_eq!(
+            parsed.photos[0].thumbnail.as_ref().unwrap().ipod_items()[0].offset,
+            12
+        );
+        assert!(serialize_artwork_db(
+            &[Artwork {
+                id: 0,
+                dbid: 2,
+                ..Default::default()
+            }],
+            &[]
+        )
+        .is_err());
+        assert!(serialize_artwork_db(
+            &[Artwork {
+                id: 65,
+                dbid: 2,
+                thumbnail: Some(Thumb::new_from_data(vec![1])),
+                ..Default::default()
+            }],
+            &[]
+        )
+        .is_err());
+    }
 
     fn make_item(format_id: i32, offset: u32, size: u32, filename: &str) -> IpodThumbItem {
         IpodThumbItem {
@@ -799,6 +1451,7 @@ mod tests {
         album.members = vec![Arc::clone(&photo)];
         PhotoDb {
             mountpoint: None,
+            byte_order: ByteOrder::Little,
             photos: vec![photo],
             photo_albums: vec![album],
             file_formats: vec![(1017, 4096)],
@@ -878,6 +1531,7 @@ mod tests {
 
         let db = PhotoDb {
             mountpoint: None,
+            byte_order: ByteOrder::Little,
             photos: vec![p1, p2],
             photo_albums: vec![lib, extra],
             file_formats: vec![],
@@ -919,6 +1573,7 @@ mod tests {
         });
         let db = PhotoDb {
             mountpoint: None,
+            byte_order: ByteOrder::Little,
             photos: vec![photo],
             photo_albums: vec![],
             file_formats: vec![],

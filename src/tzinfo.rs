@@ -4,12 +4,50 @@
 //! Given a path to an iPod `Preferences` binary file, reads the raw timezone
 //! field and converts it to a signed UTC offset in seconds.
 //!
-//! Only the file-offset/conversion logic is ported; host-timezone fallback is
-//! left to callers, matching the documented out-of-scope note in MIGRATION.md.
+//! Includes the host-timezone fallback used when device preferences are unavailable.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+
+/// Current host offset in seconds east of UTC, as used by libgpod.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub fn host_timezone() -> Option<i32> {
+    // SAFETY: localtime_r writes to the provided valid tm and does not retain it.
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
+        if libc::localtime_r(&now, local.as_mut_ptr()).is_null() {
+            return None;
+        }
+        i32::try_from(local.assume_init().tm_gmtoff).ok()
+    }
+}
+
+/// On Windows libgpod uses the CRT standard-time offset, excluding DST.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn host_timezone() -> Option<i32> {
+    extern "C" {
+        fn _tzset();
+        fn _get_timezone(seconds_west: *mut i32) -> i32;
+    }
+    let mut seconds_west = 0i32;
+    // SAFETY: the CRT writes one i32 to a valid pointer; tzset initializes its timezone.
+    unsafe {
+        _tzset();
+        if _get_timezone(&mut seconds_west) != 0 {
+            return None;
+        }
+    }
+    seconds_west.checked_neg()
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn host_timezone() -> Option<i32> {
+    None
+}
 
 /// City index → IANA timezone name, derived from `itdb_tzinfo_data.h`.
 /// Entries with an empty `tz_name` (only "Victoria", 0x95) are omitted.

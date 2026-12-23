@@ -1,8 +1,8 @@
 /// Artwork metadata model — cover art and photo records.
 ///
 /// Ports `itdb_artwork.c` and `itdb_thumb.c` (non-pixbuf functions) along with
-/// the `Itdb_Artwork` / `Itdb_Thumb` types from `itdb_thumb.h`.  Pixel decode
-/// and ArtworkDB read/write are out of scope.
+/// the `Itdb_Artwork` / `Itdb_Thumb` types from `itdb_thumb.h`. Pixel processing
+/// and ArtworkDB serialization are provided by separate modules.
 use std::path::{Path, PathBuf};
 
 /// One thumbnail image item as stored inside an ArtworkDB or PhotoDB on the
@@ -177,11 +177,18 @@ impl Thumb {
     }
 }
 
+/// Source time retained for a pending PhotoDB photo until its first commit.
+/// This bookkeeping is not serialized and is preserved when artwork is cloned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingPhotoTimestamp {
+    pub(crate) unix_seconds: i64,
+    pub(crate) initial_creation_date: i64,
+}
+
 /// Cover-art or photo metadata.
 ///
 /// Mirrors `Itdb_Artwork` from `itdb.h` / `itdb_artwork.c`.  The `thumbnail`
-/// field holds pending-write or already-on-iPod image metadata; pixel decode
-/// and ArtworkDB read/write are out of scope.
+/// field holds pending-write or already-on-iPod image metadata.
 ///
 /// The `usertype`, `userdata`, `userdata_duplicate`, and `userdata_destroy`
 /// application-reserved fields from the C struct have no Rust equivalent and
@@ -197,15 +204,22 @@ pub struct Artwork {
     /// Rating from iPhoto × 20 (PhotoDB only).
     pub rating: u32,
     pub unk036: i32,
-    /// Date the image file was created (PhotoDB only), Unix timestamp.
+    /// PhotoDB creation timestamp as a raw Mac-epoch value. For pending photos
+    /// this is provisional, possibly outside the on-device 32-bit range, until
+    /// the destination write commits.
     pub creation_date: i64,
-    /// Date the image was taken (EXIF, PhotoDB only), Unix timestamp.
+    /// PhotoDB digitized timestamp as a raw Mac-epoch value.
     pub digitized_date: i64,
     /// Size in bytes of the original source image (PhotoDB only; do not
     /// modify for ArtworkDB entries).
     pub artwork_size: u32,
     /// Thumbnail data: pending source or on-iPod items.
     pub thumbnail: Option<Thumb>,
+    /// Source-time bookkeeping for pending PhotoDB writes; not serialized.
+    /// If replacing a pending thumbnail directly, clear this field and set the
+    /// intended creation date, or remove and re-add the photo through PhotoDb.
+    /// Use `..Artwork::default()` to initialize this field in struct literals.
+    pub pending_photo_timestamp: Option<PendingPhotoTimestamp>,
 }
 
 impl Artwork {
@@ -221,6 +235,7 @@ impl Artwork {
     /// Mirrors `itdb_artwork_remove_thumbnails()`.
     pub fn remove_thumbnails(&mut self) {
         self.thumbnail = None;
+        self.pending_photo_timestamp = None;
         self.artwork_size = 0;
         self.id = 0;
     }
@@ -247,6 +262,10 @@ mod tests {
         let mut a = Artwork {
             id: 0x40,
             artwork_size: 4096,
+            pending_photo_timestamp: Some(PendingPhotoTimestamp {
+                unix_seconds: 1_700_000_000,
+                initial_creation_date: 3_782_844_800,
+            }),
             thumbnail: Some(Thumb::Memory {
                 data: vec![0, 1, 2],
                 rotation: 90,
@@ -255,6 +274,7 @@ mod tests {
         };
         a.remove_thumbnails();
         assert!(a.thumbnail.is_none());
+        assert!(a.pending_photo_timestamp.is_none());
         assert_eq!(a.id, 0);
         assert_eq!(a.artwork_size, 0);
     }

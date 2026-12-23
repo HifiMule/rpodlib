@@ -19,7 +19,6 @@ use std::sync::Arc;
 
 use crate::artworkdb::{parse_photo_db, serialize_photo_db};
 use crate::device::{DeviceCapabilities, FlatSysInfo, IpodGeneration};
-use crate::zlib::compress_itunescdb;
 use crate::hash::{
     hash58_checksum, hash72_compute_hash_for_sha1, hash72_extract, hash72_extract_hash_info,
     hash72_generate, hash72_itunesdb_sha1, hash_ab_generate, hash_ab_itunesdb_sha1,
@@ -44,6 +43,7 @@ use crate::photodb::{PhotoAlbum, PhotoDb};
 use crate::playcounts::{merge_playcounts_from_dir, PlayCountsSource};
 use crate::sysinfo::{SysInfoProperties, ThumbFormat};
 use crate::tzinfo::read_prefs_timezone;
+use crate::zlib::compress_itunescdb;
 use crate::{ipod_info_from_model_number, ipod_info_from_serial, resolve_ipod_info};
 
 // ---------------------------------------------------------------------------
@@ -237,9 +237,7 @@ fn flat_sysinfo_into_ptr(info: FlatSysInfo) -> *mut RpodlibFlatSysInfo {
 /// # Safety
 /// `ptr` must be null or from `flat_sysinfo_into_ptr` in this module and not
 /// yet freed.
-unsafe fn ptr_to_flat_sysinfo<'a>(
-    ptr: *const RpodlibFlatSysInfo,
-) -> Option<&'a FlatSysInfo> {
+unsafe fn ptr_to_flat_sysinfo<'a>(ptr: *const RpodlibFlatSysInfo) -> Option<&'a FlatSysInfo> {
     if ptr.is_null() {
         return None;
     }
@@ -250,9 +248,7 @@ unsafe fn ptr_to_flat_sysinfo<'a>(
 
 /// # Safety
 /// `ptr` must be null or from `flat_sysinfo_into_ptr` and not yet freed.
-unsafe fn ptr_to_flat_sysinfo_mut<'a>(
-    ptr: *mut RpodlibFlatSysInfo,
-) -> Option<&'a mut FlatSysInfo> {
+unsafe fn ptr_to_flat_sysinfo_mut<'a>(ptr: *mut RpodlibFlatSysInfo) -> Option<&'a mut FlatSysInfo> {
     if ptr.is_null() {
         return None;
     }
@@ -1844,12 +1840,15 @@ pub unsafe extern "C" fn rpodlib_hash72_generate(
         if sha1_20.is_null() || iv16.is_null() || rnd12.is_null() || out_sig46.is_null() {
             return None;
         }
-        let sha1: [u8; 20] =
-            unsafe { std::slice::from_raw_parts(sha1_20, 20) }.try_into().ok()?;
-        let iv: [u8; 16] =
-            unsafe { std::slice::from_raw_parts(iv16, 16) }.try_into().ok()?;
-        let rnd: [u8; 12] =
-            unsafe { std::slice::from_raw_parts(rnd12, 12) }.try_into().ok()?;
+        let sha1: [u8; 20] = unsafe { std::slice::from_raw_parts(sha1_20, 20) }
+            .try_into()
+            .ok()?;
+        let iv: [u8; 16] = unsafe { std::slice::from_raw_parts(iv16, 16) }
+            .try_into()
+            .ok()?;
+        let rnd: [u8; 12] = unsafe { std::slice::from_raw_parts(rnd12, 12) }
+            .try_into()
+            .ok()?;
         let sig = hash72_generate(&sha1, &iv, &rnd);
         unsafe { std::slice::from_raw_parts_mut(out_sig46, 46) }.copy_from_slice(&sig);
         Some(1)
@@ -1879,10 +1878,12 @@ pub unsafe extern "C" fn rpodlib_hash72_extract(
         if sig46.is_null() || sha1_20.is_null() || out_iv16.is_null() || out_rnd12.is_null() {
             return None;
         }
-        let sig: [u8; 46] =
-            unsafe { std::slice::from_raw_parts(sig46, 46) }.try_into().ok()?;
-        let sha1: [u8; 20] =
-            unsafe { std::slice::from_raw_parts(sha1_20, 20) }.try_into().ok()?;
+        let sig: [u8; 46] = unsafe { std::slice::from_raw_parts(sig46, 46) }
+            .try_into()
+            .ok()?;
+        let sha1: [u8; 20] = unsafe { std::slice::from_raw_parts(sha1_20, 20) }
+            .try_into()
+            .ok()?;
         let (iv, rnd) = hash72_extract(&sig, &sha1)?;
         unsafe { std::slice::from_raw_parts_mut(out_iv16, 16) }.copy_from_slice(&iv);
         unsafe { std::slice::from_raw_parts_mut(out_rnd12, 12) }.copy_from_slice(&rnd);
@@ -1914,10 +1915,12 @@ pub unsafe extern "C" fn rpodlib_hash72_compute_hash_for_sha1(
         if sha1_20.is_null() || uuid20.is_null() || out_sig46.is_null() {
             return None;
         }
-        let sha1: [u8; 20] =
-            unsafe { std::slice::from_raw_parts(sha1_20, 20) }.try_into().ok()?;
-        let uuid: [u8; 20] =
-            unsafe { std::slice::from_raw_parts(uuid20, 20) }.try_into().ok()?;
+        let sha1: [u8; 20] = unsafe { std::slice::from_raw_parts(sha1_20, 20) }
+            .try_into()
+            .ok()?;
+        let uuid: [u8; 20] = unsafe { std::slice::from_raw_parts(uuid20, 20) }
+            .try_into()
+            .ok()?;
         let path_str = unsafe { cstr_to_str(hash_info_path) }?;
         let path = std::path::Path::new(path_str);
         let sig = hash72_compute_hash_for_sha1(&sha1, &uuid, path).ok()?;
@@ -1948,10 +1951,12 @@ pub unsafe extern "C" fn rpodlib_hash_ab_generate(
         if sha1_20.is_null() || uuid20.is_null() || out_sig57.is_null() {
             return None;
         }
-        let sha1: [u8; 20] =
-            unsafe { std::slice::from_raw_parts(sha1_20, 20) }.try_into().ok()?;
-        let uuid: [u8; 20] =
-            unsafe { std::slice::from_raw_parts(uuid20, 20) }.try_into().ok()?;
+        let sha1: [u8; 20] = unsafe { std::slice::from_raw_parts(sha1_20, 20) }
+            .try_into()
+            .ok()?;
+        let uuid: [u8; 20] = unsafe { std::slice::from_raw_parts(uuid20, 20) }
+            .try_into()
+            .ok()?;
         let sig = hash_ab_generate(&sha1, &uuid).ok()?;
         unsafe { std::slice::from_raw_parts_mut(out_sig57, 57) }.copy_from_slice(&sig);
         Some(1)
@@ -2102,10 +2107,35 @@ pub unsafe extern "C" fn rpodlib_itunesdb_write_file(
     })
 }
 
+/// Write a compressed iTunesCDB. Signing and companion databases are separate.
+/// Returns 1 on success and 0 on invalid input or failure.
+///
+/// # Safety
+/// `db` must be null or a valid handle, and `path` must be null or a valid
+/// NUL-terminated UTF-8 string for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_itunesdb_write_compressed_file(
+    db: *const RpodlibItunesDb,
+    path: *const std::ffi::c_char,
+) -> std::ffi::c_int {
+    catching_opt(0, || {
+        // SAFETY: the caller supplies a valid handle or null.
+        let db = unsafe { ptr_to_itunesdb(db) }?;
+        if path.is_null() {
+            return None;
+        }
+        // SAFETY: the caller supplies a valid NUL-terminated string.
+        let path = unsafe { std::ffi::CStr::from_ptr(path) }.to_str().ok()?;
+        db.write_compressed_file(std::path::Path::new(path)).ok()?;
+        Some(1)
+    })
+}
+
 /// Write the database to its stored mountpoint.
 ///
-/// Mirrors `itdb_write()` from `itdb_itunesdb.c`, omitting artwork and
-/// libimobiledevice sync hooks.  The handle must have a mountpoint set via
+/// Writes device-appropriate databases and companions; artwork image creation
+/// is separate, and iPhone sync requires the `iphone` feature. The handle must
+/// have a mountpoint set via
 /// [`rpodlib_itunesdb_parse_from_mountpoint`] or
 /// [`rpodlib_itunesdb_set_mountpoint`].
 ///
@@ -2121,6 +2151,50 @@ pub unsafe extern "C" fn rpodlib_itunesdb_write_to_mountpoint(
     catching_opt(0, || {
         let db = unsafe { ptr_to_itunesdb(db) }?;
         db.write_to_mountpoint().ok()?;
+        Some(1)
+    })
+}
+
+/// Write to the mountpoint and refresh installed artwork IDs on `db`.
+/// Returns 1 on success and 0 on invalid input or failure.
+///
+/// # Safety
+/// `db` must be null or a valid uniquely borrowed database handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_itunesdb_write_to_mountpoint_and_refresh(
+    db: *mut RpodlibItunesDb,
+) -> std::ffi::c_int {
+    catching_opt(0, || {
+        // SAFETY: the caller guarantees a valid unique handle or null.
+        let db = unsafe { ptr_to_itunesdb_mut(db) }?;
+        db.write_to_mountpoint_and_refresh().ok()?;
+        Some(1)
+    })
+}
+
+/// Configure logical UYVY dimensions for one physical device format. Pass
+/// zero for both dimensions to remove the override. Returns 1 on success.
+///
+/// # Safety
+/// `db` must be null or a valid uniquely borrowed database handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_itunesdb_set_uyvy_logical_size(
+    db: *mut RpodlibItunesDb,
+    format_id: i32,
+    width: u32,
+    height: u32,
+) -> std::ffi::c_int {
+    catching_opt(0, || {
+        // SAFETY: the caller guarantees a valid unique handle or null.
+        let db = unsafe { ptr_to_itunesdb_mut(db) }?;
+        if width == 0 && height == 0 {
+            db.uyvy_logical_sizes.remove(&format_id);
+        } else {
+            if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
+                return None;
+            }
+            db.uyvy_logical_sizes.insert(format_id, (width, height));
+        }
         Some(1)
     })
 }
@@ -2792,6 +2866,15 @@ pub extern "C" fn rpodlib_track_id(track: *const RpodlibTrack) -> u32 {
     catching(0, || {
         // SAFETY: `track` is null or borrowed from a live ItunesDb.
         unsafe { ptr_to_track(track) }.map_or(0, |t| t.id)
+    })
+}
+
+/// Return the associated ArtworkDB ID, or zero when absent or null.
+#[no_mangle]
+pub extern "C" fn rpodlib_track_artwork_id(track: *const RpodlibTrack) -> u32 {
+    catching(0, || {
+        // SAFETY: `track` is null or borrowed from a live ItunesDb.
+        unsafe { ptr_to_track(track) }.map_or(0, |t| t.artwork_id)
     })
 }
 
@@ -5717,9 +5800,7 @@ pub extern "C" fn rpodlib_itunesdb_spl_update(
 /// `db` must be null or a live pointer from `rpodlib_itunesdb_parse` /
 /// `rpodlib_itunesdb_new`, not yet freed.
 #[no_mangle]
-pub unsafe extern "C" fn rpodlib_itunesdb_spl_update_all(
-    db: *mut RpodlibItunesDb,
-) -> usize {
+pub unsafe extern "C" fn rpodlib_itunesdb_spl_update_all(db: *mut RpodlibItunesDb) -> usize {
     catching(0, || {
         // SAFETY: `db` is null or from itunesdb_into_ptr, not yet freed.
         let db_ref = unsafe { ptr_to_itunesdb_mut(db) };
@@ -5740,9 +5821,7 @@ pub unsafe extern "C" fn rpodlib_itunesdb_spl_update_all(
 /// `db` must be null or a live pointer from `rpodlib_itunesdb_parse` /
 /// `rpodlib_itunesdb_new`, not yet freed.
 #[no_mangle]
-pub unsafe extern "C" fn rpodlib_itunesdb_spl_update_live(
-    db: *mut RpodlibItunesDb,
-) -> usize {
+pub unsafe extern "C" fn rpodlib_itunesdb_spl_update_live(db: *mut RpodlibItunesDb) -> usize {
     catching(0, || {
         // SAFETY: `db` is null or from itunesdb_into_ptr, not yet freed.
         let db_ref = unsafe { ptr_to_itunesdb_mut(db) };
@@ -6712,7 +6791,7 @@ mod tests_spl_ffi {
         }
         let updated = unsafe { rpodlib_itunesdb_spl_update_all(db) };
         assert_eq!(updated, 1); // one smart playlist
-        // After update the SPL should contain the two matching tracks (ids 1 and 2).
+                                // After update the SPL should contain the two matching tracks (ids 1 and 2).
         {
             let db_ref = unsafe { ptr_to_itunesdb(db) }.unwrap();
             let ids = &db_ref.playlist_by_id(20).unwrap().track_ids;
@@ -6725,7 +6804,10 @@ mod tests_spl_ffi {
 
     #[test]
     fn spl_update_all_null_returns_zero() {
-        assert_eq!(unsafe { rpodlib_itunesdb_spl_update_all(std::ptr::null_mut()) }, 0);
+        assert_eq!(
+            unsafe { rpodlib_itunesdb_spl_update_all(std::ptr::null_mut()) },
+            0
+        );
     }
 
     #[test]
@@ -6744,7 +6826,10 @@ mod tests_spl_ffi {
 
     #[test]
     fn spl_update_live_null_returns_zero() {
-        assert_eq!(unsafe { rpodlib_itunesdb_spl_update_live(std::ptr::null_mut()) }, 0);
+        assert_eq!(
+            unsafe { rpodlib_itunesdb_spl_update_live(std::ptr::null_mut()) },
+            0
+        );
     }
 
     #[test]
@@ -7624,7 +7709,10 @@ mod tests_playlist_ffi {
         // Missing ID returns 0.
         assert_eq!(unsafe { rpodlib_itunesdb_playlist_move(db, 9999, 0) }, 0);
         // Null db returns 0.
-        assert_eq!(unsafe { rpodlib_itunesdb_playlist_move(std::ptr::null_mut(), id0, 0) }, 0);
+        assert_eq!(
+            unsafe { rpodlib_itunesdb_playlist_move(std::ptr::null_mut(), id0, 0) },
+            0
+        );
 
         unsafe { rpodlib_itunesdb_free(db) };
     }
@@ -7640,7 +7728,10 @@ mod tests_playlist_ffi {
         let pid = unsafe { rpodlib_itunesdb_playlist_add(db, pp, -1) };
 
         assert_eq!(unsafe { rpodlib_itunesdb_playlist_set_mpl(db, mid) }, 1);
-        assert_eq!(unsafe { rpodlib_itunesdb_playlist_set_podcasts(db, pid) }, 1);
+        assert_eq!(
+            unsafe { rpodlib_itunesdb_playlist_set_podcasts(db, pid) },
+            1
+        );
 
         let mpl = rpodlib_itunesdb_playlist_at(db, 0);
         let pods = rpodlib_itunesdb_playlist_at(db, 1);
@@ -7649,7 +7740,10 @@ mod tests_playlist_ffi {
 
         // Missing ID returns 0.
         assert_eq!(unsafe { rpodlib_itunesdb_playlist_set_mpl(db, 9999) }, 0);
-        assert_eq!(unsafe { rpodlib_itunesdb_playlist_set_podcasts(db, 9999) }, 0);
+        assert_eq!(
+            unsafe { rpodlib_itunesdb_playlist_set_podcasts(db, 9999) },
+            0
+        );
 
         unsafe { rpodlib_itunesdb_free(db) };
     }
@@ -8131,10 +8225,7 @@ mod tests_playlist_ffi {
         // Out-of-bounds → NULL.
         assert!(unsafe { rpodlib_itunesdb_playlist_by_nr(db, 99) }.is_null());
         // NULL db → NULL.
-        assert!(unsafe {
-            rpodlib_itunesdb_playlist_by_nr(std::ptr::null(), 0)
-        }
-        .is_null());
+        assert!(unsafe { rpodlib_itunesdb_playlist_by_nr(std::ptr::null(), 0) }.is_null());
 
         unsafe { rpodlib_itunesdb_free(db) };
     }
@@ -8412,7 +8503,8 @@ pub unsafe extern "C" fn rpodlib_artwork_artwork_size(artwork: *const RpodlibArt
     })
 }
 
-/// Return the image creation date as a Unix timestamp.  Returns 0 on NULL.
+/// Return the stored PhotoDB creation date, including provisional values for
+/// pending photos. Returns 0 on NULL.
 ///
 /// # Safety
 /// `artwork` must be null or a valid handle.
@@ -8423,7 +8515,7 @@ pub unsafe extern "C" fn rpodlib_artwork_creation_date(artwork: *const RpodlibAr
     })
 }
 
-/// Return the image digitized date as a Unix timestamp.  Returns 0 on NULL.
+/// Return the stored PhotoDB digitized date. Returns 0 on NULL.
 ///
 /// # Safety
 /// `artwork` must be null or a valid handle.
@@ -9395,7 +9487,11 @@ pub unsafe extern "C" fn rpodlib_itunesdb_track_set_thumbnails_from_file(
         let name = unsafe { cstr_to_str(filename) }?;
         let db = unsafe { ptr_to_itunesdb_mut(db) }?;
         let track = db.tracks.iter_mut().find(|t| t.id == track_id)?;
-        Some(if track.set_thumbnails_from_file(name) { 1 } else { 0 })
+        Some(if track.set_thumbnails_from_file(name) {
+            1
+        } else {
+            0
+        })
     })
 }
 
@@ -9425,7 +9521,11 @@ pub unsafe extern "C" fn rpodlib_itunesdb_track_set_thumbnails_from_data(
         let bytes = unsafe { std::slice::from_raw_parts(data, len) };
         let db = unsafe { ptr_to_itunesdb_mut(db) }?;
         let track = db.tracks.iter_mut().find(|t| t.id == track_id)?;
-        Some(if track.set_thumbnails_from_data(bytes) { 1 } else { 0 })
+        Some(if track.set_thumbnails_from_data(bytes) {
+            1
+        } else {
+            0
+        })
     })
 }
 
@@ -9473,6 +9573,11 @@ mod tests_track_thumbnail {
     #[test]
     fn track_thumbnail_null_guards() {
         assert_eq!(unsafe { rpodlib_track_has_thumbnails(std::ptr::null()) }, 0);
+        assert_eq!(rpodlib_track_artwork_id(std::ptr::null()), 0);
+        assert_eq!(
+            unsafe { rpodlib_itunesdb_set_uyvy_logical_size(std::ptr::null_mut(), 1, 3, 3) },
+            0
+        );
         let db = std::ptr::null_mut::<RpodlibItunesDb>();
         assert_eq!(
             unsafe { rpodlib_itunesdb_track_remove_thumbnails(db, 1) },
@@ -9507,10 +9612,8 @@ mod tests_track_thumbnail {
 
     #[test]
     fn track_set_thumbnails_from_file_existing() {
-        let path = std::env::temp_dir().join(format!(
-            "rpodlib-ffi-thumb-test-{}.jpg",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("rpodlib-ffi-thumb-test-{}.jpg", std::process::id()));
         std::fs::write(&path, b"imgdata123").unwrap();
 
         let db = Box::into_raw(Box::new(ItunesDb::new())).cast::<RpodlibItunesDb>();
@@ -9566,8 +9669,163 @@ pub struct RpodlibPhotoDb {
     _opaque: [u8; 0],
 }
 
+/// Owned snapshot of retained PhotoDB or SysInfo recovery entries.
+#[repr(C)]
+pub struct RpodlibPhotoDbRecoveryEntries {
+    _opaque: [u8; 0],
+}
+
+// Keep weak lineage for photos held by detached C ABI albums. PhotoDB writes
+// replace Arc snapshots, while libgpod leaves photo identities stable.
+struct FfiPhotoDb {
+    db: PhotoDb,
+    identity: Arc<()>,
+    aliases: std::collections::HashMap<usize, (std::sync::Weak<Artwork>, std::sync::Weak<Artwork>)>,
+    pending_sysinfo: crate::photodb::PhotoDbSysInfoQueue,
+    last_write_error: Option<String>,
+}
+
+impl FfiPhotoDb {
+    fn write_status(&mut self) -> std::ffi::c_int {
+        if self.pending_sysinfo.is_pending() {
+            self.last_write_error = None;
+            let before = self.db.photos.clone();
+            let result = self
+                .pending_sysinfo
+                .write_to_mountpoint(&mut self.db, &mut []);
+            self.record_write(&before);
+            return self.device_write_result(result);
+        }
+        self.last_write_error = None;
+        let before = self.db.photos.clone();
+        let result = self.db.write_to_mountpoint_with_status();
+        // A cleanup error can be returned after the database was installed.
+        self.record_write(&before);
+        match result {
+            Ok(crate::photodb::PhotoDbWriteStatus::Complete) => 1,
+            Ok(crate::photodb::PhotoDbWriteStatus::CommittedWithCleanupError(error)) => {
+                self.last_write_error = Some(error.to_string());
+                2
+            }
+            Err(error) => {
+                self.last_write_error = Some(error.to_string());
+                0
+            }
+        }
+    }
+
+    fn write_with_sysinfo_status(&mut self, info: &FlatSysInfo) -> std::ffi::c_int {
+        self.last_write_error = None;
+        let before = self.db.photos.clone();
+        let result = self.db.write_to_mountpoint_with_sysinfo_and_status(info);
+        self.record_write(&before);
+        self.device_write_result(result)
+    }
+
+    fn device_write_result(
+        &mut self,
+        result: crate::Result<crate::photodb::PhotoDbDeviceWriteStatus>,
+    ) -> std::ffi::c_int {
+        match result {
+            Err(error) => {
+                self.last_write_error = Some(error.to_string());
+                0
+            }
+            Ok(status) => {
+                let cleanup = match status.database {
+                    crate::photodb::PhotoDbWriteStatus::Complete => None,
+                    crate::photodb::PhotoDbWriteStatus::CommittedWithCleanupError(error) => {
+                        Some(error)
+                    }
+                };
+                let code = match (cleanup.is_some(), status.sysinfo_error.is_some()) {
+                    (false, false) => 1,
+                    (true, false) => 2,
+                    (false, true) => 3,
+                    (true, true) => 4,
+                };
+                let mut messages = Vec::new();
+                if let Some(error) = cleanup {
+                    messages.push(format!("PhotoDB cleanup: {error}"));
+                }
+                if let Some(error) = status.sysinfo_error {
+                    messages.push(format!("SysInfo: {error}"));
+                }
+                if !messages.is_empty() {
+                    self.last_write_error = Some(messages.join("; "));
+                }
+                code
+            }
+        }
+    }
+
+    fn record_write(&mut self, before: &[Arc<Artwork>]) {
+        if !self.aliases.is_empty() {
+            let updates: std::collections::HashMap<usize, std::sync::Weak<Artwork>> = before
+                .iter()
+                .zip(&self.db.photos)
+                .filter(|(old, new)| !Arc::ptr_eq(old, new))
+                .map(|(old, new)| (Arc::as_ptr(old) as usize, Arc::downgrade(new)))
+                .collect();
+            self.aliases.retain(|_, (origin, current)| {
+                origin.strong_count() != 0 && current.strong_count() != 0
+            });
+            for (_, current) in self.aliases.values_mut() {
+                if let Some(next) = updates.get(&(current.as_ptr() as usize)) {
+                    *current = next.clone();
+                }
+            }
+        }
+        for (old, new) in before.iter().zip(&self.db.photos) {
+            // `before` itself holds one strong reference. More than one means
+            // a detached album or another owner can still hold this snapshot.
+            if !Arc::ptr_eq(old, new) && Arc::strong_count(old) > 1 {
+                self.aliases.insert(
+                    Arc::as_ptr(old) as usize,
+                    (Arc::downgrade(old), Arc::downgrade(new)),
+                );
+            }
+        }
+    }
+
+    fn resolve_album_member(
+        &self,
+        member: &Arc<Artwork>,
+        live: &std::collections::HashSet<*const Artwork>,
+    ) -> Option<Arc<Artwork>> {
+        if live.contains(&Arc::as_ptr(member)) {
+            return Some(Arc::clone(member));
+        }
+        let (origin, current) = self.aliases.get(&(Arc::as_ptr(member) as usize))?;
+        if origin.as_ptr() != Arc::as_ptr(member) {
+            return None;
+        }
+        let photo = current.upgrade()?;
+        live.contains(&Arc::as_ptr(&photo)).then_some(photo)
+    }
+
+    fn resolve_album_members(&self, album: &PhotoAlbum) -> Option<Vec<Arc<Artwork>>> {
+        if album.members.is_empty() {
+            return Some(Vec::new());
+        }
+        let live: std::collections::HashSet<_> = self.db.photos.iter().map(Arc::as_ptr).collect();
+        album
+            .members
+            .iter()
+            .map(|member| self.resolve_album_member(member, &live))
+            .collect()
+    }
+}
+
 fn photodb_into_ptr(db: PhotoDb) -> *mut RpodlibPhotoDb {
-    Box::into_raw(Box::new(db)).cast()
+    Box::into_raw(Box::new(FfiPhotoDb {
+        db,
+        identity: Arc::new(()),
+        aliases: Default::default(),
+        pending_sysinfo: Default::default(),
+        last_write_error: None,
+    }))
+    .cast()
 }
 
 /// # Safety
@@ -9576,18 +9834,25 @@ unsafe fn ptr_to_photodb<'a>(ptr: *const RpodlibPhotoDb) -> Option<&'a PhotoDb> 
     if ptr.is_null() {
         return None;
     }
-    // SAFETY: non-null pointers originate from Box::into_raw(Box::new(PhotoDb)).
-    Some(unsafe { &*ptr.cast::<PhotoDb>() })
+    // SAFETY: non-null pointers originate from Box::into_raw(Box::new(FfiPhotoDb)).
+    Some(&unsafe { &*ptr.cast::<FfiPhotoDb>() }.db)
+}
+
+/// # Safety
+/// `ptr` must be null or have been produced by `photodb_into_ptr` and not yet freed.
+unsafe fn ptr_to_ffi_photodb_mut<'a>(ptr: *mut RpodlibPhotoDb) -> Option<&'a mut FfiPhotoDb> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: the caller guarantees exclusive access to a live FfiPhotoDb.
+    Some(unsafe { &mut *ptr.cast::<FfiPhotoDb>() })
 }
 
 /// # Safety
 /// `ptr` must be null or have been produced by `photodb_into_ptr` and not yet freed.
 unsafe fn ptr_to_photodb_mut<'a>(ptr: *mut RpodlibPhotoDb) -> Option<&'a mut PhotoDb> {
-    if ptr.is_null() {
-        return None;
-    }
-    // SAFETY: same origin as above; caller ensures exclusive access.
-    Some(unsafe { &mut *ptr.cast::<PhotoDb>() })
+    // SAFETY: forwarded from this function's caller.
+    Some(&mut unsafe { ptr_to_ffi_photodb_mut(ptr) }?.db)
 }
 
 /// Opaque borrowed handle for a PhotoAlbum inside a [`RpodlibPhotoDb`].
@@ -9646,6 +9911,49 @@ pub unsafe extern "C" fn rpodlib_photodb_create(mountpoint: *const c_char) -> *m
     })
 }
 
+/// Attach or clear the mountpoint for an existing PhotoDB. Returns 1 on
+/// success, or 0 for an invalid handle or non-UTF-8 path. Existing byte order,
+/// detached-album identity, and queued SysInfo are preserved. No files are read.
+/// Pending photo source times are converted for the destination on commit.
+///
+/// # Safety
+/// `db` must be null or a valid uniquely borrowed handle; `mountpoint` must be
+/// null or a valid NUL-terminated string for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_set_mountpoint(
+    db: *mut RpodlibPhotoDb,
+    mountpoint: *const c_char,
+) -> std::ffi::c_int {
+    catching_opt(0, || {
+        // SAFETY: the caller provides a uniquely borrowed handle or null.
+        let db = unsafe { ptr_to_photodb_mut(db) }?;
+        let path = if mountpoint.is_null() {
+            None
+        } else {
+            // SAFETY: the caller provides a NUL-terminated string.
+            Some(PathBuf::from(unsafe { cstr_to_str(mountpoint) }?))
+        };
+        db.mountpoint = path;
+        Some(1)
+    })
+}
+
+/// Return an owned UTF-8 copy of the mountpoint, or null when unset or invalid.
+/// Free a returned string with `rpodlib_string_free`.
+///
+/// # Safety
+/// `db` must be null or a live PhotoDB handle with shared access.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_get_mountpoint(db: *const RpodlibPhotoDb) -> *mut c_char {
+    catching_opt(std::ptr::null_mut(), || {
+        // SAFETY: the caller provides a live handle or null.
+        let db = unsafe { ptr_to_photodb(db) }?;
+        CString::new(db.mountpoint.as_ref()?.to_str()?)
+            .ok()
+            .map(CString::into_raw)
+    })
+}
+
 /// Free a PhotoDB handle.  NULL is a no-op.
 ///
 /// # Safety
@@ -9654,7 +9962,7 @@ pub unsafe extern "C" fn rpodlib_photodb_create(mountpoint: *const c_char) -> *m
 pub unsafe extern "C" fn rpodlib_photodb_free(db: *mut RpodlibPhotoDb) {
     if !db.is_null() {
         // SAFETY: `db` was produced by `photodb_into_ptr` (Box::into_raw).
-        drop(unsafe { Box::from_raw(db.cast::<PhotoDb>()) });
+        drop(unsafe { Box::from_raw(db.cast::<FfiPhotoDb>()) });
     }
 }
 
@@ -9670,9 +9978,8 @@ pub unsafe extern "C" fn rpodlib_photodb_free(db: *mut RpodlibPhotoDb) {
 /// Returns a new owned handle on success, NULL on parse error or NULL input.
 /// Free with [`rpodlib_photodb_free`].
 ///
-/// Mirrors `itdb_photodb_parse()` (binary path only; the mountpoint-based
-/// discovery and write are separate — see [`rpodlib_photodb_create`] and
-/// [`rpodlib_serialize_photo_db`]).
+/// Mirrors `itdb_photodb_parse()` for a binary blob; mountpoint discovery is
+/// available through [`rpodlib_photodb_parse_from_mountpoint`].
 ///
 /// # Safety
 /// `data` must point to at least `len` readable bytes, or be NULL.
@@ -9684,6 +9991,404 @@ pub unsafe extern "C" fn rpodlib_parse_photo_db(
     catching_opt(std::ptr::null_mut(), || {
         let bytes = unsafe { bytes_from_raw(data, len) }?;
         parse_photo_db(bytes).ok().map(photodb_into_ptr)
+    })
+}
+
+/// Parse a PhotoDB from a mounted device. Returns null on failure.
+///
+/// # Safety
+/// `mountpoint` must be null or a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_parse_from_mountpoint(
+    mountpoint: *const c_char,
+) -> *mut RpodlibPhotoDb {
+    catching_opt(std::ptr::null_mut(), || {
+        // SAFETY: the caller provides a valid C string or null.
+        let path = unsafe { cstr_to_str(mountpoint) }?;
+        PhotoDb::parse_from_mountpoint(path)
+            .ok()
+            .map(photodb_into_ptr)
+    })
+}
+
+/// Write a PhotoDB with existing on-device thumbnails and refresh its IDs.
+/// Returns 1 on success or 0 on invalid input or failure.
+///
+/// # Safety
+/// `db` must be null or a valid uniquely borrowed PhotoDB handle. Borrowed
+/// pointers can become invalid even when this returns 0: the database may
+/// have committed before a later cleanup error.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_write_to_mountpoint(
+    db: *mut RpodlibPhotoDb,
+) -> std::ffi::c_int {
+    catching_opt(0, || {
+        // SAFETY: the caller guarantees a valid unique handle or null.
+        let handle = unsafe { ptr_to_ffi_photodb_mut(db) }?;
+        Some(i32::from(handle.write_status() == 1))
+    })
+}
+
+/// Write a PhotoDB and report whether cleanup failed after commit.
+/// Returns 1 for complete success, 2 for committed with cleanup failure, and
+/// 0 for other failures (including an uncertain rollback).
+///
+/// # Safety
+/// `db` must be null or a valid uniquely borrowed PhotoDB handle. Borrowed
+/// photo and album pointers may become invalid for any return value.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_write_to_mountpoint_status(
+    db: *mut RpodlibPhotoDb,
+) -> std::ffi::c_int {
+    catching_opt(0, || {
+        // SAFETY: the caller guarantees a valid unique handle or null.
+        let handle = unsafe { ptr_to_ffi_photodb_mut(db) }?;
+        Some(handle.write_status())
+    })
+}
+
+/// Return an owned snapshot of retained recovery entries, or null on error.
+/// The snapshot remains valid independently of later PhotoDB writes.
+///
+/// # Safety
+/// `db` must be null or a live PhotoDB handle with shared access.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_recovery_entries(
+    db: *const RpodlibPhotoDb,
+) -> *mut RpodlibPhotoDbRecoveryEntries {
+    catching_opt(std::ptr::null_mut(), || {
+        // SAFETY: the caller provides a live handle or null.
+        let db = unsafe { ptr_to_photodb(db) }?;
+        let entries = db.pending_recovery_entries().ok()?;
+        Some(Box::into_raw(Box::new(entries)).cast())
+    })
+}
+
+/// Count entries in an owned recovery snapshot. Returns zero for null.
+///
+/// # Safety
+/// `entries` must be null or a live snapshot returned by this library.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_recovery_entries_count(
+    entries: *const RpodlibPhotoDbRecoveryEntries,
+) -> usize {
+    catching_opt(0, || {
+        if entries.is_null() {
+            return None;
+        }
+        // SAFETY: snapshots are boxed vectors created by the function above.
+        let entries = unsafe { &*entries.cast::<Vec<crate::photodb::PhotoDbRecoveryEntry>>() };
+        Some(entries.len())
+    })
+}
+
+/// Return 1 for a PhotoDB entry, 2 for a SysInfo entry, or 0 on error.
+///
+/// # Safety
+/// `entries` must be null or a live snapshot returned by this library.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_recovery_entry_kind(
+    entries: *const RpodlibPhotoDbRecoveryEntries,
+    index: usize,
+) -> std::ffi::c_int {
+    catching_opt(0, || {
+        if entries.is_null() {
+            return None;
+        }
+        // SAFETY: snapshots are boxed vectors created by this library.
+        let entries = unsafe { &*entries.cast::<Vec<crate::photodb::PhotoDbRecoveryEntry>>() };
+        Some(match entries.get(index)?.kind {
+            crate::photodb::PhotoDbRecoveryKind::PhotoDatabase => 1,
+            crate::photodb::PhotoDbRecoveryKind::SysInfo => 2,
+        })
+    })
+}
+
+/// Return the file type observed at snapshot time, without following links.
+/// Returns 1 for a directory, 2 for a regular file, 3 for a symlink, 4 for
+/// another type, or 0 for an invalid argument.
+///
+/// # Safety
+/// `entries` must be null or a live snapshot returned by this library.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_recovery_entry_file_type(
+    entries: *const RpodlibPhotoDbRecoveryEntries,
+    index: usize,
+) -> std::ffi::c_int {
+    catching_opt(0, || {
+        if entries.is_null() {
+            return None;
+        }
+        // SAFETY: snapshots are boxed vectors created by this library.
+        let entries = unsafe { &*entries.cast::<Vec<crate::photodb::PhotoDbRecoveryEntry>>() };
+        Some(match entries.get(index)?.file_type {
+            crate::photodb::PhotoDbRecoveryFileType::Directory => 1,
+            crate::photodb::PhotoDbRecoveryFileType::RegularFile => 2,
+            crate::photodb::PhotoDbRecoveryFileType::Symlink => 3,
+            crate::photodb::PhotoDbRecoveryFileType::Other => 4,
+        })
+    })
+}
+
+/// Return an owned UTF-8 path, or null for an invalid index or non-UTF-8 path.
+/// Free a non-null result with `rpodlib_string_free`.
+///
+/// # Safety
+/// `entries` must be null or a live snapshot returned by this library.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_recovery_entry_path(
+    entries: *const RpodlibPhotoDbRecoveryEntries,
+    index: usize,
+) -> *mut c_char {
+    catching_opt(std::ptr::null_mut(), || {
+        if entries.is_null() {
+            return None;
+        }
+        // SAFETY: snapshots are boxed vectors created by this library.
+        let entries = unsafe { &*entries.cast::<Vec<crate::photodb::PhotoDbRecoveryEntry>>() };
+        CString::new(entries.get(index)?.path.to_str()?)
+            .ok()
+            .map(CString::into_raw)
+    })
+}
+
+/// Read a recovery note into an owned byte buffer. Returns 2 when present,
+/// 1 when absent, and 0 on invalid input or read failure. Free a returned
+/// buffer with `rpodlib_photodb_bytes_free`. See the C header for constraints.
+///
+/// # Safety
+/// `entries` must be null or a live snapshot. `out_data` and `out_len` must be
+/// valid, non-overlapping writable pointers that do not alias the snapshot.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_recovery_entry_read_note(
+    entries: *const RpodlibPhotoDbRecoveryEntries,
+    index: usize,
+    out_data: *mut *mut u8,
+    out_len: *mut usize,
+) -> std::ffi::c_int {
+    catching_opt(0, || {
+        // SAFETY: every non-null output is writable and the outputs do not overlap.
+        unsafe {
+            if !out_data.is_null() {
+                *out_data = std::ptr::null_mut();
+            }
+            if !out_len.is_null() {
+                *out_len = 0;
+            }
+        }
+        if out_data.is_null() || out_len.is_null() || entries.is_null() {
+            return None;
+        }
+        // SAFETY: snapshots are boxed vectors created by this library.
+        let entries = unsafe { &*entries.cast::<Vec<crate::photodb::PhotoDbRecoveryEntry>>() };
+        match entries.get(index)?.read_note().ok()? {
+            None => Some(1),
+            Some(bytes) => {
+                let mut bytes = bytes.into_boxed_slice();
+                let len = bytes.len();
+                let data = bytes.as_mut_ptr();
+                std::mem::forget(bytes);
+                // SAFETY: the caller provides valid non-overlapping writable outputs.
+                unsafe {
+                    *out_data = data;
+                    *out_len = len;
+                }
+                Some(2)
+            }
+        }
+    })
+}
+
+/// Classify the ending of raw recovery-note bytes. Returns 0 on invalid input,
+/// 1 for no end marker, 2 for the end marker, and 3 for truncation followed
+/// by the end marker. This does not validate the contents or retained files.
+///
+/// # Safety
+/// `data` must point to `len` readable bytes, or be null when `len` is zero.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_recovery_note_ending(
+    data: *const u8,
+    len: usize,
+) -> std::ffi::c_int {
+    catching_opt(0, || {
+        // SAFETY: the caller provides readable bytes or a null empty input.
+        let note = unsafe { bytes_from_raw(data, len) }?;
+        Some(
+            match crate::photodb::PhotoDbRecoveryNoteEnding::classify(note) {
+                crate::photodb::PhotoDbRecoveryNoteEnding::NoEndMarker => 1,
+                crate::photodb::PhotoDbRecoveryNoteEnding::EndMarker => 2,
+                crate::photodb::PhotoDbRecoveryNoteEnding::Truncated => 3,
+            },
+        )
+    })
+}
+
+/// Free an owned recovery snapshot. Null is a no-op./// Free an owned recovery snapshot. Null is a no-op.
+///
+/// # Safety
+/// `entries` must be null or an unfreed snapshot returned by this library.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_recovery_entries_free(
+    entries: *mut RpodlibPhotoDbRecoveryEntries,
+) {
+    if !entries.is_null() {
+        // SAFETY: the pointer was created from a boxed vector and is freed once.
+        drop(unsafe { Box::from_raw(entries.cast::<Vec<crate::photodb::PhotoDbRecoveryEntry>>()) });
+    }
+}
+
+/// Queue a copy of changed device information for the next ordinary PhotoDB
+/// write. Passing a null `info` clears the pending copy. Returns 1 on success.
+/// A failed database or SysInfo write leaves the copy pending for retry.
+///
+/// # Safety
+/// `db` must be a live uniquely borrowed PhotoDB handle or null. `info` must
+/// be null or a live FlatSysInfo handle with shared access.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_set_pending_sysinfo(
+    db: *mut RpodlibPhotoDb,
+    info: *const RpodlibFlatSysInfo,
+) -> std::ffi::c_int {
+    catching_opt(0, || {
+        // SAFETY: the caller guarantees valid handles or null.
+        let handle = unsafe { ptr_to_ffi_photodb_mut(db) }?;
+        let info = if info.is_null() {
+            None
+        } else {
+            Some(unsafe { ptr_to_flat_sysinfo(info) }?)
+        };
+        handle.pending_sysinfo.set(info);
+        Some(1)
+    })
+}
+
+/// Returns 1 if changed SysInfo is queued, otherwise 0.
+///
+/// # Safety
+/// `db` must be null or a live PhotoDB handle with shared access.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_has_pending_sysinfo(
+    db: *const RpodlibPhotoDb,
+) -> std::ffi::c_int {
+    catching_opt(0, || {
+        if db.is_null() {
+            return None;
+        }
+        // SAFETY: the caller provides a live handle with shared access.
+        let handle = unsafe { &*db.cast::<FfiPhotoDb>() };
+        Some(i32::from(handle.pending_sysinfo.is_pending()))
+    })
+}
+
+/// Write with explicitly changed device information and separate commit status.
+/// Returns 0 on database failure, 1 on complete success, 2 on PhotoDB cleanup
+/// failure, 3 on SysInfo failure, or 4 when both post-commit steps failed.
+/// The PhotoDB has committed for results 1 through 4.
+///
+/// # Safety
+/// `db` must be a live uniquely borrowed PhotoDB handle and `info` a live
+/// FlatSysInfo handle with shared access, or either may be null.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_write_with_sysinfo_status(
+    db: *mut RpodlibPhotoDb,
+    info: *const RpodlibFlatSysInfo,
+) -> std::ffi::c_int {
+    catching_opt(0, || {
+        // SAFETY: the caller guarantees valid handles or null.
+        let handle = unsafe { ptr_to_ffi_photodb_mut(db) }?;
+        let Some(info) = (unsafe { ptr_to_flat_sysinfo(info) }) else {
+            handle.last_write_error = Some("SysInfo handle is null".into());
+            return Some(0);
+        };
+        Some(handle.write_with_sysinfo_status(info))
+    })
+}
+
+/// Return an owned copy of the most recent write error, or NULL if the last
+/// write succeeded, no write has run, the handle is NULL, or allocation fails.
+/// Free a non-NULL result with [`rpodlib_string_free`].
+///
+/// # Safety
+/// `db` must be null or a live PhotoDB handle with shared access.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_last_write_error(
+    db: *const RpodlibPhotoDb,
+) -> *mut c_char {
+    catching_opt(std::ptr::null_mut(), || {
+        if db.is_null() {
+            return None;
+        }
+        // SAFETY: the caller provides a live handle with shared access.
+        let handle = unsafe { &*db.cast::<FfiPhotoDb>() };
+        let message = handle.last_write_error.as_ref()?.replace('\0', "\\0");
+        CString::new(message).ok().map(CString::into_raw)
+    })
+}
+
+/// Set PhotoDB byte order: 0 is little-endian and 1 is big-endian.
+/// Returns 1 on success or 0 on invalid input.
+///
+/// # Safety
+/// `db` must be null or a valid uniquely borrowed PhotoDB handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_set_byte_order(
+    db: *mut RpodlibPhotoDb,
+    order: std::ffi::c_int,
+) -> std::ffi::c_int {
+    catching_opt(0, || {
+        // SAFETY: the caller guarantees a valid unique handle or null.
+        let db = unsafe { ptr_to_photodb_mut(db) }?;
+        db.byte_order = match order {
+            0 => crate::image::ByteOrder::Little,
+            1 => crate::image::ByteOrder::Big,
+            _ => return None,
+        };
+        Some(1)
+    })
+}
+
+/// Add a pending file-backed photo and return its index, or SIZE_MAX on error.
+///
+/// # Safety
+/// `db` must be a valid uniquely borrowed handle or null; `filename` must be
+/// null or a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_add_photo_from_file(
+    db: *mut RpodlibPhotoDb,
+    filename: *const c_char,
+    position: i32,
+    rotation: u32,
+) -> usize {
+    catching_opt(usize::MAX, || {
+        // SAFETY: the caller provides a unique handle and a valid C string or null.
+        let db = unsafe { ptr_to_photodb_mut(db) }?;
+        let filename = unsafe { cstr_to_str(filename) }?;
+        let mut thumb = Thumb::new_from_file(filename);
+        thumb.set_rotation(rotation);
+        db.add_pending_photo(thumb, position).ok()
+    })
+}
+
+/// Add a pending memory-backed photo and return its index, or SIZE_MAX on error.
+///
+/// # Safety
+/// `db` must be a valid uniquely borrowed handle or null; `data` must point to
+/// `len` readable bytes or be null.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_add_photo_from_data(
+    db: *mut RpodlibPhotoDb,
+    data: *const u8,
+    len: usize,
+    position: i32,
+    rotation: u32,
+) -> usize {
+    catching_opt(usize::MAX, || {
+        // SAFETY: the caller supplies a unique handle and readable bytes or null.
+        let db = unsafe { ptr_to_photodb_mut(db) }?;
+        let data = unsafe { bytes_from_raw(data, len) }?;
+        let mut thumb = Thumb::new_from_data(data);
+        thumb.set_rotation(rotation);
+        db.add_pending_photo(thumb, position).ok()
     })
 }
 
@@ -10010,8 +10715,16 @@ pub struct RpodlibOwnedPhotoAlbum {
     _opaque: [u8; 0],
 }
 
-fn owned_album_into_ptr(album: PhotoAlbum) -> *mut RpodlibOwnedPhotoAlbum {
-    Box::into_raw(Box::new(album)).cast()
+struct FfiOwnedPhotoAlbum {
+    album: PhotoAlbum,
+    origin: Option<std::sync::Weak<()>>,
+}
+
+fn owned_album_into_ptr(
+    album: PhotoAlbum,
+    origin: Option<std::sync::Weak<()>>,
+) -> *mut RpodlibOwnedPhotoAlbum {
+    Box::into_raw(Box::new(FfiOwnedPhotoAlbum { album, origin })).cast()
 }
 
 /// # Safety
@@ -10021,7 +10734,8 @@ unsafe fn owned_album_from_ptr(ptr: *mut RpodlibOwnedPhotoAlbum) -> Option<Photo
         return None;
     }
     // SAFETY: non-null pointers originate from `owned_album_into_ptr`.
-    Some(*unsafe { Box::from_raw(ptr.cast::<PhotoAlbum>()) })
+    let owned = unsafe { Box::from_raw(ptr.cast::<FfiOwnedPhotoAlbum>()) };
+    Some(owned.album)
 }
 
 /// Create a standalone album named `name` with `album_type = 2` (normal).
@@ -10042,7 +10756,7 @@ pub unsafe extern "C" fn rpodlib_photodb_photoalbum_new(
     catching_opt(std::ptr::null_mut(), || {
         // SAFETY: per caller contract.
         let s = unsafe { cstr_to_str(name) }?;
-        Some(owned_album_into_ptr(PhotoAlbum::new(s)))
+        Some(owned_album_into_ptr(PhotoAlbum::new(s), None))
     })
 }
 
@@ -10054,21 +10768,128 @@ pub unsafe extern "C" fn rpodlib_photodb_photoalbum_new(
 /// `album` must be null or produced by [`rpodlib_photodb_photoalbum_new`] and
 /// not yet freed or consumed by [`rpodlib_photodb_album_add`].
 #[no_mangle]
-pub unsafe extern "C" fn rpodlib_photodb_photoalbum_free(
-    album: *mut RpodlibOwnedPhotoAlbum,
-) {
+pub unsafe extern "C" fn rpodlib_photodb_photoalbum_free(album: *mut RpodlibOwnedPhotoAlbum) {
     catching((), || {
         // SAFETY: per caller contract.
         let _ = unsafe { owned_album_from_ptr(album) };
     })
 }
 
+/// Return the number of members in an owned, detached album. NULL returns 0.
+///
+/// # Safety
+/// `album` must be null or a live owned album handle that has not been consumed.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_owned_album_member_count(
+    album: *const RpodlibOwnedPhotoAlbum,
+) -> usize {
+    catching_opt(0, || {
+        if album.is_null() {
+            return None;
+        }
+        // SAFETY: the caller supplies a live owned album handle.
+        Some(
+            unsafe { &*album.cast::<FfiOwnedPhotoAlbum>() }
+                .album
+                .members
+                .len(),
+        )
+    })
+}
+
+/// Return 1 if an owned album member can be reattached to this database.
+/// Returns 0 for a removed member, a foreign database, NULL, or an invalid index.
+///
+/// # Safety
+/// Both pointers must be null or live, unmodified handles from this library.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_owned_album_member_is_live(
+    db: *const RpodlibPhotoDb,
+    album: *const RpodlibOwnedPhotoAlbum,
+    index: usize,
+) -> std::ffi::c_int {
+    catching_opt(0, || {
+        if db.is_null() || album.is_null() {
+            return None;
+        }
+        // SAFETY: the caller supplies live handles with shared access.
+        let handle = unsafe { &*db.cast::<FfiPhotoDb>() };
+        // SAFETY: the caller supplies a live owned album handle.
+        let album = unsafe { &*album.cast::<FfiOwnedPhotoAlbum>() };
+        let member = album.album.members.get(index)?;
+        let live: std::collections::HashSet<_> = handle.db.photos.iter().map(Arc::as_ptr).collect();
+        Some(i32::from(
+            handle.resolve_album_member(member, &live).is_some(),
+        ))
+    })
+}
+
+/// Remove all owned-album members that cannot be reattached to `db`.
+/// Returns the number removed, or `SIZE_MAX` for NULL input or a different
+/// origin handle. On failure the album is unchanged. Surviving memberships
+/// keep their order and the photos in `db` are not modified.
+///
+/// # Safety
+/// `db` must be null or a live PhotoDB handle with shared access. `album`
+/// must be null or a uniquely borrowed live owned-album handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_owned_album_prune_stale(
+    db: *const RpodlibPhotoDb,
+    album: *mut RpodlibOwnedPhotoAlbum,
+) -> usize {
+    catching_opt(usize::MAX, || {
+        if db.is_null() || album.is_null() {
+            return None;
+        }
+        // SAFETY: the caller supplies a live PhotoDB handle with shared access.
+        let handle = unsafe { &*db.cast::<FfiPhotoDb>() };
+        // SAFETY: the caller supplies unique access to a live owned album.
+        let owned = unsafe { &mut *album.cast::<FfiOwnedPhotoAlbum>() };
+        if let Some(origin) = &owned.origin {
+            if !std::sync::Weak::ptr_eq(origin, &Arc::downgrade(&handle.identity)) {
+                return None;
+            }
+        }
+        let live: std::collections::HashSet<_> = handle.db.photos.iter().map(Arc::as_ptr).collect();
+        let before = owned.album.members.len();
+        owned
+            .album
+            .members
+            .retain(|member| handle.resolve_album_member(member, &live).is_some());
+        Some(before - owned.album.members.len())
+    })
+}
+
+/// Remove one member by index from an owned, detached album.
+/// Returns 1 on success, or 0 for NULL or an out-of-range index.
+///
+/// # Safety
+/// `album` must be null or a uniquely borrowed live owned album handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_owned_album_remove_member(
+    album: *mut RpodlibOwnedPhotoAlbum,
+    index: usize,
+) -> std::ffi::c_int {
+    catching_opt(0, || {
+        if album.is_null() {
+            return None;
+        }
+        // SAFETY: the caller supplies unique access to a live owned album.
+        let owned = unsafe { &mut *album.cast::<FfiOwnedPhotoAlbum>() };
+        if index >= owned.album.members.len() {
+            return None;
+        }
+        owned.album.members.remove(index);
+        Some(1)
+    })
+}
+
 /// Add the standalone album `album` to `db` at position `pos` (0-based).
 /// Pass `pos = -1` to append at the end.
 ///
-/// Ownership of `album` is transferred to the database; the handle must not
-/// be used or freed afterwards.  Returns the resulting album index on success,
-/// or `SIZE_MAX` on NULL input.
+/// On success ownership of `album` transfers to the database. On failure it
+/// remains owned by the caller. Returns the album index, or `SIZE_MAX` for
+/// NULL input or a member that no longer belongs to this database.
 ///
 /// Mirrors `itdb_photodb_photoalbum_add()` from `itdb_photoalbum.c`.
 ///
@@ -10082,9 +10903,19 @@ pub unsafe extern "C" fn rpodlib_photodb_album_add(
     pos: i32,
 ) -> usize {
     catching_opt(usize::MAX, || {
-        let db = unsafe { ptr_to_photodb_mut(db) }?;
-        // SAFETY: per caller contract.
-        let a = unsafe { owned_album_from_ptr(album) }?;
+        // SAFETY: the caller supplies a unique live database handle or null.
+        let handle = unsafe { ptr_to_ffi_photodb_mut(db) }?;
+        if album.is_null() {
+            return None;
+        }
+        // SAFETY: the caller supplies a live, uniquely owned album handle.
+        // Validate first, so failure leaves both the album and database intact.
+        let owned = unsafe { &*album.cast::<FfiOwnedPhotoAlbum>() };
+        let members = handle.resolve_album_members(&owned.album)?;
+        // SAFETY: validation succeeded and ownership is now transferred.
+        let mut a = unsafe { owned_album_from_ptr(album) }?;
+        a.members = members;
+        let db = &mut handle.db;
         db.add_album(a, pos);
         Some(if pos < 0 || pos as usize >= db.photo_albums.len() {
             db.photo_albums.len() - 1
@@ -10111,12 +10942,15 @@ pub unsafe extern "C" fn rpodlib_photodb_album_unlink(
     album_idx: usize,
 ) -> *mut RpodlibOwnedPhotoAlbum {
     catching_opt(std::ptr::null_mut(), || {
-        let db = unsafe { ptr_to_photodb_mut(db) }?;
-        if album_idx >= db.photo_albums.len() {
+        let handle = unsafe { ptr_to_ffi_photodb_mut(db) }?;
+        if album_idx >= handle.db.photo_albums.len() {
             return None;
         }
-        let album = db.photo_albums.remove(album_idx);
-        Some(owned_album_into_ptr(album))
+        let album = handle.db.photo_albums.remove(album_idx);
+        Some(owned_album_into_ptr(
+            album,
+            Some(Arc::downgrade(&handle.identity)),
+        ))
     })
 }
 
@@ -10274,9 +11108,7 @@ pub unsafe extern "C" fn rpodlib_iphone_start_sync(
 /// has not yet been freed.
 #[cfg(feature = "iphone")]
 #[no_mangle]
-pub unsafe extern "C" fn rpodlib_iphone_stop_sync(
-    ctx: *mut RpodlibIphoneSyncCtx,
-) -> i32 {
+pub unsafe extern "C" fn rpodlib_iphone_stop_sync(ctx: *mut RpodlibIphoneSyncCtx) -> i32 {
     catching_opt(0, || {
         if ctx.is_null() {
             return None;
@@ -10484,19 +11316,13 @@ mod tests_photodb_ffi {
         );
         assert!(unsafe { rpodlib_photoalbum_member_at(std::ptr::null(), 0) }.is_null());
         // Owned album lifecycle null guards.
-        assert!(
-            unsafe { rpodlib_photodb_photoalbum_new(std::ptr::null()) }.is_null()
-        );
+        assert!(unsafe { rpodlib_photodb_photoalbum_new(std::ptr::null()) }.is_null());
         unsafe { rpodlib_photodb_photoalbum_free(std::ptr::null_mut()) };
         assert_eq!(
-            unsafe {
-                rpodlib_photodb_album_add(std::ptr::null_mut(), std::ptr::null_mut(), -1)
-            },
+            unsafe { rpodlib_photodb_album_add(std::ptr::null_mut(), std::ptr::null_mut(), -1) },
             usize::MAX
         );
-        assert!(
-            unsafe { rpodlib_photodb_album_unlink(std::ptr::null_mut(), 0) }.is_null()
-        );
+        assert!(unsafe { rpodlib_photodb_album_unlink(std::ptr::null_mut(), 0) }.is_null());
     }
 
     // -------------------------------------------------------------------------
@@ -10509,9 +11335,66 @@ mod tests_photodb_ffi {
         let a = unsafe { rpodlib_photodb_photoalbum_new(name.as_ptr()) };
         assert!(!a.is_null());
         // Check it has album_type = 2 (normal).
-        let borrowed_a = a.cast::<PhotoAlbum>();
-        assert_eq!(unsafe { (*borrowed_a).album_type }, 2);
+        let borrowed_a = a.cast::<FfiOwnedPhotoAlbum>();
+        assert_eq!(unsafe { (*borrowed_a).album.album_type }, 2);
         unsafe { rpodlib_photodb_photoalbum_free(a) };
+    }
+
+    #[test]
+    fn owned_photoalbum_member_operations_validate_inputs() {
+        let name = CString::new("Empty").unwrap();
+        // SAFETY: the string is live; the returned owned handle is freed once.
+        unsafe {
+            assert_eq!(
+                rpodlib_photodb_write_to_mountpoint_status(std::ptr::null_mut()),
+                0
+            );
+            assert!(rpodlib_photodb_last_write_error(std::ptr::null()).is_null());
+            assert_eq!(
+                rpodlib_photodb_owned_album_member_count(std::ptr::null()),
+                0
+            );
+            assert_eq!(
+                rpodlib_photodb_owned_album_member_is_live(std::ptr::null(), std::ptr::null(), 0),
+                0
+            );
+            assert_eq!(
+                rpodlib_photodb_owned_album_prune_stale(std::ptr::null(), std::ptr::null_mut()),
+                usize::MAX
+            );
+            assert_eq!(
+                rpodlib_photodb_owned_album_remove_member(std::ptr::null_mut(), 0),
+                0
+            );
+            let album = rpodlib_photodb_photoalbum_new(name.as_ptr());
+            assert!(!album.is_null());
+            assert_eq!(rpodlib_photodb_owned_album_member_count(album), 0);
+            assert_eq!(rpodlib_photodb_owned_album_remove_member(album, 0), 0);
+            rpodlib_photodb_photoalbum_free(album);
+        }
+    }
+
+    #[test]
+    fn owned_album_prune_rejects_replaced_origin_handle() {
+        let name = CString::new("Detached").unwrap();
+        // SAFETY: all handles are live, uniquely used, and freed once.
+        unsafe {
+            let first = rpodlib_photodb_new();
+            let album = rpodlib_photodb_photoalbum_new(name.as_ptr());
+            assert_eq!(rpodlib_photodb_owned_album_prune_stale(first, album), 0);
+            assert_eq!(rpodlib_photodb_album_add(first, album, -1), 0);
+            let detached = rpodlib_photodb_album_unlink(first, 0);
+            assert!(!detached.is_null());
+            rpodlib_photodb_free(first);
+            let second = rpodlib_photodb_new();
+            assert_eq!(
+                rpodlib_photodb_owned_album_prune_stale(second, detached),
+                usize::MAX
+            );
+            assert_eq!(rpodlib_photodb_owned_album_member_count(detached), 0);
+            rpodlib_photodb_photoalbum_free(detached);
+            rpodlib_photodb_free(second);
+        }
     }
 
     #[test]

@@ -341,9 +341,10 @@ metadata on write.
   is what libgpod wants for timestamp correction.
 - The final ±12-hour range guard mirrors the C code; out-of-range values cause
   `read_prefs_timezone` to return `None`.
-- The host-timezone fallback (used when the device Preferences file is absent
-  or unrecognised) is left to callers; `read_prefs_timezone` returns `None`
-  instead of falling back.
+- `read_prefs_timezone` returns `None` when preferences cannot be used.
+  PhotoDB pending-photo timestamps then use the host timezone: the current
+  local offset on Unix and the CRT standard-time offset on Windows, matching
+  the respective libgpod branches. Other callers must apply their own fallback.
 
 ## iTunesDB Parity Decisions
 
@@ -1791,3 +1792,248 @@ in-place; C callers rely on this side effect.  These two wrappers close that gap
 
 **490 tests passing** after this slice.  Clippy clean for both `cargo clippy` and
 `cargo clippy --features iphone`.
+
+## Compressed mountpoint writer
+
+The mountpoint writer now stages and installs a signed iTunesCDB and SQLite
+companions for devices reporting SQLite support. It reads post-processing SQL
+from SysInfoExtended, or from lockdown for iPhone-family devices with the
+`iphone` feature, and associates existing ArtworkDB IDs with tracks. Pending
+artwork is decoded and staged with the database and thumbnail files. Set
+`RPODLIB_GDK_PIXBUF_PATH` and `RPODLIB_GOBJECT_PATH` to trusted library paths;
+some installations also need `GDK_PIXBUF_MODULE_FILE` configured. The mutable
+`write_to_mountpoint_and_refresh` helper updates track IDs and clears pending
+artwork after a successful write. The shared write method leaves the caller's
+pending state unchanged.
+
+Library sorting uses ICU with the host locale environment unless
+`RPODLIB_GLIB_PATH` names an absolute path to a trusted GLib shared library;
+in that case it calls `g_utf8_collate` in the current process locale. ICU and
+GLib may produce different ordering for some locales. Installation rolls back ordinary
+rename failures, but cannot atomically replace all files across process or
+power interruption. The mounted-device test uses a synthetic fixture; real
+device and full C-writer differential validation remain outstanding.
+
+The thumbnail builder supports RGB565, RGB555, recursive RGB555, RGB888, I420
+and UYVY, subject to the layout restrictions checked by the packers. YUV
+padding is black and I420's unused tail is zero-filled; the C writer leaves
+these bytes uninitialized. I420 reads the actual source row stride, unlike
+the C writer. RGB888 retains libgpod's pixel truncation.
+Generated files split at libgpod's size threshold. Existing artwork can be
+merged when its database round-trips losslessly; thumbnail files are preserved.
+Mountpoint writes can replace shared track artwork, retaining the old record
+under a surviving track's ID. Ownership can move through chains of referenced
+records; stale records are removed only if their owner slot is needed. Duplicate
+or missing persistent track IDs, duplicate ArtworkDB ownership, and dangling
+artwork references are rejected before installation.
+On sparse-artwork devices, pending images with the same album and matching
+memory bytes or file path share one new artwork ID. File and memory sources
+are kept separate, as in libgpod. Album matching uses the prefix before any
+NUL byte, matching libgpod's C-string handling. File paths are compared in
+their original representation rather than normalizing `.` components.
+When writing a device that lacks sparse artwork support, existing shared
+references receive separate artwork IDs and records; the records can continue
+to point to the same existing thumbnail bytes.
+Removing artwork from a record owner stages an ArtworkDB update even without
+new images, moving the record to a surviving shared track or removing the
+record when unreferenced. This path does not require the GdkPixbuf bridge.
+The same reconciliation runs when an artwork-owning track has been deleted,
+and non-sparse devices split shared records on a write without new images.
+The C ABI exposes `rpodlib_track_artwork_id` to inspect refreshed IDs after
+`rpodlib_itunesdb_write_to_mountpoint_and_refresh`.
+Recursive RGB555 also accepts odd square and aligned layouts. For aligned
+layouts, its otherwise out-of-bounds C output tail is deterministically zeroed.
+I420 supports odd sizes, and UYVY supports odd heights, using libgpod's
+overlapping offsets; these layouts can lose color data. Odd-width UYVY remains
+unsupported because libgpod's implementation accesses beyond its buffer.
+`pack_uyvy_padded_canvas` separately supports an odd logical canvas by
+returning even physical dimensions and black padding. It is not automatically
+installed for an odd-sized device format, whose expected layout is unknown.
+`IthmbBuilder::push_logical_uyvy` and `push_thumb_logical_uyvy` can prepare
+such an image when the caller supplies an even physical device format whose
+dimensions match the padded canvas. Mountpoint writes can also use an explicit
+`ItunesDb::uyvy_logical_sizes` entry, or the C ABI setter
+`rpodlib_itunesdb_set_uyvy_logical_size`, to generate it automatically. The
+setting is runtime-only and must be reapplied after parsing. The thumbnail
+metadata retains the logical image dimensions; automatic discovery does not
+infer that mapping.
+Pending artwork is also staged with noncompressed iTunesDB writes. Experimental formats remain unsupported,
+as they are in libgpod's writer. The C differential tests cover
+pixel packers, GdkPixbuf transformations, the iTunesCDB compression envelope
+and GLib collation; they do not exercise the full C database writer or device
+signatures.
+
+## PhotoDB mountpoint writes
+
+Removing a photo from a non-master album removes its first membership, as in
+libgpod; removal from the master removes all album memberships for that photo.
+Deleting an album with its photos deduplicates photo identities before removing
+memberships across the library. C ABI albums detached and reattached to the
+same handle preserve references across writes and photo renumbering, including
+when multiple albums are detached and reattached at different times; a removed
+photo is never rebound to a different photo by its reused ID. Reattaching an
+album with a removed member fails without consuming the owned album or changing
+the database. The C ABI can count members, check whether each can be rebound,
+remove one member, or prune all stale members before retrying reattachment.
+Pruning a detached album with a different PhotoDB handle fails without changing
+its members. This also applies
+when cleanup fails after the database commits; C borrowed pointers can be
+invalidated even when the write returns failure. Rust and C status-returning
+write methods distinguish a completed write from a committed write with cleanup
+failure; other errors can include an uncertain rollback. The C ABI exposes an
+owned copy of the last write error, and cleanup errors identify the affected
+thumbnail path. Staging-file and staging-directory cleanup failures are also
+reported, with their paths, rather than silently ignored. Post-commit diagnostics
+include up to eight thumbnail failures, a count of further failures, and any
+staging cleanup failure. A compiled C caller
+loads the shared library and exercises initialization, owned albums, statuses,
+and error-string ownership. Rust callers can
+pass detached albums to `write_to_mountpoint_with_detached_albums` on every
+write while they are detached to refresh their members by identity. They can
+use `try_add_album` to reject stale members without losing the detached album,
+and `prune_detached_album` to remove members no longer present before retrying.
+The queued SysInfo and detached-album path is tested with simultaneous committed
+thumbnail-cleanup and SysInfo failures, followed by a successful retry.
+Rust albums do not retain an originating database marker.
+
+`PhotoDb::parse_from_mountpoint` and `PhotoDb::write_to_mountpoint` support
+album and metadata updates and generate pending file or memory thumbnails
+using device photo formats and the configured GdkPixbuf bridge. Adding a photo
+rejects case-colliding device `Preferences` files instead of choosing an
+arbitrary timezone; absent preferences still use the host fallback. The writer
+validates existing thumbnail paths and ranges, rejects ambiguous case-colliding
+`Photos`, `Thumbs`, and device parent directories before writing, rejects
+ambiguous `SysInfoExtended` capability files before format discovery, rejects
+ambiguous flat `SysInfo` names when discovering formats without an override,
+case-colliding thumbnail names that the write may read or retire, and reports
+up to eight thumbnail-name collisions at once,
+assigns photo and album IDs,
+stages the database, and compacts referenced thumbnail files by streaming a
+disk snapshot and live slots to a replacement. It removes the original only
+after installing the database and checking that the source still matches the
+snapshot. Compaction uses the device format's padded slot size when known;
+the recorded image size can be smaller (for example Touch format 3004).
+Unlike libgpod's size-based in-place rearrangement, this preserves those padded
+slots. Previously referenced thumbnail files with no remaining photos are
+retired after the same checks. For device-advertised photo formats the writer
+also scans indices 0 through 49 for unreferenced `F<format>_<index>.ithmb`
+files, matching libgpod's orphan discovery. Unknown formats, out-of-range
+indices, and non-regular files are left untouched. If format discovery fails
+on a metadata-only write, only previously referenced files are considered.
+Empty on-device thumbnail lists can be written without a thumbnail directory.
+Loading a mountpoint with a Photos directory but no database initializes an
+empty Photo Library for the first write. A database with neither photos nor
+albums gets the same album while retaining parsed format records. Corrupt
+existing databases and non-file database entries are rejected; both loading
+and installation check case-repaired names without following dangling symlinks,
+and reject multiple case-equivalent Photo Database entries.
+Device photo format records are added on metadata-only writes as well as when
+generating thumbnails; repeated device records retain their multiplicity without
+growing on each write, including distinct sizes with the same format ID.
+Device records follow device order, with pre-existing extra or conflicting
+records retained afterward in their original relative order, including
+advertised records with a zero dimension. Pending generation rejects
+zero dimensions and conflicting sizes,
+including a conflict in any duplicate record for the same format.
+Pending thumbnails append to an existing fully referenced, compatible file
+when possible; records use the resulting offsets. The writer snapshots that
+file and rolls back an append on ordinary installation failure when its
+contents still match. If database rollback is uncertain, generated thumbnails
+and staging snapshots are retained even if the backup path is no longer visible.
+A retained `recovery.txt` records the observed states of the database target,
+staged replacement, and backup, maps numbered snapshots to their source paths,
+and records append lengths, which appends were attempted, whether each rollback
+was restored, failed or uncertain, or not attempted, and generated-file cleanup
+outcomes and individual failure reasons, including those omitted from the bounded
+write error. When staging cleanup leaves a directory after a PhotoDB or SysInfo
+write, the writer also attempts a recovery note identifying whether the commit
+was confirmed and recording the remaining files. Notes record the triggering
+installation or cleanup failure, with control characters escaped. If staging
+cleanup fails after commit, the note also records each thumbnail source cleanup
+outcome and failure reason, including failures omitted from the bounded write
+error, subject to the note size limit. Snapshot observations include
+whether the files still exist after cleanup. Existing case-equivalent notes are
+never overwritten or duplicated; note reads repair a single differently cased
+name and reject ambiguous case-equivalent names. An independent C selection
+model is compared with retained-stage reads and queued detached-album retries
+in both byte orders; the real two-name fixture needs a case-sensitive filesystem.
+Generated notes are bounded to the public 1 MiB read limit. If details do not
+fit, the note explicitly says it was truncated and the writer stops collecting
+further thumbnail observations; inspect retained files for omitted details. Newly generated notes include an end marker; its absence can
+indicate an interrupted note write. Older notes do not have this marker, and
+all notes remain advisory because the files can change after observation. Rust
+and C expose the exact end and truncation markers and an ending classifier for
+inspecting raw note bytes. Classification does not establish a note's origin or
+the current state of retained files. The note's path appears in the write error, and a failure to
+write it is reported separately. Failed-write cleanup checks generated and compacted
+outputs against their planned bytes before removal and retains changed files
+and snapshots. An attempted append may have completed only partially; verify
+retained files before recovery. When a file needs compaction, pending slots can be
+appended to its staged replacement; the replacement has a new filename and
+the retained and new photo references are updated together.
+New thumbnail files are split at the libgpod threshold and installed with the
+database. If an earlier generated file is partially consumed by an append,
+later generated slots fill its remaining capacity before rolling over again.
+Pending slots can continue across multiple compatible existing files, including
+staged compacted replacements, and repeated appends to one file are combined.
+If a generated batch is fully absorbed, later batches can reuse its vacant
+filename. Rollover advances through generated buffers without repeatedly
+copying the entire remaining tail. The padded rollover integration test also
+checks queued SysInfo and detached-album recovery after a retained stage,
+compares case-repaired note selection, truncated-note classification and the
+retried slot with C models, and on Windows also injects a failed database
+installation.
+Files referenced only by removed photos are retired instead of being reused as
+append targets. Since retirement is staged until the database is installed,
+new files can receive different indices from libgpod's in-place orphan cleanup. Power loss may leave trailing unreferenced thumbnail data.
+It refuses to replace an existing Photo Database that does not round-trip
+losslessly. The matching C ABI functions are
+`rpodlib_photodb_parse_from_mountpoint` and
+`rpodlib_photodb_write_to_mountpoint`; C callers can add file and memory
+photos and set the byte order. C mountpoint accessors can attach a device to an
+existing or binary-parsed PhotoDB without changing byte order or queued SysInfo;
+callers are responsible for matching the queued information to the device.
+Pending photos retain their source times until a successful device write, which
+converts them using the destination timezone. A provisional timestamp may lie
+outside the 32-bit device range; the destination value is checked at write time.
+Failed writes leave the original pending data intact, and explicit edits to
+the provisional timestamp are kept.
+Tests also cover a committed PhotoDB followed by simultaneous thumbnail cleanup
+and SysInfo failures, ensuring the retry does not convert the timestamps twice.
+Cloned pending libraries are checked independently against devices with
+different timezones, including one blocked by a retained recovery stage.
+`Artwork` has a new pending-time bookkeeping field; Rust struct literals that
+specify every field need to initialize it, or use `..Artwork::default()`. The
+bookkeeping and pending thumbnail sources are in-memory only and do not survive
+binary-only PhotoDB serialization. Callers replacing a pending thumbnail by
+direct field mutation must clear its pending-time bookkeeping and set the
+intended creation date, or remove and re-add the photo. Little-endian and reversed-tag big-endian
+PhotoDBs are parsed and serialized. New databases detect byte order from the
+device at creation; callers can override it. The upstream big-endian filename
+writer uses an uninitialized length, so this port uses the UTF-8 byte length.
+The C PhotoDB writer also persists a device's changed `SysInfo` state. Rust
+callers can explicitly pass a full `FlatSysInfo` to
+`write_to_mountpoint_with_sysinfo_and_status`, or its detached-album variant.
+The supplied model and serial drive photo format discovery before the PhotoDB
+commit; afterward the writer stages and installs `SysInfo`. The returned status
+separates PhotoDB cleanup errors from SysInfo errors, which may themselves follow
+a SysInfo commit or an uncertain rollback. A failed SysInfo rollback retains a
+backup and recovery note. C callers have
+`rpodlib_photodb_write_with_sysinfo_status` and explicit result values for each
+combination. `PhotoDbSysInfoQueue` lets Rust callers retain a copied change
+across database or SysInfo failures; the C handle exposes equivalent queue and
+pending-state functions. A successful SysInfo install clears the queue even if
+thumbnail cleanup fails. Explicit SysInfo writes do not alter an existing C
+queue. This is opt-in: ordinary writes without a queue do not update SysInfo.
+A database write failure does not write SysInfo. Before a new write, retained
+`.rpodlib-photo-` or `.rpodlib-sysinfo-` staging entries must be inspected and
+resolved; the writer does not delete them automatically. Rust callers can list a
+read-only snapshot with `pending_recovery_entries`, including each entry's
+file type without following links. Discovery and write preflight reject invalid
+or case-colliding recovery parents rather than treating them as empty; C callers can use the owned recovery-entries
+snapshot API, even with an in-memory PhotoDB created for a
+mountpoint whose database is missing. Both APIs can read a current regular
+`recovery.txt` as bounded raw bytes; snapshots can be stale and callers must
+prevent concurrent changes to the note, the entry, and its parents. If the Photo Database
+is missing, a retained PhotoDB stage also prevents initializing an empty library. Callers must prevent concurrent device synchronization. Real-device
+and full upstream writer differential validation remain outstanding.

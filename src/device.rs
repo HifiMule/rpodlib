@@ -804,13 +804,12 @@ impl FlatSysInfo {
     ///
     /// Mirrors `itdb_device_write_sysinfo` in `itdb_device.c`.
     pub fn write(&self, mountpoint: impl AsRef<std::path::Path>) -> crate::Result<()> {
-        let dev_dir =
-            crate::paths::get_device_dir(mountpoint.as_ref()).ok_or_else(|| {
-                crate::Error::from(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "Device directory not found",
-                ))
-            })?;
+        let dev_dir = crate::paths::get_device_dir(mountpoint.as_ref()).ok_or_else(|| {
+            crate::Error::from(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Device directory not found",
+            ))
+        })?;
         std::fs::write(dev_dir.join("SysInfo"), self.to_bytes()).map_err(crate::Error::from)
     }
 
@@ -1115,7 +1114,8 @@ mod tests {
 
     #[test]
     fn flat_sysinfo_get_uuid_returns_firewire_guid() {
-        let info = FlatSysInfo::from_bytes(b"FirewireGuid: 0x00112233445566778899aabbccddeeff00112233\n");
+        let info =
+            FlatSysInfo::from_bytes(b"FirewireGuid: 0x00112233445566778899aabbccddeeff00112233\n");
         assert_eq!(
             info.get_uuid(),
             Some("0x00112233445566778899aabbccddeeff00112233")
@@ -1125,12 +1125,11 @@ mod tests {
     #[test]
     fn flat_sysinfo_get_hex_uuid_decodes_correctly() {
         // 40 hex chars = 20 bytes; same test vector as hex_uuid_from_str.
-        let info = FlatSysInfo::from_bytes(
-            b"FirewireGuid: 00112233445566778899aabbccddeeff00112233\n",
-        );
+        let info =
+            FlatSysInfo::from_bytes(b"FirewireGuid: 00112233445566778899aabbccddeeff00112233\n");
         let expected: [u8; 20] = [
-            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99,
-            0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33,
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd,
+            0xee, 0xff, 0x00, 0x11, 0x22, 0x33,
         ];
         assert_eq!(info.get_hex_uuid(), Some(expected));
     }

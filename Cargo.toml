@@ -18,6 +18,12 @@ flate2 = "1"
 wasmi = "0.32"
 idevice = { git = "https://github.com/jkcoxson/idevice", features = ["afc", "notification_proxy", "usbmuxd"], optional = true }
 tokio = { version = "1", features = ["rt", "rt-multi-thread"], optional = true }
+rusqlite = { version = "0.41", features = ["bundled", "functions"] }
+icu_collator = "2"
+icu_locale = "2"
+libloading = "0.8"
+libc = "0.2"
 
 [dev-dependencies]
+cc = "1"
 serde_json = "1"

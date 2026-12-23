@@ -59,7 +59,10 @@ impl<'a> Parser<'a> {
                 ErrorKind::Plist,
                 format!("unexpected closing tag before plist body: </{name}>"),
             )),
-            Event::Text(_) => unreachable!("next_significant_event skips text"),
+            Event::Text(_) => Err(Error::parse(
+                ErrorKind::Plist,
+                "XML document does not begin with a plist element",
+            )),
         }
     }
 

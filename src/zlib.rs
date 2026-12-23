@@ -91,7 +91,7 @@ pub(crate) fn decompress_itunesdb(data: &[u8]) -> Result<Vec<u8>> {
 ///   total_size field at offset 8 to `header_size + compressed_len`.
 ///
 /// Mirrors `itdb_zlib_check_compress_fexp` from `gtkpod-libgpod/src/itdb_zlib.c`.
-pub(crate) fn compress_itunescdb(data: &[u8]) -> Result<Vec<u8>> {
+pub fn compress_itunescdb(data: &[u8]) -> Result<Vec<u8>> {
     if data.len() < MIN_CDB_HEADER {
         return Err(crate::Error::parse(
             ErrorKind::ItunesDb,
