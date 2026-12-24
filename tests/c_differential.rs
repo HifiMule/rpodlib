@@ -34,6 +34,26 @@ use rpodlib::{
     Track,
 };
 
+/// True when the filesystem under `root` treats names that differ only in
+/// case as identical (e.g. APFS default on macOS). Case-collision fixtures
+/// cannot be created there, so tests relying on them must not run.
+#[cfg(unix)]
+fn filesystem_is_case_insensitive(root: &std::path::Path) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static PROBE: AtomicU64 = AtomicU64::new(0);
+    // Unique per call: tests run in threads sharing one process id.
+    let probe = root.join(format!(
+        "rpodlib-case-probe-{}-{}",
+        std::process::id(),
+        PROBE.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&probe).unwrap();
+    std::fs::write(probe.join("RpOdLiB"), b"").unwrap();
+    let insensitive = probe.join("rpodlib").exists();
+    let _ = std::fs::remove_dir_all(&probe);
+    insensitive
+}
+
 fn oracle_path() -> &'static PathBuf {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
     PATH.get_or_init(|| {
@@ -7170,6 +7190,10 @@ fn case_repaired_photo_thumbnail_write_matches_c_name_model() {
 #[test]
 fn case_collision_failure_preserves_detached_album_for_retry() {
     use std::sync::Arc;
+    if filesystem_is_case_insensitive(&std::env::temp_dir()) {
+        eprintln!("skipping: case-collision fixtures need a case-sensitive filesystem");
+        return;
+    }
     assert_eq!(
         run_oracle("photo_case_name_match", b"F10_1.ithmb f10_1.ITHMB"),
         b"1"

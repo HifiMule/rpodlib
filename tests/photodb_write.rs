@@ -20,6 +20,25 @@ use std::sync::Arc;
 
 use rpodlib::{Artwork, IpodThumbItem, PhotoDb, Thumb};
 
+/// True when the filesystem under `root` treats names that differ only in
+/// case as identical (e.g. APFS default on macOS). Case-collision fixtures
+/// cannot be created there, so tests relying on them must not run.
+fn filesystem_is_case_insensitive(root: &std::path::Path) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static PROBE: AtomicU64 = AtomicU64::new(0);
+    // Unique per call: tests run in threads sharing one process id.
+    let probe = root.join(format!(
+        "rpodlib-case-probe-{}-{}",
+        std::process::id(),
+        PROBE.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&probe).unwrap();
+    std::fs::write(probe.join("RpOdLiB"), b"").unwrap();
+    let insensitive = probe.join("rpodlib").exists();
+    let _ = std::fs::remove_dir_all(&probe);
+    insensitive
+}
+
 #[test]
 fn invalid_photo_identity_fails_before_thumbnail_preparation_and_retries() {
     let root = std::env::temp_dir().join(format!(
@@ -417,6 +436,10 @@ fn mountpoint_photo_write_assigns_ids_and_preserves_existing_thumbnails() {
 
 #[test]
 fn mountpoint_database_discovery_rejects_nonfiles_and_repairs_case() {
+    if filesystem_is_case_insensitive(&std::env::temp_dir()) {
+        eprintln!("skipping: case-repair fixtures need a case-sensitive filesystem");
+        return;
+    }
     let root = std::env::temp_dir().join(format!("rpod-photo-discovery-{}", std::process::id()));
     let photos = root.join("Photos");
     std::fs::create_dir_all(&photos).unwrap();
@@ -747,6 +770,10 @@ fn new_photo_database_detects_device_byte_order() {
 #[test]
 fn pending_photo_uses_device_preferences_timezone() {
     use std::time::{SystemTime, UNIX_EPOCH};
+    if filesystem_is_case_insensitive(&std::env::temp_dir()) {
+        eprintln!("skipping: case-repair fixtures need a case-sensitive filesystem");
+        return;
+    }
     let root = std::env::temp_dir().join(format!("rpod-photo-timezone-{}", std::process::id()));
     let device = root.join("iPod_Control/Device");
     std::fs::create_dir_all(&device).unwrap();
@@ -787,6 +814,10 @@ fn pending_photo_uses_device_preferences_timezone() {
 
 #[test]
 fn case_repaired_thumbnail_write_preserves_the_referenced_file() {
+    if filesystem_is_case_insensitive(&std::env::temp_dir()) {
+        eprintln!("skipping: case-repair fixtures need a case-sensitive filesystem");
+        return;
+    }
     let root = std::env::temp_dir().join(format!("rpod-photo-case-{}", std::process::id()));
     let thumbs = root.join("Photos/Thumbs");
     std::fs::create_dir_all(&thumbs).unwrap();
@@ -966,6 +997,10 @@ fn failed_database_write_does_not_change_sysinfo() {
 
 #[test]
 fn changed_sysinfo_rejects_nonfiles_and_preserves_retry() {
+    if filesystem_is_case_insensitive(&std::env::temp_dir()) {
+        eprintln!("skipping: case-repair fixtures need a case-sensitive filesystem");
+        return;
+    }
     let root =
         std::env::temp_dir().join(format!("rpod-photo-sysinfo-nonfile-{}", std::process::id()));
     let device = root.join("iPod_Control/Device");
@@ -1029,6 +1064,10 @@ fn changed_sysinfo_rejects_nonfiles_and_preserves_retry() {
 
 #[test]
 fn retained_photodb_stage_blocks_retry_but_allows_reading_existing_database() {
+    if filesystem_is_case_insensitive(&std::env::temp_dir()) {
+        eprintln!("skipping: case-repair fixtures need a case-sensitive filesystem");
+        return;
+    }
     let root =
         std::env::temp_dir().join(format!("rpod-photo-pending-stage-{}", std::process::id()));
     let device = root.join("iPod_Control/Device");

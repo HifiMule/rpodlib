@@ -21,16 +21,25 @@ use std::path::{Path, PathBuf};
 
 /// Convert a filesystem-style path to libgpod's iTunesDB path form.
 ///
-/// Mirrors `itdb_filename_fs2ipod()`: platform path separators become `:`.
+/// Mirrors `itdb_filename_fs2ipod()`: both `/` and the platform separator
+/// become `:`, so Unix-style paths convert correctly on Windows too.
 pub fn filename_fs_to_ipod(filename: &str) -> String {
-    filename.replace(std::path::MAIN_SEPARATOR, ":")
+    #[cfg(windows)]
+    {
+        filename.replace(['/', '\\'], ":")
+    }
+    #[cfg(not(windows))]
+    {
+        filename.replace('/', ":")
+    }
 }
 
 /// Convert libgpod's iTunesDB path form to a filesystem-style path.
 ///
-/// Mirrors `itdb_filename_ipod2fs()`: `:` becomes the platform path separator.
+/// Mirrors `itdb_filename_ipod2fs()`: `:` becomes `/`, which every supported
+/// platform's filesystem API accepts as a separator.
 pub fn filename_ipod_to_fs(ipod_file: &str) -> String {
-    ipod_file.replace(':', std::path::MAIN_SEPARATOR_STR)
+    ipod_file.replace(':', "/")
 }
 
 /// Resolve a path component-by-component using libgpod's case-repair behavior.

@@ -3370,6 +3370,25 @@ fn insert_index(pos: i32, len: usize) -> usize {
 mod tests {
     use super::*;
 
+    /// True when the filesystem under `root` treats names that differ only in
+    /// case as identical (e.g. APFS default on macOS). Case-collision fixtures
+    /// cannot be created there, so tests relying on them must not run.
+    fn filesystem_is_case_insensitive(root: &std::path::Path) -> bool {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static PROBE: AtomicU64 = AtomicU64::new(0);
+        // Unique per call: tests run in threads sharing one process id.
+        let probe = root.join(format!(
+            "rpodlib-case-probe-{}-{}",
+            std::process::id(),
+            PROBE.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&probe).unwrap();
+        std::fs::write(probe.join("RpOdLiB"), b"").unwrap();
+        let insensitive = probe.join("rpodlib").exists();
+        let _ = std::fs::remove_dir_all(&probe);
+        insensitive
+    }
+
     #[test]
     fn append_prefix_obeys_file_limit_at_slot_boundaries() {
         assert_eq!(append_prefix_len(0, 12, 4, 10), 12);
@@ -7504,6 +7523,10 @@ mod tests {
     fn colliding_flat_sysinfo_blocks_unqueued_format_discovery() {
         use crate::artwork::Thumb;
 
+        if filesystem_is_case_insensitive(&std::env::temp_dir()) {
+            eprintln!("skipping: case-collision fixtures need a case-sensitive filesystem");
+            return;
+        }
         let root =
             std::env::temp_dir().join(format!("rpod-photo-flat-collision-{}", std::process::id()));
         let device = root.join("iPod_Control/Device");
@@ -7558,6 +7581,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn colliding_extended_sysinfo_blocks_queued_write_until_repaired() {
+        if filesystem_is_case_insensitive(&std::env::temp_dir()) {
+            eprintln!("skipping: case-collision fixtures need a case-sensitive filesystem");
+            return;
+        }
         let root = std::env::temp_dir().join(format!(
             "rpod-photo-extended-collision-{}",
             std::process::id()
@@ -7599,6 +7626,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn colliding_thumbnail_directories_block_queued_write_until_repaired() {
+        if filesystem_is_case_insensitive(&std::env::temp_dir()) {
+            eprintln!("skipping: case-collision fixtures need a case-sensitive filesystem");
+            return;
+        }
         let root =
             std::env::temp_dir().join(format!("rpod-photo-thumb-dirs-{}", std::process::id()));
         let photos = root.join("Photos");

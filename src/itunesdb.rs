@@ -5333,7 +5333,7 @@ impl Track {
         let mountpoint = mountpoint.as_ref();
 
         let fs_path = filename_ipod_to_fs(ipod_path);
-        let relative = fs_path.trim_start_matches(std::path::MAIN_SEPARATOR);
+        let relative = fs_path.trim_start_matches('/');
         let direct = mountpoint.join(relative);
         if direct.exists() {
             return Some(direct);
@@ -5378,8 +5378,8 @@ impl Track {
         self.filetype_marker = filetype_marker_from_path(dest_filename);
 
         let mut relative = relative_path.to_string_lossy().into_owned();
-        if !relative.starts_with(std::path::MAIN_SEPARATOR) {
-            relative.insert(0, std::path::MAIN_SEPARATOR);
+        if !relative.starts_with('/') && !relative.starts_with(std::path::MAIN_SEPARATOR) {
+            relative.insert(0, '/');
         }
         self.ipod_path = Some(filename_fs_to_ipod(&relative));
 
