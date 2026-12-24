@@ -1,0 +1,135 @@
+name: Build rpodlib
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - runner: macos-26
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@master
+      - name: Verify release identity
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [ "$RELEASE_TAG" != "v$VERSION" ]; then
+            echo "Tag must be v<version> from Cargo.toml (expected v$VERSION, got $RELEASE_TAG)"
+            exit 1
+          fi
+      - name: Run tests
+        run: cargo test
+      - name: Build cdylib
+        run: cargo build --release
+      - name: Package release archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          RELEASE="rpodlib-${VERSION}"
+          case "$TARGET" in
+            *windows*) LIB="target/release/rpodlib.dll" ;;
+            *darwin*)  LIB="target/release/librpodlib.dylib" ;;
+            *)         LIB="target/release/librpodlib.so" ;;
+          esac
+          STAGE="dist/${RELEASE}-${TARGET}"
+          mkdir -p "$STAGE/include"
+          cp "$LIB" "$STAGE/"
+          cp include/rpodlib.h "$STAGE/include/"
+          cp COPYING "$STAGE/"
+          tar -czf "dist/${RELEASE}-${TARGET}.tar.gz" -C dist "${RELEASE}-${TARGET}"
+          rm -rf "$STAGE"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rpodlib-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - name: Read crate version
+        id: version
+        shell: bash
+        run: echo "version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: rpodlib-*
+          path: dist
+          merge-multiple: true
+      - name: Verify complete release manifest
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          node --input-type=module -e '
+            import { createHash } from "node:crypto";
+            import { execFileSync } from "node:child_process";
+            import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+            const version = process.env.VERSION;
+            const release = `rpodlib-${version}`;
+            const targets = [
+              "x86_64-unknown-linux-gnu",
+              "x86_64-pc-windows-msvc",
+              "x86_64-apple-darwin",
+              "aarch64-apple-darwin"
+            ];
+            const files = readdirSync("dist").filter(name => name.endsWith(".tar.gz"));
+            const missing = targets.filter(target => !files.includes(`${release}-${target}.tar.gz`));
+            if (missing.length > 0) throw new Error(`Missing release assets for: ${missing.join(", ")}`);
+            const manifest = {
+              schemaVersion: 1,
+              release,
+              producerCommit: execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(),
+              targets: Object.fromEntries(targets.map(target => {
+                const asset = `${release}-${target}.tar.gz`;
+                const sha256 = createHash("sha256").update(readFileSync(`dist/${asset}`)).digest("hex");
+                return [target, { asset, sha256 }];
+              }))
+            };
+            writeFileSync("dist/release-manifest.json", JSON.stringify(manifest, null, 2) + "\n");
+          '
+      - name: Publish verified rpodlib assets
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const { owner, repo } = context.repo;
+            const tag = context.ref.replace('refs/tags/', '');
+            const existing = await github.rest.repos.getReleaseByTag({ owner, repo, tag }).catch(error => { if (error.status === 404) return null; throw error; });
+            if (existing) throw new Error('Release already exists: bump the crate version rather than replacing assets');
+            const { data: release } = await github.rest.repos.createRelease({ owner, repo, tag_name: tag, name: tag, draft: true, body: 'Verified rpodlib cdylib archives for HifiMule. See release-manifest.json for SHA-256, build identity and producer commit.' });
+            for (const name of fs.readdirSync('dist')) {
+              const data = fs.readFileSync(path.join('dist', name));
+              await github.rest.repos.uploadReleaseAsset({ owner, repo, release_id: release.id, name, data });
+            }
+            await github.rest.repos.updateRelease({ owner, repo, release_id: release.id, draft: false });
