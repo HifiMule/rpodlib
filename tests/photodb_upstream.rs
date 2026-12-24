@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rpodlib::{
     Artwork, BigEndianStringTag, ByteOrder, FlatSysInfo, IpodThumbItem, PhotoAlbum,
@@ -22,6 +23,661 @@ const FLAT: &[u8] = b"ModelNumStr: MA623\nTestKey: original\n";
 const SLIDESHOW_SONG_ID: i64 = 0x0102_0304_0506_0708;
 const DB_PATH: &str = "Photos/Photo Database";
 const SYSINFO_PATH: &str = "iPod_Control/Device/SysInfo";
+
+#[test]
+fn track_artwork_source_metadata_matches_upstream() {
+    let Some(mut fixture) = Fixture::new("track-artwork") else {
+        return;
+    };
+    let c_mount = fixture.artwork_mount("c");
+    let rust_mount = fixture.artwork_mount("rust");
+    for mount in [&c_mount, &rust_mount] {
+        let mut prefs = vec![0; 2924];
+        prefs[0xb22..0xb24].copy_from_slice(&540i16.to_le_bytes());
+        fs::write(mount.join("iPod_Control/Device/Preferences"), prefs).unwrap();
+    }
+    let image = fixture.root.join("source.png");
+    fs::copy(&fixture.image, &image).unwrap();
+    fixture.image = image;
+    let file = fs::File::options()
+        .write(true)
+        .open(&fixture.image)
+        .unwrap();
+    let file_time = 1_700_000_000;
+    file.set_modified(UNIX_EPOCH + Duration::from_secs(file_time))
+        .unwrap();
+    let source = fs::read(&fixture.image).unwrap();
+    let mac_now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            + 2_082_844_800
+            + 3600
+    };
+    let before = mac_now();
+    fixture.write_c("track-artwork", &c_mount);
+
+    let mut db = rpodlib::ItunesDb::new();
+    db.mountpoint = Some(rust_mount.clone());
+    let mut file_track = rpodlib::Track {
+        id: 1,
+        dbid: 101,
+        ..Default::default()
+    };
+    let mut data_track = rpodlib::Track {
+        id: 2,
+        dbid: 102,
+        ..Default::default()
+    };
+    assert!(file_track.set_thumbnails_from_file(fixture.image.to_str().unwrap()));
+    assert!(data_track.set_thumbnails_from_data(&source));
+    let after = mac_now();
+    file.set_modified(UNIX_EPOCH + Duration::from_secs(file_time + 600))
+        .unwrap();
+    db.tracks = vec![file_track, data_track];
+    db.write_to_mountpoint_and_refresh().unwrap();
+    assert!(db
+        .tracks
+        .iter()
+        .all(|track| track.pending_artwork_timestamp.is_none()));
+
+    let parse_artwork = |mount: &Path| {
+        let bytes = fs::read(mount.join("iPod_Control/Artwork/ArtworkDB")).unwrap();
+        rpodlib::parse_photo_db(&bytes).unwrap()
+    };
+    let c_artwork = parse_artwork(&c_mount);
+    let rust_artwork = parse_artwork(&rust_mount);
+    for dbid in [101, 102] {
+        let c = c_artwork
+            .photos
+            .iter()
+            .find(|art| art.dbid == dbid)
+            .unwrap();
+        let rust = rust_artwork
+            .photos
+            .iter()
+            .find(|art| art.dbid == dbid)
+            .unwrap();
+        assert_eq!(c.artwork_size, source.len() as u32 + 1);
+        assert_eq!(rust.artwork_size, c.artwork_size);
+        if dbid == 101 {
+            assert_eq!(c.creation_date, file_time as i64 + 2_082_844_800 + 3600);
+            assert_eq!(rust.creation_date, c.creation_date);
+        } else {
+            assert!((before..=after).contains(&c.creation_date));
+            assert!((before..=after).contains(&rust.creation_date));
+        }
+    }
+    let reopened = rpodlib::ItunesDb::parse_from_mountpoint(&rust_mount).unwrap();
+    for track in reopened.tracks {
+        assert_eq!(track.artwork_count, 1);
+        assert_eq!(track.artwork_size, source.len() as u32);
+    }
+}
+
+#[test]
+fn track_thumbnail_presence_matches_upstream() {
+    let Some(fixture) = Fixture::new("track-thumbnail-presence") else {
+        return;
+    };
+    let mount = fixture.artwork_mount("device");
+    fixture.write_c("track-artwork", &mount);
+    let mut db = rpodlib::ItunesDb::parse_from_mountpoint(&mount).unwrap();
+    let shared_id = db.tracks[0].artwork_id;
+    assert_ne!(shared_id, 0);
+    for (track, flag) in db.tracks.iter_mut().zip([0, 2]) {
+        track.has_artwork = flag;
+        track.mhii_link = 0;
+    }
+    for (dbid, flag, link) in [(103, 2, shared_id), (104, 1, 0), (105, 1, shared_id + 100)] {
+        db.add_track(
+            rpodlib::Track {
+                dbid,
+                has_artwork: flag,
+                mhii_link: link,
+                ..Default::default()
+            },
+            None,
+            false,
+        );
+    }
+    db.write_file(&mount.join("iPod_Control/iTunes/iTunesDB"))
+        .unwrap();
+    let expected = fixture.write_c("inspect-track-thumbnails", &mount);
+    assert_eq!(expected, "101 1\n102 1\n103 1\n104 0\n105 0");
+
+    use rpodlib::ffi::{
+        rpodlib_itunesdb_free, rpodlib_itunesdb_parse_from_mountpoint,
+        rpodlib_itunesdb_track_has_thumbnails, rpodlib_itunesdb_track_remove_thumbnails,
+        rpodlib_itunesdb_track_set_thumbnails_from_data,
+    };
+    let db = rpodlib::ItunesDb::parse_from_mountpoint(&mount).unwrap();
+    assert_eq!(db.tracks.len(), expected.lines().count());
+    let mount = std::ffi::CString::new(mount.to_str().unwrap()).unwrap();
+    // SAFETY: the string stays live and the parsed FFI handle is freed below.
+    let handle = unsafe { rpodlib_itunesdb_parse_from_mountpoint(mount.as_ptr()) };
+    assert!(!handle.is_null());
+    for (track, c_line) in db.tracks.iter().zip(expected.lines()) {
+        let expected = c_line.ends_with(" 1");
+        let present = db.track_thumbnail_source(track.id).unwrap().is_some();
+        assert_eq!(format!("{} {}", track.dbid, u8::from(present)), c_line);
+        assert_eq!(db.track_has_thumbnails(track.id).unwrap(), expected);
+        // SAFETY: handle is live and shared for this query.
+        assert_eq!(
+            unsafe { rpodlib_itunesdb_track_has_thumbnails(handle, track.id) },
+            i32::from(expected)
+        );
+    }
+    let id = db.tracks.iter().find(|track| track.dbid == 104).unwrap().id;
+    let data = b"pending image";
+    // SAFETY: the handle is live and exclusive for mutation. The setter copies
+    // the readable buffer and the predicate can also receive a null handle.
+    unsafe {
+        assert_eq!(rpodlib_itunesdb_track_has_thumbnails(handle, u32::MAX), 0);
+        assert_eq!(
+            rpodlib_itunesdb_track_has_thumbnails(std::ptr::null(), id),
+            -1
+        );
+        assert_eq!(
+            rpodlib_itunesdb_track_set_thumbnails_from_data(handle, id, data.as_ptr(), data.len()),
+            1
+        );
+        assert_eq!(rpodlib_itunesdb_track_has_thumbnails(handle, id), 1);
+        assert_eq!(rpodlib_itunesdb_track_remove_thumbnails(handle, id), 1);
+        assert_eq!(rpodlib_itunesdb_track_has_thumbnails(handle, id), 0);
+        rpodlib_itunesdb_free(handle);
+    }
+}
+
+#[test]
+fn stale_track_artwork_flags_survive_mountpoint_rewrites() {
+    let Some(fixture) = Fixture::new("track-artwork-rewrite") else {
+        return;
+    };
+    for sparse in [false, true] {
+        let rust_mount = fixture.artwork_mount(&format!("rust-{sparse}"));
+        let c_mount = fixture.artwork_mount(&format!("c-{sparse}"));
+        for mount in [&rust_mount, &c_mount] {
+            // This model only supports sparse artwork when SysInfoExtended opts in.
+            fs::write(mount.join(SYSINFO_PATH), "ModelNumStr: MA002\n").unwrap();
+            let sysinfo = mount.join("iPod_Control/Device/SysInfoExtended");
+            let xml = fs::read_to_string(&sysinfo).unwrap();
+            fs::write(
+                sysinfo,
+                xml.replace(
+                    "</dict></plist>",
+                    &format!("<key>SupportsSparseArtwork</key><{sparse}/></dict></plist>"),
+                ),
+            )
+            .unwrap();
+        }
+
+        let mut seed = rpodlib::ItunesDb::new();
+        seed.mountpoint = Some(rust_mount.clone());
+        for (dbid, image) in [
+            (
+                101,
+                include_bytes!("fixtures/thumbnail-tiny.png").as_slice(),
+            ),
+            (
+                102,
+                include_bytes!("fixtures/thumbnail-alpha.png").as_slice(),
+            ),
+        ] {
+            let mut track = rpodlib::Track {
+                dbid,
+                ..Default::default()
+            };
+            assert!(track.set_thumbnails_from_data(image));
+            seed.add_track(track, None, false);
+        }
+        seed.write_to_mountpoint_and_refresh().unwrap();
+        let shared_id = seed.tracks[0].artwork_id;
+        assert_ne!(shared_id, 0);
+        for (index, track) in seed.tracks.iter_mut().enumerate() {
+            track.has_artwork = if sparse && index == 1 { 2 } else { 0 };
+            track.mhii_link = 0;
+        }
+        seed.add_track(
+            rpodlib::Track {
+                dbid: 103,
+                has_artwork: 2,
+                mhii_link: shared_id,
+                ..Default::default()
+            },
+            None,
+            false,
+        );
+        for mount in [&rust_mount, &c_mount] {
+            seed.write_file(&mount.join("iPod_Control/iTunes/iTunesDB"))
+                .unwrap();
+        }
+        Fixture::copy_artwork(&rust_mount, &c_mount);
+
+        let read = |mount: &Path| rpodlib::ItunesDb::parse_from_mountpoint(mount).unwrap();
+        let pixels = |db: &rpodlib::ItunesDb| {
+            db.tracks
+                .iter()
+                .map(|track| db.track_thumbnail(track.id, -1, -1).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let mut rust = read(&rust_mount);
+        let before = pixels(&rust);
+        assert!(before.iter().all(Option::is_some));
+        assert_ne!(before[0], before[1]);
+        assert_eq!(before[0], before[2]);
+        let artwork_path = rust_mount.join("iPod_Control/Artwork/ArtworkDB");
+        let original_artwork = fs::read(&artwork_path).unwrap();
+        rust.write_to_mountpoint_and_refresh().unwrap();
+        if sparse {
+            assert_eq!(fs::read(artwork_path).unwrap(), original_artwork);
+        }
+        fixture.write_c("rewrite-track-artwork", &c_mount);
+
+        for mount in [&c_mount, &rust_mount] {
+            assert_eq!(
+                fixture.write_c("inspect-track-thumbnails", mount),
+                "101 1\n102 1\n103 1"
+            );
+            let rewritten = read(mount);
+            assert_eq!(pixels(&rewritten), before);
+            assert_eq!(
+                rewritten.tracks[0].artwork_id == rewritten.tracks[2].artwork_id,
+                sparse,
+                "unexpected sharing on {}",
+                mount.display()
+            );
+            assert_eq!(
+                rewritten
+                    .tracks
+                    .iter()
+                    .map(|track| track.has_artwork)
+                    .collect::<Vec<_>>(),
+                [0, if sparse { 2 } else { 0 }, 2],
+            );
+        }
+
+        let mut rust = read(&rust_mount);
+        rust.tracks[0].remove_thumbnails();
+        rust.write_to_mountpoint_and_refresh().unwrap();
+        fixture.write_c("remove-first-track-artwork", &c_mount);
+        for mount in [&c_mount, &rust_mount] {
+            assert_eq!(
+                fixture.write_c("inspect-track-thumbnails", mount),
+                "101 0\n102 1\n103 1"
+            );
+            let rewritten = read(mount);
+            assert_eq!(
+                pixels(&rewritten),
+                [None, before[1].clone(), before[2].clone()]
+            );
+            let artwork = fs::read(mount.join("iPod_Control/Artwork/ArtworkDB")).unwrap();
+            let mut owners: Vec<_> = rpodlib::parse_photo_db(&artwork)
+                .unwrap()
+                .photos
+                .iter()
+                .map(|artwork| artwork.dbid)
+                .collect();
+            owners.sort_unstable();
+            assert_eq!(owners, [102, 103]);
+        }
+    }
+}
+
+#[test]
+fn replacing_shared_track_artwork_matches_upstream() {
+    let Some(mut fixture) = Fixture::new("track-artwork-replacement") else {
+        return;
+    };
+    let original = fs::read(&fixture.image).unwrap();
+    fixture.image = fixture.image.with_file_name("thumbnail-alpha.png");
+    let new_size = fs::metadata(&fixture.image).unwrap().len() as u32;
+    let artwork_path = "iPod_Control/Artwork/ArtworkDB";
+    let read = |mount: &Path| rpodlib::ItunesDb::parse_from_mountpoint(mount).unwrap();
+    let pixels = |db: &rpodlib::ItunesDb, index: usize| {
+        db.track_thumbnail(db.tracks[index].id, -1, -1)
+            .unwrap()
+            .unwrap()
+    };
+
+    for (name, c_mode, replaced) in [
+        ("owner", "replace-first-track-artwork", 0),
+        ("borrower", "replace-last-track-artwork", 2),
+    ] {
+        let rust_mount = fixture.artwork_mount(&format!("rust-{name}"));
+        let c_mount = fixture.artwork_mount(&format!("c-{name}"));
+        let mut rust = rpodlib::ItunesDb::new();
+        rust.mountpoint = Some(rust_mount.clone());
+        for dbid in 101..=103 {
+            let mut track = rpodlib::Track {
+                dbid,
+                album: Some("Shared".into()),
+                ..Default::default()
+            };
+            assert!(track.set_thumbnails_from_data(&original));
+            rust.add_track(track, None, false);
+        }
+        rust.write_to_mountpoint_and_refresh().unwrap();
+        let old_pixels = pixels(&rust, 0);
+        let shared_id = rust.tracks[0].artwork_id;
+        assert!(rust
+            .tracks
+            .iter()
+            .all(|track| track.artwork_id == shared_id));
+        let old_artwork =
+            rpodlib::parse_photo_db(&fs::read(rust_mount.join(artwork_path)).unwrap()).unwrap();
+        assert_eq!(old_artwork.photos.len(), 1);
+        assert_eq!(old_artwork.photos[0].dbid, 101);
+        let original_thumb = old_artwork.photos[0].thumbnail.as_ref().unwrap();
+
+        // A stale iTunesDB flag on a surviving track must not hide its link.
+        rust.tracks[1].has_artwork = 2;
+        for mount in [&rust_mount, &c_mount] {
+            rust.write_file(&mount.join("iPod_Control/iTunes/iTunesDB"))
+                .unwrap();
+        }
+        Fixture::copy_artwork(&rust_mount, &c_mount);
+        assert_eq!(
+            fixture.write_c("inspect-track-thumbnails", &c_mount),
+            "101 1\n102 1\n103 1"
+        );
+
+        let mut rust = read(&rust_mount);
+        assert!(rust.tracks[replaced].set_thumbnails_from_file(fixture.image.to_str().unwrap()));
+        rust.write_to_mountpoint_and_refresh().unwrap();
+        fixture.write_c(c_mode, &c_mount);
+        let rewritten_rust = read(&rust_mount);
+        let replacement_pixels = pixels(&rewritten_rust, replaced);
+        assert_ne!(replacement_pixels, old_pixels);
+        assert_eq!(
+            rust.tracks[replaced].artwork_id,
+            rewritten_rust.tracks[replaced].artwork_id
+        );
+        for mount in [&rust_mount, &c_mount] {
+            assert_eq!(
+                fixture.write_c("inspect-track-thumbnails", mount),
+                "101 1\n102 1\n103 1"
+            );
+            let rewritten = read(mount);
+            let new_track = &rewritten.tracks[replaced];
+            let surviving_id = rewritten.tracks[1].artwork_id;
+            assert_ne!(new_track.artwork_id, surviving_id);
+            assert_eq!(new_track.artwork_size, new_size);
+            assert_eq!(rewritten.tracks[1].has_artwork, 2);
+            for (index, track) in rewritten.tracks.iter().enumerate() {
+                if index == replaced {
+                    assert_eq!(pixels(&rewritten, index), replacement_pixels);
+                } else {
+                    assert_eq!(track.artwork_id, surviving_id);
+                    assert_eq!(pixels(&rewritten, index), old_pixels);
+                }
+            }
+            let artwork =
+                rpodlib::parse_photo_db(&fs::read(mount.join(artwork_path)).unwrap()).unwrap();
+            assert_eq!(artwork.photos.len(), 2);
+            let new_record = artwork
+                .photos
+                .iter()
+                .find(|image| image.id == new_track.artwork_id)
+                .unwrap();
+            assert_eq!(new_record.dbid, new_track.dbid);
+            assert_eq!(new_record.artwork_size, new_size + 1);
+            let retained = artwork
+                .photos
+                .iter()
+                .find(|image| image.id == surviving_id)
+                .unwrap();
+            let surviving_owner = if replaced == 0 { 102 } else { 101 };
+            assert_eq!(retained.dbid, surviving_owner);
+            assert_eq!(retained.artwork_size, old_artwork.photos[0].artwork_size);
+            if mount == &rust_mount {
+                assert_eq!(retained.id, shared_id);
+                assert_eq!(retained.thumbnail.as_ref(), Some(original_thumb));
+            }
+        }
+    }
+}
+
+#[test]
+fn replacing_last_track_reference_retires_artwork_matches_upstream() {
+    let Some(mut fixture) = Fixture::new("track-artwork-retirement") else {
+        return;
+    };
+    let original = fs::read(&fixture.image).unwrap();
+    fixture.image = fixture.image.with_file_name("thumbnail-alpha.png");
+    for separate_files in [false, true] {
+        verify_last_track_reference_replacement(&fixture, &original, separate_files);
+    }
+}
+
+fn verify_last_track_reference_replacement(
+    fixture: &Fixture,
+    original: &[u8],
+    separate_files: bool,
+) {
+    let rust_mount = fixture.artwork_mount(&format!("rust-{separate_files}"));
+    let c_mount = fixture.artwork_mount(&format!("c-{separate_files}"));
+    let itunes_path = "iPod_Control/iTunes/iTunesDB";
+    let artwork_path = "iPod_Control/Artwork/ArtworkDB";
+    let read = |mount: &Path| rpodlib::ItunesDb::parse_from_mountpoint(mount).unwrap();
+    let records = |mount: &Path| {
+        rpodlib::parse_photo_db(&fs::read(mount.join(artwork_path)).unwrap())
+            .unwrap()
+            .photos
+    };
+    let files = |mount: &Path| {
+        fs::read_dir(mount.join("iPod_Control/Artwork"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "ithmb"))
+            .map(|path| {
+                (
+                    path.file_name().unwrap().to_owned(),
+                    fs::read(path).unwrap(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let pixels = |db: &rpodlib::ItunesDb, index: usize| {
+        db.track_thumbnail(db.tracks[index].id, -1, -1)
+            .unwrap()
+            .unwrap()
+    };
+    let mut seed = rpodlib::ItunesDb::new();
+    seed.mountpoint = Some(rust_mount.clone());
+    for (dbid, position) in [(101, 0), (104, 1), (102, 1), (103, 2)] {
+        let retiring = matches!(dbid, 101 | 104);
+        let mut track = rpodlib::Track {
+            dbid,
+            album: Some(if retiring { "Original" } else { "Unrelated" }.into()),
+            ..Default::default()
+        };
+        if retiring {
+            assert!(track.set_thumbnails_from_data(original));
+        } else {
+            track
+                .set_thumbnails_from_pixels(rpodlib::image::OwnedThumbnailPixels {
+                    pixels: [0, 255, 0].repeat(64),
+                    width: 8,
+                    height: 8,
+                    layout: rpodlib::image::PixelLayout::Rgb,
+                })
+                .unwrap();
+        }
+        seed.add_track(track, Some(position), false);
+        if separate_files && dbid == 104 {
+            seed.write_to_mountpoint_and_refresh().unwrap();
+        }
+    }
+    seed.write_to_mountpoint_and_refresh().unwrap();
+    let original_id = seed.tracks[0].artwork_id;
+    let unrelated_id = seed.tracks[1].artwork_id;
+    assert_ne!(original_id, unrelated_id);
+    assert_eq!(seed.tracks[3].artwork_id, original_id);
+    assert_eq!(seed.tracks[2].artwork_id, unrelated_id);
+    let original_pixels = pixels(&seed, 0);
+    let unrelated_pixels = pixels(&seed, 1);
+    assert_ne!(original_pixels, unrelated_pixels);
+    let initial_records = records(&rust_mount);
+    assert_eq!(initial_records.len(), 2);
+    let unrelated_record = initial_records
+        .iter()
+        .find(|art| art.id == unrelated_id)
+        .unwrap();
+    let original_record = initial_records
+        .iter()
+        .find(|art| art.id == original_id)
+        .unwrap();
+    let original_item = &original_record.thumbnail.as_ref().unwrap().ipod_items()[0];
+    let unrelated_item = &unrelated_record.thumbnail.as_ref().unwrap().ipod_items()[0];
+    assert_eq!(
+        original_item.filename != unrelated_item.filename,
+        separate_files
+    );
+    let original_filename = rpodlib::Thumb::ipod_get_filename(&rust_mount, original_item).unwrap();
+    let original_file_bytes = fs::read(&original_filename).unwrap();
+    let slot_size = original_item.size as usize;
+    let original_offset = original_item.offset as usize;
+    let original_slot = &original_file_bytes[original_offset..original_offset + slot_size];
+
+    // Both writers start from the same sparse records and track flags.
+    seed.tracks[0].has_artwork = 2;
+    for mount in [&rust_mount, &c_mount] {
+        seed.write_file(&mount.join(itunes_path)).unwrap();
+    }
+    Fixture::copy_artwork(&rust_mount, &c_mount);
+
+    let mut replacement_pixels = None;
+    for (index, c_mode) in [
+        (3, "replace-last-track-artwork"),
+        (0, "replace-first-track-artwork"),
+    ] {
+        let mut rust = read(&rust_mount);
+        assert!(rust.tracks[index].set_thumbnails_from_file(fixture.image.to_str().unwrap()));
+        if index == 0 {
+            let old_files = files(&rust_mount);
+            let old_artwork = fs::read(rust_mount.join(artwork_path)).unwrap();
+            let target = rust_mount.join(itunes_path);
+            let backup = target.with_extension("before");
+            fs::rename(&target, &backup).unwrap();
+            fs::create_dir(&target).unwrap();
+            assert!(rust.write_to_mountpoint_and_refresh().is_err());
+            fs::remove_dir(&target).unwrap();
+            fs::rename(backup, &target).unwrap();
+            assert_eq!(files(&rust_mount), old_files);
+            assert_eq!(
+                fs::read(rust_mount.join(artwork_path)).unwrap(),
+                old_artwork
+            );
+            assert_eq!(pixels(&read(&rust_mount), 0), original_pixels);
+        }
+        rust.write_to_mountpoint_and_refresh().unwrap();
+        fixture.write_c(c_mode, &c_mount);
+        let edited = pixels(&read(&rust_mount), index);
+        let replacement = &*replacement_pixels.get_or_insert_with(|| edited.clone());
+        assert_eq!(&edited, replacement);
+        assert_ne!(edited, original_pixels);
+        assert_ne!(edited, unrelated_pixels);
+
+        for mount in [&rust_mount, &c_mount] {
+            assert_eq!(
+                fixture.write_c("inspect-track-thumbnails", mount),
+                "101 1\n102 1\n103 1\n104 1"
+            );
+            let db = read(mount);
+            assert_eq!(&pixels(&db, 3), replacement);
+            assert_eq!(
+                &pixels(&db, 0),
+                if index == 0 {
+                    replacement
+                } else {
+                    &original_pixels
+                }
+            );
+            for unrelated in [1, 2] {
+                assert_eq!(pixels(&db, unrelated), unrelated_pixels);
+                assert_eq!(db.tracks[unrelated].artwork_id, db.tracks[1].artwork_id);
+            }
+            let artwork = records(mount);
+            let mut owners: Vec<_> = artwork.iter().map(|art| art.dbid).collect();
+            owners.sort_unstable();
+            assert_eq!(owners, [101, 102, 104]);
+            assert!(artwork
+                .iter()
+                .all(|art| db.tracks.iter().any(|track| track.artwork_id == art.id)));
+            let slots = artwork
+                .iter()
+                .flat_map(|art| art.thumbnail.as_ref().unwrap().ipod_items())
+                .map(|item| (&item.filename, item.offset, item.size))
+                .collect::<std::collections::HashSet<_>>();
+            assert_eq!(slots.len(), 3);
+            assert!(slots
+                .iter()
+                .all(|(_, offset, size)| *size as usize == slot_size && offset % size == 0));
+            let files = files(mount);
+            assert!(files.values().all(|bytes| bytes.len() % slot_size == 0));
+            let disk_bytes: usize = files.values().map(Vec::len).sum();
+            let original_slots = files
+                .values()
+                .flat_map(|bytes| bytes.chunks_exact(slot_size))
+                .filter(|slot| *slot == original_slot)
+                .count();
+            assert_eq!(
+                disk_bytes,
+                slots.len() * slot_size,
+                "unexpected thumbnail storage on {} after replacing track {}",
+                mount.display(),
+                db.tracks[index].dbid
+            );
+            assert_eq!(original_slots, usize::from(index != 0));
+            if mount == &rust_mount {
+                let original = artwork.iter().find(|art| art.id == original_id);
+                assert_eq!(original.is_none(), index == 0);
+                let unrelated = artwork.iter().find(|art| art.id == unrelated_id).unwrap();
+                if index == 0 {
+                    assert!(!original_filename.exists());
+                    let mut expected = unrelated_record.as_ref().clone();
+                    if !separate_files {
+                        assert_ne!(unrelated.thumbnail, expected.thumbnail);
+                        expected.thumbnail.clone_from(&unrelated.thumbnail);
+                    }
+                    assert_eq!(unrelated.as_ref(), &expected);
+                } else {
+                    assert_eq!(unrelated, unrelated_record);
+                    assert_eq!(fs::read(&original_filename).unwrap(), original_file_bytes);
+                }
+            }
+        }
+    }
+    // A previous write may already have retired the record without freeing
+    // its payload. A later write also reclaims this disconnected file.
+    for mount in [&rust_mount, &c_mount] {
+        let directory = mount.join("iPod_Control/Artwork");
+        fs::write(directory.join("F10_49.ithmb"), original_slot).unwrap();
+        fs::write(directory.join("F99_49.ithmb"), original_slot).unwrap();
+        if mount == &rust_mount {
+            read(mount).write_to_mountpoint().unwrap();
+        } else {
+            fixture.write_c("rewrite-track-artwork", mount);
+        }
+        assert!(!directory.join("F10_49.ithmb").exists());
+        assert_eq!(
+            fs::read(directory.join("F99_49.ithmb")).unwrap(),
+            original_slot
+        );
+        let db = read(mount);
+        let replacement = replacement_pixels.as_ref().unwrap();
+        for (index, expected) in [
+            (0, replacement),
+            (1, &unrelated_pixels),
+            (2, &unrelated_pixels),
+            (3, replacement),
+        ] {
+            assert_eq!(&pixels(&db, index), expected);
+        }
+    }
+}
 
 struct Fixture {
     root: PathBuf,
@@ -52,7 +708,7 @@ impl Fixture {
             image,
         };
         let flags = Command::new("pkg-config")
-            .args(["--cflags", "glib-2.0"])
+            .args(["--cflags", "--libs", "glib-2.0"])
             .output()
             .expect("pkg-config and GLib headers required");
         assert!(
@@ -60,16 +716,19 @@ impl Fixture {
             "GLib headers are required: {}",
             String::from_utf8_lossy(&flags.stderr),
         );
+        let flags = std::str::from_utf8(&flags.stdout).unwrap();
         let compiler = std::env::var_os("CC").unwrap_or_else(|| "cc".into());
         let build = Command::new(compiler)
             .arg("-I")
             .arg(manifest.join("../gtkpod-libgpod/src"))
-            .args(
-                std::str::from_utf8(&flags.stdout)
-                    .unwrap()
-                    .split_whitespace(),
-            )
             .arg(manifest.join("tests/c_reference/photodb_upstream.c"))
+            .args(flags.split_whitespace())
+            .args(
+                flags
+                    .split_whitespace()
+                    .filter_map(|flag| flag.strip_prefix("-L"))
+                    .map(|dir| format!("-Wl,-rpath,{dir}")),
+            )
             .arg(&library)
             .arg(format!(
                 "-Wl,-rpath,{}",
@@ -97,6 +756,33 @@ impl Fixture {
             fs::write(device.join("SysInfoExtended"), xml).unwrap();
         }
         mount
+    }
+
+    fn artwork_mount(&self, name: &str) -> PathBuf {
+        let format_xml = FORMAT_XML
+            .replace("ImageSpecifications", "AlbumArt")
+            .replace(
+                "</array></dict>",
+                "</array><key>DBVersion</key><integer>2</integer></dict>",
+            );
+        let mount = self.mount(name, Some(&format_xml));
+        for directory in ["iTunes", "Artwork"] {
+            fs::create_dir(mount.join("iPod_Control").join(directory)).unwrap();
+        }
+        mount
+    }
+
+    fn copy_artwork(source: &Path, destination: &Path) {
+        for entry in fs::read_dir(source.join("iPod_Control/Artwork")).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(
+                entry.path(),
+                destination
+                    .join("iPod_Control/Artwork")
+                    .join(entry.file_name()),
+            )
+            .unwrap();
+        }
     }
 
     fn big_endian_mount(&self, name: &str, format_xml: &str) -> PathBuf {
@@ -322,60 +1008,163 @@ fn upstream_photo_rollover_at_the_device_limit() {
 }
 
 #[test]
-fn upstream_photo_padded_slot_cleanup() {
-    let Some(fixture) = Fixture::new("padded") else {
+fn upstream_padded_slots_survive_rollover_and_retry() {
+    use std::os::unix::fs::FileExt;
+
+    let Some(mut fixture) = Fixture::new("padded-rollover") else {
         return;
     };
+    const LIMIT: u64 = 256_000_000;
+    const SLOT: usize = 8192;
+    const FORMAT: i32 = 3004;
+    const THUMBS: &str = "Photos/Thumbs";
     let c = fixture.mount("c", None);
     let rust = fixture.mount("rust", None);
     assert_eq!(fixture.write_c("create", &c), "1 0");
-    let (mut db, mut queue) = fixture.create_rust(&rust);
-    assert!(
-        queue
-            .write_to_mountpoint(&mut db, &mut [])
-            .unwrap()
-            .sysinfo_committed
+    let first_name = "F3004_1.ithmb";
+    let first_path = c.join(THUMBS).join(first_name);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(first_path)
+        .unwrap();
+    let mut first_slot = vec![0; SLOT];
+    let mut last_slot = vec![0; SLOT];
+    file.read_exact_at(&mut first_slot, 0).unwrap();
+    file.read_exact_at(&mut last_slot, SLOT as u64).unwrap();
+    last_slot[6160..].fill(0xa5);
+    let last_offset = LIMIT - SLOT as u64;
+    file.set_len(SLOT as u64).unwrap();
+    file.set_len(LIMIT).unwrap();
+    file.write_all_at(&last_slot, last_offset).unwrap();
+    drop(file);
+
+    let mut seed = PhotoDb::parse_from_mountpoint(&c).unwrap();
+    let photo = Arc::make_mut(&mut seed.photos[1]);
+    let Some(Thumb::Ipod { items, .. }) = &mut photo.thumbnail else {
+        panic!("missing upstream thumbnail");
+    };
+    items
+        .iter_mut()
+        .find(|item| item.format_id == FORMAT)
+        .unwrap()
+        .offset = last_offset as u32;
+    fs::write(c.join(DB_PATH), rpodlib::serialize_photo_db(&seed).unwrap()).unwrap();
+
+    fixture.image = fixture.image.with_file_name("thumbnail-alpha.png");
+    assert_eq!(fixture.write_c("append", &c), "1 0");
+    let rolled = PhotoDb::parse_from_mountpoint(&c).unwrap();
+    let second_item = thumb_item(&rolled.photos[2], FORMAT);
+    assert_eq!(
+        (
+            second_item.filename.as_str(),
+            second_item.offset,
+            second_item.size
+        ),
+        (":Thumbs:F3004_2.ithmb", 0, 6160)
     );
-    let original = "Photos/Thumbs/F3004_1.ithmb";
-    for mount in [&c, &rust] {
-        let path = mount.join(original);
-        let mut slots = fs::read(&path).unwrap();
-        assert_eq!(slots.len(), 2 * 8192);
-        // Distinguish the two otherwise identical thumbnails and prove that
-        // compaction moved padding along with the live image.
-        slots[2 * 8192 - 1] = 0xa5;
-        fs::write(path, slots).unwrap();
+    let second_path = c.join(THUMBS).join("F3004_2.ithmb");
+    let mut rollover_slot = fs::read(&second_path).unwrap();
+    assert_eq!(rollover_slot.len(), SLOT);
+    assert!(rollover_slot[6160..].iter().all(|&byte| byte == 0));
+    rollover_slot[6160..].fill(0x5a);
+    fs::write(&second_path, &rollover_slot).unwrap();
+
+    for entry in fs::read_dir(c.join(THUMBS)).unwrap() {
+        let entry = entry.unwrap();
+        let target = rust.join(THUMBS).join(entry.file_name());
+        if entry.file_name() == first_name {
+            // Recreate the sparse extent without copying its entire length.
+            let file = fs::File::create(target).unwrap();
+            file.set_len(LIMIT).unwrap();
+            file.write_all_at(&first_slot, 0).unwrap();
+            file.write_all_at(&last_slot, last_offset).unwrap();
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
     }
+    fs::copy(c.join(DB_PATH), rust.join(DB_PATH)).unwrap();
+    let mut db = PhotoDb::parse_from_mountpoint(&rust).unwrap();
     let first = Arc::clone(&db.photos[0]);
     db.remove_photo(None, &first);
+    let target = rust.join(DB_PATH);
+    let original_db = fs::read(&target).unwrap();
+    let saved = target.with_extension("before");
+    fs::rename(&target, &saved).unwrap();
+    fs::create_dir(&target).unwrap();
+    let error = db.write_to_mountpoint().unwrap_err().to_string();
+    assert!(
+        error.contains("Photo Database must be a regular file"),
+        "{error}"
+    );
+    fs::remove_dir(&target).unwrap();
+    fs::rename(saved, &target).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), original_db);
+    let restored = PhotoDb::parse_from_mountpoint(&rust).unwrap();
+    assert_eq!(restored.photos.len(), 3);
+    assert_eq!(db.photos.len(), 2);
+    assert_eq!(
+        fs::metadata(rust.join(THUMBS).join(first_name))
+            .unwrap()
+            .len(),
+        LIMIT
+    );
+    for (photo, expected) in restored
+        .photos
+        .iter()
+        .zip([&first_slot, &last_slot, &rollover_slot])
+    {
+        let item = thumb_item(photo, FORMAT);
+        let file = fs::File::open(Thumb::ipod_get_filename(&rust, item).unwrap()).unwrap();
+        let mut slot = vec![0; SLOT];
+        file.read_exact_at(&mut slot, item.offset.into()).unwrap();
+        assert_eq!(&slot, expected);
+    }
+
     db.write_to_mountpoint().unwrap();
     assert_eq!(fixture.write_c("prune", &c), "1 0");
 
     let c_db = PhotoDb::parse_from_mountpoint(&c).unwrap();
     let rust_db = PhotoDb::parse_from_mountpoint(&rust).unwrap();
-    assert_eq!(c_db.photos.len(), 1);
-    assert_eq!(rust_db.photos.len(), 1);
-    let c_item = thumb_item(&c_db.photos[0], 3004);
-    let rust_item = thumb_item(&rust_db.photos[0], 3004);
+    let format = rpodlib::device::fallback_photo_formats(rpodlib::IpodGeneration::Touch1)
+        .iter()
+        .find(|fmt| fmt.format_id == FORMAT)
+        .unwrap();
+    for (mount, db) in [(&c, &c_db), (&rust, &rust_db)] {
+        assert_eq!(db.photos.len(), 2);
+        for (photo, expected) in db.photos.iter().zip([&last_slot, &rollover_slot]) {
+            let item = thumb_item(photo, FORMAT);
+            let path = Thumb::ipod_get_filename(mount, item).unwrap();
+            let mut file = fs::File::open(path).unwrap();
+            let mut slot = vec![0; SLOT];
+            file.read_exact_at(&mut slot, item.offset.into()).unwrap();
+            assert_eq!(&slot, expected);
+            let image = item.image_item(format).unwrap();
+            let mut expected_image = image.clone();
+            expected_image.offset = 0;
+            assert_eq!(
+                image.read_ithmb(&mut file).unwrap(),
+                expected_image.decode_ithmb(expected).unwrap()
+            );
+        }
+    }
     assert_eq!(
-        (c_item.filename.as_str(), c_item.offset, c_item.size),
-        (":Thumbs:F3004_1.ithmb", 8192, 6160)
+        thumb_item(&c_db.photos[0], FORMAT).offset as u64,
+        last_offset
     );
     assert_eq!(
-        (
-            rust_item.filename.as_str(),
-            rust_item.offset,
-            rust_item.size
-        ),
-        (":Thumbs:F3004_2.ithmb", 0, 6160)
+        fs::metadata(c.join(THUMBS).join(first_name)).unwrap().len(),
+        LIMIT
     );
-    let c_slots = fs::read(c.join(original)).unwrap();
-    assert_eq!(c_slots.len(), 2 * 8192);
+    let compacted = thumb_item(&rust_db.photos[0], FORMAT);
+    assert_eq!(compacted.offset, 0);
     assert_eq!(
-        &c_slots[8192..],
-        &fs::read(rust.join("Photos/Thumbs/F3004_2.ithmb")).unwrap()
+        fs::metadata(Thumb::ipod_get_filename(&rust, compacted).unwrap())
+            .unwrap()
+            .len(),
+        SLOT as u64
     );
-    assert!(!rust.join(original).exists());
+    assert!(!rust.join(THUMBS).join(first_name).exists());
 }
 
 #[test]
@@ -1820,4 +2609,132 @@ fn upstream_big_endian_populated_writer_with_filename_fix() {
         fixture.write_c("inspect", &mount),
         "11 0 32 :Thumbs:F11_📷.ithmb\n10 0 128 :Thumbs:F10_été.ithmb"
     );
+}
+
+#[test]
+fn upstream_fixture_artworkdb_association_matches() {
+    // Gate for the mhfd_associate_itunesdb_artwork port: both implementations
+    // parse the same on-disk pair built on the real python-bindings fixture
+    // (bindings/python/tests/resources/{Artwork/ArtworkDB,iTunes/iTunesDB})
+    // and must wire the same artwork IDs onto the same tracks.
+    let Some(fixture) = Fixture::new("associate-fixture") else {
+        return;
+    };
+    let resources = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../gtkpod-libgpod/bindings/python/tests/resources");
+    // Raw parse parity on the untouched fixture ArtworkDB.
+    let fixture_artwork = fs::read(resources.join("Artwork/ArtworkDB")).unwrap();
+    let parsed = rpodlib::parse_photo_db(&fixture_artwork).unwrap();
+    assert_eq!(parsed.photos.len(), 0);
+    assert_eq!(parsed.photo_albums.len(), 0);
+    assert_eq!(parsed.file_formats, [(1031, 3528), (1027, 20000)]);
+
+    let c_mount = fixture.artwork_mount("c");
+    let rust_mount = fixture.artwork_mount("rust");
+    for mount in [&c_mount, &rust_mount] {
+        fs::copy(
+            resources.join("Artwork/ArtworkDB"),
+            mount.join("iPod_Control/Artwork/ArtworkDB"),
+        )
+        .unwrap();
+        fs::copy(
+            resources.join("iTunes/iTunesDB"),
+            mount.join("iPod_Control/iTunes/iTunesDB"),
+        )
+        .unwrap();
+    }
+
+    // Layer the association scenario on top of the real fixture bytes; both
+    // mounts receive identical files.
+    let mut itunes = rpodlib::ItunesDb::parse(&fs::read(resources.join("iTunes/iTunesDB")).unwrap())
+        .unwrap();
+    itunes.tracks = vec![
+        rpodlib::Track {
+            dbid: 101,
+            has_artwork: 1,
+            ..Default::default()
+        },
+        rpodlib::Track {
+            dbid: 102,
+            has_artwork: 1,
+            mhii_link: 60,
+            ..Default::default()
+        },
+        rpodlib::Track {
+            dbid: 103,
+            has_artwork: 1,
+            mhii_link: 999, // dangling: no artwork record with this ID
+            ..Default::default()
+        },
+    ];
+    let itunes_bytes = itunes.serialize().unwrap();
+    // ArtworkDB records use the DB_TYPE_ITUNES writer: mhii song_id = dbid.
+    let formats = [rpodlib::sysinfo::ArtworkFormat {
+        format_id: 1031,
+        width: 42,
+        height: 42,
+        format: rpodlib::ThumbFormat::Rgb555Le,
+        padding: 0,
+        crop: false,
+        rotation: 0,
+        back_color: [0; 4],
+        display_width: 0,
+        interlaced: false,
+        color_adjustment: 0,
+        gamma: 1.0,
+        associated_format: 0,
+        row_bytes_alignment: 0,
+    }];
+    let records = [
+        Artwork {
+            id: 50,
+            dbid: 101,
+            thumbnail: Some(Thumb::Ipod {
+                items: vec![],
+                rotation: 0,
+            }),
+            ..Default::default()
+        },
+        Artwork {
+            id: 60,
+            dbid: 102,
+            thumbnail: Some(Thumb::Ipod {
+                items: vec![],
+                rotation: 0,
+            }),
+            ..Default::default()
+        },
+    ];
+    let artdb_bytes = rpodlib::artworkdb::serialize_artwork_db(&records, &formats).unwrap();
+    for mount in [&c_mount, &rust_mount] {
+        fs::write(mount.join("iPod_Control/iTunes/iTunesDB"), &itunes_bytes).unwrap();
+        fs::write(mount.join("iPod_Control/Artwork/ArtworkDB"), &artdb_bytes).unwrap();
+    }
+
+    // Upstream: itdb_parse runs mhfd_associate_itunesdb_artwork internally.
+    let c_lines = fixture.write_c("inspect-association", &c_mount);
+    // Rust port: ItunesDb::parse_from_mountpoint -> associate_itunesdb_artwork.
+    let rust_db = rpodlib::ItunesDb::parse_from_mountpoint(&rust_mount).unwrap();
+    let rust_lines = rust_db
+        .tracks
+        .iter()
+        .map(|track| {
+            format!(
+                "{} {} {} {}",
+                track.dbid,
+                track.mhii_link,
+                track.has_artwork,
+                if track.has_artwork == 1 {
+                    track.artwork_id
+                } else {
+                    0
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(rust_lines, c_lines);
+    // Concrete expectations: legacy dbid link, sparse mhii_link override,
+    // and the dangling link clearing the track (itdb_track_remove_thumbnails).
+    assert_eq!(c_lines, "101 0 1 50\n102 60 1 60\n103 0 2 0");
 }

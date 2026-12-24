@@ -1882,6 +1882,169 @@ the metadata-aware setters as `rpodlib_artwork_set_thumb_from_file_with_rotation
 and `rpodlib_artwork_set_thumb_from_data_with_rotation`. The existing C setters
 without the rotation argument attach a source directly.
 
+## Track thumbnail availability
+
+`ItunesDb::track_has_thumbnails` and `rpodlib_itunesdb_track_has_thumbnails`
+mirror libgpod's check for an attached thumbnail. Pending sources count as
+present before decoding. Stored lookups use the ArtworkDB index and do not read
+thumbnail pixels. Both the query and preview retrieval resolve a valid sparse
+link or legacy owner record even when the iTunesDB artwork flag is stale.
+The older track-only query still reads the iTunesDB flag.
+
+The upstream test reads the same mounted database through both libraries and
+compares legacy owner references, sparse links, dangling links and flags with
+no backing artwork. The test also exercises the Rust C ABI before attachment,
+after attaching encoded data, and after removal.
+
+## ArtworkDB rewrites with stale track flags
+
+The writer uses sparse links and associated legacy owner IDs to decide which
+ArtworkDB records are live. A stale iTunesDB flag does not mark a resolved
+reference for removal. A track with a pending replacement is excluded from
+the old record's references, and a track whose thumbnails were explicitly
+removed has its links cleared. A sparse device keeps one record for shared
+artwork. A device without sparse support receives one record per referencing
+track. Removing the owner of shared artwork transfers the record to a
+surviving track.
+
+The mounted differential fixture feeds the same iTunesDB and ArtworkDB to
+Rust and upstream libgpod, rewrites both, and checks their output with
+libgpod's thumbnail query. It compares decoded RGB, shared or distinct
+references, and ownership after removing the original owner. The sparse
+Rust no-op write also retains the original ArtworkDB bytes.
+
+## Replacement of shared cover artwork
+
+The upstream differential replaces the cover of either the ArtworkDB record
+owner or the last track sharing that record. Rust and libgpod reopen with the
+replacement on the edited track and the original decoded RGB on both other
+tracks, including a track with a stale artwork flag. Replacing the owner
+transfers the original record to the first surviving track. Replacing a
+non-owner keeps the original owner. The Rust writer keeps the original ID
+and thumbnail location for the surviving references.
+
+The differential also replaces the last track pointing to the original
+thumbnail. The old record survives the first replacement and is retired by
+the second. The reopened databases contain only records referenced by current
+tracks, and both libraries preserve the unrelated shared cover's pixels and
+ownership. Rust preserves the unrelated record's ID and moves its thumbnail
+only when its file needs compaction.
+
+The same differential compares `.ithmb` lengths and payloads for a dead slot
+inside a file shared with live artwork and for an entirely unreferenced
+file. Both writers leave 384 bytes for the three live 128-byte slots. The
+retired payload disappears and the decoded live thumbnails match. A later
+write also removes old, unreferenced files for the device's artwork formats.
+The differential forces an installation failure before retrying and verifies
+that the previous ArtworkDB and thumbnail files remain intact.
+
+Mounted writes stream live slots, including padding, into a newly named file
+and rebase their offsets. The installer retires the old files after both
+databases reference the new layout. It keeps file and database backups until
+the write succeeds. Compaction requires a consistent slot layout and leaves
+unknown or ambiguous files in place.
+
+`itdb_write_ithumb_files` has no standalone public equivalent by design: its
+"rearrange existing on-device thumbnails plus write new ones" role is covered
+internally by the mountpoint writer's reclamation staging
+(`ArtworkReclamation::stage` in `src/artworkdb/reclaim.rs`), which streams
+live slots into freshly named files during both compressed and uncompressed
+writes. A public API is only needed if a caller must materialize `.ithmb`
+files outside a database write; that use case has not arisen.
+
+## Padded thumbnail rollover
+
+An ArtworkDB fixture places live 8,192-byte slots at the end of a
+256,000,000-byte sparse file and at the start of the next file. Removing the
+first track compacts the first file into one new slot and preserves the
+successor file. Reopening verifies the artwork links, decoded RGB, and full
+slots, including distinct nonzero padding sentinels. The fixture uses the
+upstream Touch photo format's geometry as a synthetic cover-art format.
+
+The upstream differential uses the PhotoDB entry point to exercise libgpod's
+shared .ithmb writer with the same format (3004). libgpod rolls at the real
+threshold, emits zero padding in the new slot, and keeps both live slots
+byte-for-byte when the first photo is removed. Upstream retains the original
+file at full length because its compaction gate uses the 6,160-byte payload
+size. Rust compacts the file using the 8,192-byte stride. The reopened
+thumbnail pixels and padding bytes match across both implementations.
+
+The ArtworkDB fixture blocks the shuffle companion after the staged
+ArtworkDB and iTunesDB have been installed. It also fails the second .ithmb
+retirement after verifying that the first old file has moved to backup.
+Rollback restores the moved file, both databases, the shuffle companion,
+and all four original thumbnail references and padded slots. The test
+replans from the restored mount, then verifies that the retry retires both
+obsolete files and preserves the two live slots. The upstream differential
+retries the Rust PhotoDB write after a blocked database target and compares
+the resulting live slots with libgpod's successful rewrite.
+
+The same retirement test blocks restoration at the first file's original
+path after the second retirement fails. Rollback restores both databases
+and the shuffle companion, reports the blocked path, and leaves the first
+file in the reported staging backup directory. Retired backups retain their
+original basenames. The test removes the obstruction, moves the backup back
+into Artwork under that basename, and checks all four original references
+and padded slots. A fresh retry retires both obsolete files and preserves
+the two live slots. The upstream PhotoDB comparison still checks the shared
+libgpod writer's live RGB and padding after rollover.
+
+Mounted iTunesDB and shuffle writes, and the staged device installer, report
+the recovery path and stop while a staging directory contains
+`.rpodlib-backup`. After restoring the files in the backup, remove the
+empty backup directory to finish recovery. The padded rollover test
+checks that the guard leaves the existing files untouched, then installs
+a fresh retry and compares the surviving slot bytes and padding.
+
+`rpodlib-recover-artwork <mountpoint> <backup-directory>` restores retained
+ArtworkDB, named .ithmb backups, iTunesDB, iTunesCDB, iTunesSD, and the six
+SQLite companion files. It validates artwork links and thumbnail ranges
+against the prospective iTunesCDB or iTunesDB before copying. A retained
+nonempty iTunesDB alongside a live iTunesCDB is parsed and restored as
+the fallback catalog. Recovery restores companions and thumbnail files
+before the main databases. Create-new copies protect existing files, and
+identical copies from an earlier attempt are accepted. Files are synced in
+the backup directory before publication by rename. An interrupted copy is
+discarded on resume, and the backup directory keeps writes blocked until
+recovery completes. Once restored files are durable, recovery removes known
+staged files from rpodlib-generated staging directories before dropping the
+write guard. Caller-owned stages and unrelated entries keep their files.
+Copies preserve sparse extents on supporting filesystems.
+The padded-rollover fixture forces a rollback failure for both install types,
+interrupts recovery after publishing one file, after deleting one staged
+file, and after staging cleanup finishes. It also interrupts backup deletion
+and leaves the empty staging directory in place after the backup directory is
+removed. The fixture resets the retry's staging counter to collide with the
+leftover directory both empty and populated, a regular file, and on Unix both
+a symlink to a populated directory and a dangling symlink. The retry uses a
+fresh directory, leaves the occupied paths and symlink targets as found, and
+preserves live thumbnail bytes and padding. On Unix, the fixture also revokes
+write permission on the iTunes directory and checks that the mountpoint writer
+returns a permission error with the live files intact. It restores the original
+permissions before retrying. This check is skipped when the process can bypass
+the directory permissions. For uncompressed writes, the fixture also forces a
+partial iTunesDB write and a partial ArtworkDB write after the iTunesDB and
+iTunesSD files are staged. It checks that staging is removed and the live
+files remain intact before retrying.
+
+## Track artwork source metadata
+
+Track file, encoded-data and pixbuf setters capture the same source metadata
+as the standalone artwork setters. File attachments use the modification
+time sampled when the source is attached. Data and pixbuf attachments use the
+current time. ArtworkDB converts the captured time to the destination device's
+Mac epoch and timezone when writing. The iTunesDB track stores the source byte
+count, and ArtworkDB stores that count plus the track's artwork count, matching
+libgpod. A successful write and refresh releases the pending source and its
+timestamp. Exhaustive Rust track literals must initialize
+`pending_artwork_timestamp` or use `..Track::default()`.
+
+The upstream differential test writes file- and data-backed cover art with
+both libraries and compares the stored size and timestamps with a nonzero
+device timezone. The file's timestamp is changed after attachment on the
+Rust side to verify that the writer uses the captured time. The pixbuf test
+also checks the stored metadata while covering sparse artwork reuse.
+
 ## Pixbuf artwork setter
 
 `Artwork::set_thumbnail_from_pixbuf` and
@@ -2062,7 +2225,17 @@ Vec<(i32, u32)>` to `PhotoDb` and `ArtworkDb` to `ErrorKind`.
   info that is not available in a standalone parse function.  Round-trips
   through serialize + parse are bit-exact.
 - The iTunesDB artwork-association path (`mhfd_associate_itunesdb_artwork`)
-  and all `.ithmb` pixel packing are out of scope.
+  is ported as `ItunesDb::associate_itunesdb_artwork` (alias
+  `associate_artwork_ids`), called from `ItunesDb::parse_from_mountpoint` when an
+  ArtworkDB is present. It applies the legacy `dbid` link first and the sparse
+  `mhii_link` second, clearing tracks with dangling links via
+  `Track::remove_thumbnails`. One deliberate deviation: C aborts the whole
+  association on a resolvable `mhii_link` without a `dbid`-matched artwork
+  (`g_return_val_if_fail`); the Rust port just sets `artwork_id`. All `.ithmb`
+  pixel packing remains out of scope. The port is gated by
+  `tests/photodb_upstream.rs::upstream_fixture_artworkdb_association_matches`,
+  which diffs against real libgpod on the python-bindings fixture
+  (`bindings/python/tests/resources/Artwork/ArtworkDB`).
 - `mhfd.unknown2 = 2` (iTunes 4.9+ format), `mhfd.unknown_flag1 = 2`,
   `mhfd.num_children = 3` (always mhli + mhla + mhlf), matching the C writer.
 - 17 unit tests cover: photo round-trip (id, rating, timestamps, artwork_size),
@@ -2081,13 +2254,12 @@ Adds the C ABI surface for:
 3. Thumb lifecycle + artwork set-thumb functions that were implemented in Slice 48 but missing from `include/rpodlib.h`
 
 **New Rust method:**
-- `Track::has_thumbnails()` — returns `true` when `has_artwork == 0x01`, mirroring
-  `itdb_track_has_thumbnails()` in `itdb_track.c`.
+- `Track::has_thumbnails()` — reads the iTunesDB flag (`has_artwork == 0x01`).
 
 **New FFI functions (29 total):**
 
 *Track thumbnail helpers (2):*
-- `rpodlib_track_has_thumbnails` — mirrors `itdb_track_has_thumbnails()`
+- `rpodlib_track_has_thumbnails` — exposes the iTunesDB artwork flag.
 - `rpodlib_itunesdb_track_remove_thumbnails` — mirrors `itdb_track_remove_thumbnails()`;
   clears `artwork_size`, `artwork_count`, `mhii_link`, and sets `has_artwork = 0x02`
 
@@ -2558,7 +2730,8 @@ padding is black and I420's unused tail is zero-filled; the C writer leaves
 these bytes uninitialized. I420 reads the actual source row stride, unlike
 the C writer. RGB888 retains libgpod's pixel truncation.
 Generated files split at libgpod's size threshold. Existing artwork can be
-merged when its database round-trips losslessly; thumbnail files are preserved.
+merged when its database round-trips losslessly. Mounted writes preserve live
+thumbnail bytes and reclaim unreferenced storage for supported formats.
 Mountpoint writes can replace shared track artwork, retaining the old record
 under a surviving track's ID. Ownership can move through chains of referenced
 records; stale records are removed only if their owner slot is needed. Duplicate

@@ -92,6 +92,36 @@ To inspect a file from the command line:
 cargo run --example dump_sysinfo -- /path/to/SysInfoExtended
 ```
 
+## Recover retained artwork backups
+
+With exclusive access to the mounted iPod, pass the backup directory from the
+failed write's error to the recovery command:
+
+```sh
+cargo run --bin rpodlib-recover-artwork -- /media/ipod /path/to/.rpodlib-backup
+```
+
+The command restores retained `ArtworkDB`, `.ithmb`, `iTunesDB`,
+`iTunesCDB`, `iTunesSD`, and the SQLite companion files under
+`iTunes Library.itlp`, including `Locations.itdb.cbk`. It validates
+artwork links and thumbnail ranges against the database the device will
+read, giving `iTunesCDB` precedence. It restores thumbnails and companions
+before the main databases and refuses to overwrite a different file.
+It accepts identical destinations from an earlier attempt and clears the
+write guard after recovery. If interrupted, rerun the same command with the
+same backup directory. Recovery discards its unfinished temporary copy and
+resumes using any complete files already restored. If interrupted while
+deleting staged files or backups, recovery resumes cleanup. The backup
+directory blocks writes until recovery removes it, even when empty. Recovery
+removes staged databases and thumbnail copies from rpodlib-generated
+staging directories and removes those directories when empty. If recovery
+is interrupted after the backup directory is gone, an empty staging directory
+is safe to leave in place. The next write skips occupied staging paths.
+Recovery leaves unrelated entries and caller-owned staging files in place.
+When a live `iTunesCDB` takes precedence, a retained nonempty `iTunesDB`
+must parse and is restored byte for byte as the fallback catalog. Keep the
+original backup filenames.
+
 ## Migration Rule
 
 Keep ports vertical and test-gated. New modules should land with fixtures or

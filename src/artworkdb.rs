@@ -28,6 +28,12 @@ use crate::photodb::{
 };
 use crate::{Error, Result};
 
+pub(crate) mod reclaim;
+mod recovery;
+pub use recovery::recover_artwork_backups;
+#[cfg(test)]
+pub(crate) use recovery::recover_artwork_backups_with_file_ops;
+
 // ─── error helper ────────────────────────────────────────────────────────────
 
 fn adb_err(msg: impl Into<String>) -> Error {
@@ -1619,8 +1625,8 @@ pub fn merge_existing_artwork(
         &[],
         &[],
         &[],
-        &[],
         &std::collections::BTreeMap::new(),
+        &reclaim::ArtworkReclamation::default(),
     )
 }
 
@@ -1632,9 +1638,9 @@ pub(crate) fn merge_existing_artwork_replacing(
     max_file_size: usize,
     replacements: &[u64],
     reassigned_owners: &[(u32, u64)],
-    removed_ids: &[u32],
     copied_records: &[Artwork],
     logical_uyvy_sizes: &std::collections::BTreeMap<i32, (u32, u32)>,
+    reclamation: &reclaim::ArtworkReclamation,
 ) -> Result<MergedArtwork> {
     use std::collections::HashSet;
     let path = crate::paths::get_path(artwork_dir, "ArtworkDB")
@@ -1676,6 +1682,19 @@ pub(crate) fn merge_existing_artwork_replacing(
             reserved.insert(name.to_ascii_lowercase());
         }
     }
+    reserved.extend(
+        existing
+            .iter()
+            .filter_map(|image| image.thumbnail.as_ref())
+            .flat_map(Thumb::ipod_items)
+            .filter_map(|item| item.filename.strip_prefix(':'))
+            .map(str::to_ascii_lowercase),
+    );
+    reserved.extend(
+        reclamation
+            .filenames()
+            .map(|name| name[1..].to_ascii_lowercase()),
+    );
     let mut generated = if additions.is_empty() {
         GeneratedArtwork {
             database: Vec::new(),
@@ -1693,9 +1712,6 @@ pub(crate) fn merge_existing_artwork_replacing(
         )?
     };
     existing.retain_mut(|image| {
-        if removed_ids.contains(&image.id) {
-            return false;
-        }
         if let Some((_, owner)) = reassigned_owners.iter().find(|(id, _)| *id == image.id) {
             image.dbid = *owner;
             true
@@ -1705,6 +1721,7 @@ pub(crate) fn merge_existing_artwork_replacing(
     });
     existing.extend_from_slice(copied_records);
     existing.append(&mut generated.records);
+    reclamation.rebase(&mut existing)?;
     generated.database = serialize_artwork_db(&existing, formats)?;
     generated.records = existing;
     Ok(MergedArtwork {
@@ -1720,6 +1737,15 @@ impl GeneratedArtwork {
     /// unused `.ithmb` files. Updating an existing ArtworkDB requires a
     /// separate merge and is deliberately rejected by this operation.
     pub fn install_new(&self, artwork_dir: &std::path::Path) -> Result<()> {
+        use std::io::Write;
+        self.install_new_with_database_write(artwork_dir, |_, file, data| file.write_all(data))
+    }
+
+    pub(crate) fn install_new_with_database_write(
+        &self,
+        artwork_dir: &std::path::Path,
+        write_database: impl FnOnce(&std::path::Path, &mut std::fs::File, &[u8]) -> std::io::Result<()>,
+    ) -> Result<()> {
         use std::io::Write;
         validate_generated_filenames(&self.files)?;
         if crate::paths::get_path(artwork_dir, "ArtworkDB").is_some() {
@@ -1742,8 +1768,8 @@ impl GeneratedArtwork {
                 .write(true)
                 .create_new(true)
                 .open(&path)?;
-            created.push(path);
-            output.write_all(&self.database)?;
+            created.push(path.clone());
+            write_database(&path, &mut output, &self.database)?;
             output.flush()?;
             Ok(())
         })();

@@ -10688,10 +10688,9 @@ mod tests_thumb_ffi {
 // Track thumbnail query helpers  (mirrors itdb_track.c non-pixbuf surface)
 // ---------------------------------------------------------------------------
 
-/// Return 1 if the track has artwork thumbnail metadata present (`has_artwork == 0x01`),
-/// 0 if not or on NULL input.
-///
-/// Mirrors `itdb_track_has_thumbnails()` in `itdb_track.c`.
+/// Read the iTunesDB artwork flag. Returns 1 for flag 0x01 and 0 otherwise
+/// or on NULL input. Use [`rpodlib_itunesdb_track_has_thumbnails`] to check
+/// the attached thumbnail source.
 ///
 /// # Safety
 /// `track` must be null or a valid borrowed pointer from a live `RpodlibItunesDb`.
@@ -10702,6 +10701,23 @@ pub unsafe extern "C" fn rpodlib_track_has_thumbnails(
     catching_opt(0, || {
         let t = unsafe { ptr_to_track(track) }?;
         Some(if t.has_thumbnails() { 1 } else { 0 })
+    })
+}
+
+/// Return 1 for a pending or stored thumbnail source, 0 if absent, or
+/// -1 for a null database or ArtworkDB error. This does not read pixels.
+///
+/// # Safety
+/// `db` must be null or a live database with shared access.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_itunesdb_track_has_thumbnails(
+    db: *const RpodlibItunesDb,
+    track_id: u32,
+) -> i32 {
+    catching_opt(-1, || {
+        // SAFETY: the C caller supplies shared access to a live database.
+        let db = unsafe { ptr_to_itunesdb(db) }?;
+        Some(i32::from(db.track_has_thumbnails(track_id).ok()?))
     })
 }
 
@@ -11045,9 +11061,9 @@ pub unsafe extern "C" fn rpodlib_itunesdb_track_remove_thumbnails(
 }
 
 /// Associate artwork with the track identified by `track_id` using the local
-/// file at `filename`.  Stats the file to determine `artwork_size`.
+/// file at `filename`. Stats the file for its size and creation timestamp.
 /// Returns 1 on success, 0 on NULL db, unknown track, NULL filename, or
-/// missing file.
+/// invalid source metadata. A source metadata error clears the track artwork.
 ///
 /// Mirrors the track-metadata side of `itdb_track_set_thumbnails()` from
 /// `itdb_track.c`.  The source remains available for previews and writes.
@@ -11080,7 +11096,8 @@ pub unsafe extern "C" fn rpodlib_itunesdb_track_set_thumbnails_from_file(
 
 /// Associate artwork with the track identified by `track_id` using raw image
 /// bytes.  Sets `artwork_size` to `len`, `artwork_count = 1`, `has_artwork =
-/// 0x01`.  Returns 1 on success, 0 on NULL db, unknown track, or NULL data.
+/// 0x01` and captures the current time. Returns 1 on success, 0 on NULL db,
+/// unknown track, NULL data, or invalid source metadata.
 ///
 /// Mirrors the track-metadata side of `itdb_track_set_thumbnails_from_data()`
 /// from `itdb_track.c`.  The source remains available for previews and writes.

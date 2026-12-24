@@ -2462,12 +2462,18 @@ void rpodlib_artwork_set_thumb(RpodlibArtwork *artwork, RpodlibThumb *thumb);
  * ------------------------------------------------------------------------- */
 
 /**
- * Return 1 if the track has artwork thumbnail metadata present, 0 if not
- * or on NULL input.
- *
- * Mirrors itdb_track_has_thumbnails().
+ * Read the iTunesDB artwork flag. Returns 1 for flag 0x01 and 0 otherwise
+ * or on NULL input. Use rpodlib_itunesdb_track_has_thumbnails to check the
+ * attached thumbnail source.
  */
 int rpodlib_track_has_thumbnails(const RpodlibTrack *track);
+
+/* Check for a pending or stored source without reading pixels.
+ * Mirrors itdb_track_has_thumbnails(). The database must stay live and
+ * unmodified during the call. Returns 1 if present, 0 if artwork or track
+ * is absent, or -1 for a NULL database or ArtworkDB error. */
+int32_t rpodlib_itunesdb_track_has_thumbnails(const RpodlibItunesDb *db,
+                                             uint32_t track_id);
 
 typedef struct RpodlibThumbnailMemoryUsage {
     size_t limit_bytes; /* 0: database-wide budget disabled */
@@ -2583,9 +2589,9 @@ int rpodlib_itunesdb_track_remove_thumbnails(RpodlibItunesDb *db,
 
 /**
  * Associate artwork with track_id from a local file.  Stats filename for the
- * artwork_size; sets artwork_count = 1 and has_artwork = 0x01.
- * Returns 1 on success, 0 on NULL db, unknown track, NULL filename, or
- * missing file.
+ * artwork_size and creation time; sets artwork_count = 1 and has_artwork = 0x01.
+ * Returns 1 on success, 0 on NULL db, unknown track, NULL filename, or invalid
+ * source metadata. A source metadata error clears the track artwork.
  *
  * Retains the source for a later mountpoint write.
  */
@@ -2596,7 +2602,8 @@ int rpodlib_itunesdb_track_set_thumbnails_from_file(RpodlibItunesDb *db,
 /**
  * Associate artwork with track_id from raw image bytes.
  * Sets artwork_size = len, artwork_count = 1, has_artwork = 0x01.
- * Returns 1 on success, 0 on NULL db, unknown track, or NULL data.
+ * Captures the current time. Returns 1 on success, 0 on NULL db, unknown track,
+ * NULL data, or invalid source metadata.
  *
  * Retains a copy of the source for a later mountpoint write.
  */
@@ -2604,7 +2611,8 @@ int rpodlib_itunesdb_track_set_thumbnails_from_data(RpodlibItunesDb *db,
                                                      uint32_t track_id,
                                                      const uint8_t *data,
                                                      size_t len);
-/* Associate a snapshot of a borrowed, live 8-bit RGB/RGBA GdkPixbuf.
+/* Associate a snapshot of a borrowed, live 8-bit RGB/RGBA GdkPixbuf and
+ * capture the current time.
  * The matching libraries must be configured and pixels stable during the
  * call. Returns 1 on success, 0 on error. Supports previews and device writes. */
 int32_t rpodlib_itunesdb_track_set_thumbnails_from_pixbuf(RpodlibItunesDb *db,

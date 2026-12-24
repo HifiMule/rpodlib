@@ -349,7 +349,7 @@ impl Thumb {
     }
 }
 
-/// Source time retained for a pending PhotoDB photo until its first commit.
+/// Source time retained for pending photo or track artwork until its first commit.
 /// This bookkeeping is not serialized and is preserved when artwork is cloned.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PendingPhotoTimestamp {

@@ -6,13 +6,17 @@
 use crate::itunesdb::ItunesDb;
 use std::fmt::Write;
 
-const COMPANION_FILES: [&str; 5] = [
+pub(crate) const COMPANION_FILES: [&str; 5] = [
     "Dynamic.itdb",
     "Extras.itdb",
     "Genius.itdb",
     "Library.itdb",
     "Locations.itdb",
 ];
+pub(crate) const LOCATIONS_CHECKPOINT: &str = "Locations.itdb.cbk";
+pub(crate) const COMPANION_DIRECTORY: &str = "iTunes Library.itlp";
+pub(crate) const DEVICE_WRITE_BACKUP_DIR: &str = ".rpodlib-backup";
+pub(crate) const DEVICE_WRITE_STAGE_PREFIX: &str = ".rpodlib-stage-";
 
 fn sqlite_error(error: impl std::fmt::Display) -> crate::Error {
     crate::Error::parse(
@@ -296,8 +300,39 @@ pub fn install_staged_device_write(
 
 pub(crate) struct ArtworkInstall<'a> {
     pub directory: &'a std::path::Path,
-    pub filenames: &'a [String],
+    pub filenames: &'a [&'a str],
     pub expected_database: Option<&'a [u8]>,
+    pub retired: &'a [crate::artworkdb::reclaim::RetiredThumbnail],
+}
+
+/// A retained backup directory marks a device write that still needs recovery.
+pub(crate) fn reject_pending_device_recovery(
+    itunes_directory: &std::path::Path,
+) -> crate::Result<()> {
+    let mut pending = None;
+    for entry in std::fs::read_dir(itunes_directory)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let backup = entry.path().join(DEVICE_WRITE_BACKUP_DIR);
+        match std::fs::symlink_metadata(&backup) {
+            Ok(_) => {
+                if pending.as_ref().is_none_or(|previous| &backup < previous) {
+                    pending = Some(backup);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if let Some(backup) = pending {
+        return Err(sqlite_error(format!(
+            "device write recovery required before retrying (backup: {})",
+            backup.display()
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn install_staged_device_write_with_artwork(
@@ -332,29 +367,46 @@ fn install_staged_set(
     shuffle: bool,
     artwork: Option<ArtworkInstall<'_>>,
 ) -> crate::Result<()> {
-    const FILES: [&str; 6] = [
-        "Dynamic.itdb",
-        "Extras.itdb",
-        "Genius.itdb",
-        "Library.itdb",
-        "Locations.itdb",
-        "Locations.itdb.cbk",
-    ];
+    install_staged_set_with_backup_rename(
+        staging,
+        itunes_directory,
+        include_main,
+        uncompressed,
+        shuffle,
+        artwork,
+        |source, target| std::fs::rename(source, target),
+    )
+}
+
+pub(crate) fn install_staged_set_with_backup_rename(
+    staging: &std::path::Path,
+    itunes_directory: &std::path::Path,
+    include_main: bool,
+    uncompressed: bool,
+    shuffle: bool,
+    artwork: Option<ArtworkInstall<'_>>,
+    mut rename_backup: impl FnMut(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+) -> crate::Result<()> {
     let staging = staging.canonicalize()?;
     let itunes = itunes_directory.canonicalize()?;
     if staging.parent() != Some(itunes.as_path())
         || staging
             .file_name()
-            .is_some_and(|name| name == "iTunes Library.itlp")
+            .is_some_and(|name| name == COMPANION_DIRECTORY)
     {
         return Err(sqlite_error(
             "staging must be a separate direct child of the iTunes directory",
         ));
     }
+    reject_pending_device_recovery(&itunes)?;
     let mut files: Vec<(&str, bool)> = if uncompressed {
         Vec::new()
     } else {
-        FILES.into_iter().map(|name| (name, true)).collect()
+        COMPANION_FILES
+            .into_iter()
+            .chain([LOCATIONS_CHECKPOINT])
+            .map(|name| (name, true))
+            .collect()
     };
     if include_main {
         files.extend([("iTunesCDB", false), ("iTunesDB", false)]);
@@ -413,11 +465,14 @@ fn install_staged_set(
             }
             thumbnails.push((source, directory.join(bare)));
         }
+        for file in plan.retired {
+            file.checked_path(&directory)?;
+        }
         Some((source, target, thumbnails))
     } else {
         None
     };
-    let destination = itunes.join("iTunes Library.itlp");
+    let destination = itunes.join(COMPANION_DIRECTORY);
     let created_destination = if uncompressed {
         false
     } else {
@@ -435,7 +490,7 @@ fn install_staged_set(
             Err(error) => return Err(error.into()),
         }
     };
-    let backup = staging.join(".rpodlib-backup");
+    let backup = staging.join(DEVICE_WRITE_BACKUP_DIR);
     if let Err(error) = std::fs::create_dir(&backup) {
         if created_destination {
             let _ = std::fs::remove_dir(&destination);
@@ -538,6 +593,26 @@ fn install_staged_set(
             std::fs::rename(&source, &target)?;
             moved.last_mut().unwrap().4 = true;
         }
+        if let (Some(plan), Some((_, target_db, _))) = (&artwork, &artwork_paths) {
+            // Both databases now point at staged thumbnail files. Renaming
+            // the obsolete files last keeps them available during rollback.
+            let directory = target_db.parent().unwrap();
+            for file in plan.retired {
+                let target = file.checked_path(directory)?;
+                // Keep the original basename so manual recovery can put a
+                // retained backup back where the old ArtworkDB expects it.
+                let previous = backup.join(target.file_name().unwrap());
+                rename_backup(&target, &previous)?;
+                moved.push((
+                    std::path::PathBuf::new(),
+                    target,
+                    previous,
+                    true,
+                    false,
+                    false,
+                ));
+            }
+        }
         Ok(())
     })();
     if let Err(error) = install_result {
@@ -554,8 +629,10 @@ fn install_staged_set(
                 }
             }
             if had_previous {
-                if let Err(e) = std::fs::rename(previous, &target) {
-                    rollback_error.get_or_insert(e);
+                if let Err(e) = rename_backup(&previous, &target) {
+                    rollback_error.get_or_insert_with(|| {
+                        std::io::Error::other(format!("restoring {}: {e}", target.display()))
+                    });
                 }
             }
         }
@@ -1317,11 +1394,12 @@ mod tests {
         std::fs::write(art.join("ArtworkDB"), b"old artwork").unwrap();
         std::fs::write(itunes.join("iTunesDB"), b"old database").unwrap();
         std::fs::create_dir(itunes.join("iTunesSD")).unwrap();
-        let names = vec![":F1_2.ithmb".to_owned()];
+        let names = [":F1_2.ithmb"];
         let plan = || ArtworkInstall {
             directory: &art,
             filenames: &names,
             expected_database: Some(b"old artwork"),
+            retired: &[],
         };
         assert!(install_staged_uncompressed_with_artwork(&stage, &itunes, true, plan()).is_err());
         assert_eq!(
@@ -1363,11 +1441,12 @@ mod tests {
         std::fs::write(art.join("ArtworkDB"), b"old artwork").unwrap();
         std::fs::write(itunes.join("iTunesCDB"), b"old database").unwrap();
         std::fs::create_dir(itunes.join("iTunesDB")).unwrap();
-        let names = vec![":F1_2.ithmb".to_owned()];
+        let names = [":F1_2.ithmb"];
         let plan = || ArtworkInstall {
             directory: &art,
             filenames: &names,
             expected_database: Some(b"old artwork"),
+            retired: &[],
         };
         assert!(install_staged_device_write_with_artwork(&stage, &itunes, plan()).is_err());
         assert_eq!(

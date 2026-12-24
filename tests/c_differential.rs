@@ -1037,6 +1037,15 @@ fn check_pixbuf_sparse_rotation(processor: &rpodlib::image::GdkThumbnailProcesso
         rpodlib::parse_photo_db(&std::fs::read(control.join("Artwork/ArtworkDB")).unwrap())
             .unwrap();
     assert_eq!(artwork.photos.len(), 3);
+    for photo in &artwork.photos {
+        let track = loaded
+            .tracks
+            .iter()
+            .find(|track| track.dbid == photo.dbid)
+            .unwrap();
+        assert_eq!(photo.artwork_size, track.artwork_size + 1);
+        assert_ne!(photo.creation_date, 0);
+    }
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -1889,10 +1898,7 @@ fn decoded_and_scaled_pixels_match_c_gdk_pixbuf() {
             .collect::<Vec<_>>(),
         [66, 65]
     );
-    assert_eq!(
-        std::fs::read(artwork_dir.join("F1_1.ithmb")).unwrap(),
-        first
-    );
+    assert!(!artwork_dir.join("F1_1.ithmb").exists());
     assert!(artwork_dir.join("F1_3.ithmb").exists());
 
     let shared_track = Track {
@@ -2238,7 +2244,10 @@ fn decoded_and_scaled_pixels_match_c_gdk_pixbuf() {
         44
     );
     assert!(!records.photos.iter().any(|image| image.id == 69));
-    assert!(plain_control.join("Artwork/F1_5.ithmb").is_file());
+    let replacement = records.photos.iter().find(|image| image.id == 70).unwrap();
+    for item in replacement.thumbnail.as_ref().unwrap().ipod_items() {
+        assert!(Thumb::ipod_get_filename(&plain_root, item).unwrap().is_file());
+    }
     for (id, dbid) in [(4, 45), (5, 46)] {
         let mut track = Track {
             id,

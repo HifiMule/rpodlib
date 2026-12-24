@@ -64,6 +64,115 @@ static int inspect_members(Itdb_PhotoDB *db)
     return 0;
 }
 
+static int write_track_artwork(const char *mount, const char *path)
+{
+    Itdb_iTunesDB *db = itdb_new();
+    Itdb_Playlist *playlist = itdb_playlist_new("Device", FALSE);
+    Itdb_Track *file_track = itdb_track_new();
+    Itdb_Track *data_track = itdb_track_new();
+    GError *error = NULL;
+    gchar *bytes = NULL;
+    gsize length = 0;
+    int ok;
+
+    itdb_set_mountpoint(db, mount);
+    itdb_playlist_set_mpl(playlist);
+    itdb_playlist_add(db, playlist, -1);
+    file_track->dbid = 101;
+    data_track->dbid = 102;
+    itdb_track_add(db, file_track, -1);
+    itdb_track_add(db, data_track, -1);
+    itdb_playlist_add_track(playlist, file_track, -1);
+    itdb_playlist_add_track(playlist, data_track, -1);
+    ok = g_file_get_contents(path, &bytes, &length, &error) &&
+         itdb_track_set_thumbnails(file_track, path) &&
+         itdb_track_set_thumbnails_from_data(data_track, (const guchar *)bytes, length) &&
+         itdb_write(db, &error);
+    if (!ok) {
+        fprintf(stderr, "Could not write track artwork: %s\n", error ? error->message : "no error");
+    }
+    g_clear_error(&error);
+    g_free(bytes);
+    itdb_free(db);
+    return ok ? 0 : 2;
+}
+
+static int inspect_track_thumbnails(const char *mount)
+{
+    GError *error = NULL;
+    Itdb_iTunesDB *db = itdb_parse(mount, &error);
+    GList *entry;
+    if (!db) {
+        fprintf(stderr, "Could not read iTunesDB: %s\n", error ? error->message : "no error");
+        g_clear_error(&error);
+        return 2;
+    }
+    for (entry = db->tracks; entry; entry = entry->next) {
+        Itdb_Track *track = entry->data;
+        printf("%" G_GUINT64_FORMAT " %d\n", track->dbid, itdb_track_has_thumbnails(track) != 0);
+    }
+    itdb_free(db);
+    return 0;
+}
+
+/* Dump the track <-> artwork wiring after itdb_parse ran
+ * mhfd_associate_itunesdb_artwork on the mount's ArtworkDB. */
+static int inspect_association(const char *mount)
+{
+    GError *error = NULL;
+    Itdb_iTunesDB *db = itdb_parse(mount, &error);
+    GList *entry;
+    if (!db) {
+        fprintf(stderr, "Could not read iTunesDB: %s\n", error ? error->message : "no error");
+        g_clear_error(&error);
+        return 2;
+    }
+    for (entry = db->tracks; entry; entry = entry->next) {
+        Itdb_Track *track = entry->data;
+        int has = itdb_track_has_thumbnails(track) != 0;
+        printf("%" G_GUINT64_FORMAT " %u %d %u\n", track->dbid, track->mhii_link,
+               track->has_artwork, (has && track->artwork) ? track->artwork->id : 0);
+    }
+    itdb_free(db);
+    return 0;
+}
+
+static int rewrite_track_artwork(const char *mount, int remove_first)
+{
+    GError *error = NULL;
+    Itdb_iTunesDB *db = itdb_parse(mount, &error);
+    int ok = 0;
+    if (db) {
+        if (remove_first && db->tracks) {
+            itdb_track_remove_thumbnails(db->tracks->data);
+        }
+        ok = itdb_write(db, &error);
+        itdb_free(db);
+    }
+    if (!ok) {
+        fprintf(stderr, "Could not rewrite track artwork: %s\n", error ? error->message : "no error");
+    }
+    g_clear_error(&error);
+    return ok ? 0 : 2;
+}
+
+static int replace_track_artwork(const char *mount, const char *path, int replace_last)
+{
+    GError *error = NULL;
+    Itdb_iTunesDB *db = itdb_parse(mount, &error);
+    int ok = 0;
+    if (db && db->tracks) {
+        GList *entry = replace_last ? g_list_last(db->tracks) : db->tracks;
+        ok = itdb_track_set_thumbnails(entry->data, path) && itdb_write(db, &error);
+    }
+    if (!ok) {
+        fprintf(stderr, "Could not replace track artwork: %s\n", error ? error->message : "no error");
+    }
+    g_clear_error(&error);
+    if (db) itdb_free(db);
+    return ok ? 0 : 2;
+}
+
 int main(int argc, char **argv)
 {
     Itdb_PhotoDB *db;
@@ -75,6 +184,13 @@ int main(int argc, char **argv)
         return 0;
     }
     if (argc != 4) return 2;
+    if (strcmp(argv[1], "track-artwork") == 0) return write_track_artwork(argv[2], argv[3]);
+    if (strcmp(argv[1], "inspect-track-thumbnails") == 0) return inspect_track_thumbnails(argv[2]);
+    if (strcmp(argv[1], "inspect-association") == 0) return inspect_association(argv[2]);
+    if (strcmp(argv[1], "rewrite-track-artwork") == 0) return rewrite_track_artwork(argv[2], 0);
+    if (strcmp(argv[1], "remove-first-track-artwork") == 0) return rewrite_track_artwork(argv[2], 1);
+    if (strcmp(argv[1], "replace-first-track-artwork") == 0) return replace_track_artwork(argv[2], argv[3], 0);
+    if (strcmp(argv[1], "replace-last-track-artwork") == 0) return replace_track_artwork(argv[2], argv[3], 1);
     create = strcmp(argv[1], "create") == 0;
     metadata = strcmp(argv[1], "metadata") == 0;
     db = (create || metadata) ? itdb_photodb_create(argv[2]) : itdb_photodb_parse(argv[2], &error);

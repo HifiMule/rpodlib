@@ -20,11 +20,28 @@ use crate::{chapterdata::ChapterData, Error, ErrorKind, Result};
 use std::cmp::Reverse;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Seconds between the Mac OS classic epoch (1904-01-01) and Unix epoch.
 const MAC_EPOCH_DIFF: i64 = 2_082_844_800;
 /// Manual playlist order. Matches `ITDB_PSO_MANUAL` in `itdb.h`.
 const PLAYLIST_SORT_MANUAL: u32 = 1;
+
+fn create_device_write_stage(itunes: &Path, next_stage: &AtomicU64) -> Result<PathBuf> {
+    loop {
+        let stage = itunes.join(format!(
+            "{}{}-{}",
+            crate::sqlite::DEVICE_WRITE_STAGE_PREFIX,
+            std::process::id(),
+            next_stage.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::create_dir(&stage) {
+            Ok(()) => return Ok(stage),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
 
 fn mac_to_unix(t: u32, timezone_shift: i32) -> i64 {
     if t == 0 {
@@ -391,8 +408,11 @@ pub struct Track {
     /// ArtworkDB record ID associated with this track, or zero when unknown.
     /// This is populated from ArtworkDB rather than the iTunesDB track header.
     pub artwork_id: u32,
-    /// File or memory image waiting to be generated at the next artwork write.
+    /// Source image waiting to be generated at the next artwork write.
     pub pending_artwork: Option<crate::artwork::Thumb>,
+    /// Source timestamp captured by the thumbnail setters. Clear it when
+    /// assigning a new source directly to `pending_artwork`.
+    pub pending_artwork_timestamp: Option<crate::artwork::PendingPhotoTimestamp>,
     pub sample_rate2: f32,
     pub time_released: i64,
     /// Unknown field at binary offset 144.  Values: 0x000c (MP3), 0x0033 (AAC),
@@ -1394,6 +1414,32 @@ struct PendingArtworkWrite {
     directory: PathBuf,
     generated: crate::artworkdb::GeneratedArtwork,
     previous_database: Option<Vec<u8>>,
+    reclamation: crate::artworkdb::reclaim::ArtworkReclamation,
+}
+
+impl PendingArtworkWrite {
+    fn filenames(&self) -> impl Iterator<Item = &str> {
+        self.generated
+            .files
+            .iter()
+            .map(|file| file.filename.as_str())
+            .chain(self.reclamation.filenames())
+    }
+
+    fn stage(&self, directory: &Path) -> Result<()> {
+        self.stage_with_database_write(directory, |_, file, data| file.write_all(data))
+    }
+
+    fn stage_with_database_write(
+        &self,
+        directory: &Path,
+        write_database: impl FnOnce(&Path, &mut std::fs::File, &[u8]) -> std::io::Result<()>,
+    ) -> Result<()> {
+        std::fs::create_dir(directory)?;
+        self.generated
+            .install_new_with_database_write(directory, write_database)?;
+        self.reclamation.stage(&self.directory, directory)
+    }
 }
 
 impl ItunesDb {
@@ -1425,6 +1471,7 @@ impl ItunesDb {
         &self,
         mountpoint: &Path,
         caps: &crate::device::DeviceCapabilities<'_>,
+        timezone: i32,
     ) -> crate::Result<Option<(Self, PendingArtworkWrite)>> {
         let has_pending = self
             .tracks
@@ -1461,55 +1508,57 @@ impl ItunesDb {
             .as_ref()
             .map(|bytes| crate::artworkdb::parse_photo_db(bytes))
             .transpose()?;
-        let owner_bindings: std::collections::HashSet<(u64, u32)> = existing
-            .as_ref()
-            .map(|db| {
-                let by_owner: std::collections::HashMap<u64, u32> = db
-                    .photos
-                    .iter()
-                    .map(|image| (image.dbid, image.id))
-                    .collect();
-                self.tracks
-                    .iter()
-                    .filter(|track| track.pending_artwork.is_none() && track.has_artwork != 2)
-                    .filter_map(|track| {
-                        let id = if track.mhii_link != 0 {
-                            track.mhii_link
-                        } else if track.artwork_id != 0 {
-                            track.artwork_id
-                        } else if track.has_artwork == 1 {
-                            by_owner.get(&track.dbid).copied().unwrap_or(0)
-                        } else {
-                            0
-                        };
-                        (id != 0).then_some((track.dbid, id))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !has_pending {
-            let db = existing.as_ref().unwrap();
-            let orphaned = db
+        let mut stored_references = Vec::new();
+        let mut replacements = Vec::new();
+        let mut reclamation = crate::artworkdb::reclaim::ArtworkReclamation::default();
+        if let Some(db) = &existing {
+            let by_owner: std::collections::HashMap<_, _> = db
                 .photos
                 .iter()
-                .any(|image| !owner_bindings.contains(&(image.dbid, image.id)));
-            let mut seen = std::collections::HashSet::new();
-            let split_shared = !caps.supports_sparse_artwork()
-                && self
-                    .tracks
+                .map(|image| (image.dbid, image.id))
+                .collect();
+            let mut owner_bindings = std::collections::HashSet::new();
+            for (index, track) in self.tracks.iter().enumerate() {
+                if track.pending_artwork.is_some() {
+                    continue;
+                }
+                // A resolved reference survives a stale flag. Use the flag
+                // only for owner lookup on a track without an associated ID.
+                let id = track.artwork_reference_id().or_else(|| {
+                    if track.has_thumbnails() {
+                        by_owner.get(&track.dbid).copied()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(id) = id.filter(|&id| id != 0) {
+                    stored_references.push((index, id));
+                    owner_bindings.insert((track.dbid, id));
+                }
+            }
+            replacements.extend(
+                db.photos
                     .iter()
-                    .filter(|track| track.has_artwork != 2)
-                    .map(|track| {
-                        if track.mhii_link != 0 {
-                            track.mhii_link
-                        } else {
-                            track.artwork_id
-                        }
-                    })
-                    .filter(|id| *id != 0)
-                    .any(|id| !seen.insert(id));
-            if !orphaned && !split_shared {
-                return Ok(None);
+                    .filter(|image| !owner_bindings.contains(&(image.dbid, image.id)))
+                    .map(|image| image.dbid),
+            );
+            let live_ids: std::collections::HashSet<_> =
+                stored_references.iter().map(|&(_, id)| id).collect();
+            reclamation = crate::artworkdb::reclaim::plan(
+                &directory,
+                db.photos
+                    .iter()
+                    .filter(|image| live_ids.contains(&image.id))
+                    .map(AsRef::as_ref),
+                &formats,
+            )?;
+            if !has_pending && replacements.is_empty() && reclamation.retired.is_empty() {
+                let mut seen = std::collections::HashSet::new();
+                let split_shared = !caps.supports_sparse_artwork()
+                    && stored_references.iter().any(|&(_, id)| !seen.insert(id));
+                if !split_shared {
+                    return Ok(None);
+                }
             }
         }
         if formats.is_empty() {
@@ -1639,7 +1688,13 @@ impl ItunesDb {
                 additions.push(crate::artwork::Artwork {
                     id: next_id,
                     dbid: track.dbid,
-                    artwork_size: track.artwork_size,
+                    creation_date: track.pending_artwork_timestamp.as_ref().map_or(0, |time| {
+                        i64::from(unix_to_mac(time.unix_seconds, timezone))
+                    }),
+                    artwork_size: track
+                        .artwork_size
+                        .checked_add(u32::from(track.artwork_count))
+                        .ok_or_else(|| itunes_err("track artwork size overflow"))?,
                     thumbnail: Some(thumb),
                     ..Default::default()
                 });
@@ -1647,24 +1702,6 @@ impl ItunesDb {
         }
         let (generated, previous_database) = if existing_path.is_some() {
             let photos = &existing.as_ref().unwrap().photos;
-            let owners_by_dbid: std::collections::HashMap<u64, u32> =
-                photos.iter().map(|image| (image.dbid, image.id)).collect();
-            let mut replacements: Vec<u64> = self
-                .tracks
-                .iter()
-                .filter(|track| track.pending_artwork.is_some() || track.has_artwork == 2)
-                .filter_map(|track| {
-                    owners_by_dbid
-                        .contains_key(&track.dbid)
-                        .then_some(track.dbid)
-                })
-                .collect();
-            for image in photos
-                .iter()
-                .filter(|image| !owner_bindings.contains(&(image.dbid, image.id)))
-            {
-                replacements.push(image.dbid);
-            }
             let mut image_ids = std::collections::HashSet::new();
             let mut image_owners = std::collections::HashSet::new();
             if photos.iter().any(|image| {
@@ -1679,27 +1716,11 @@ impl ItunesDb {
             }
             let mut references: std::collections::HashMap<u32, Vec<usize>> =
                 std::collections::HashMap::new();
-            for (index, track) in self
-                .tracks
-                .iter()
-                .enumerate()
-                .filter(|(_, track)| track.pending_artwork.is_none())
-            {
-                let id = if track.mhii_link != 0 {
-                    track.mhii_link
-                } else if track.artwork_id != 0 {
-                    track.artwork_id
-                } else if track.has_artwork == 1 {
-                    owners_by_dbid.get(&track.dbid).copied().unwrap_or(0)
-                } else {
-                    0
-                };
-                if id != 0 {
-                    if !image_ids.contains(&id) {
-                        return Err(itunes_err("track references missing artwork"));
-                    }
-                    references.entry(id).or_default().push(index);
+            for (index, id) in stored_references {
+                if !image_ids.contains(&id) {
+                    return Err(itunes_err("track references missing artwork"));
                 }
+                references.entry(id).or_default().push(index);
             }
             let mut occupied: std::collections::HashSet<u64> =
                 additions.iter().map(|image| image.dbid).collect();
@@ -1753,17 +1774,6 @@ impl ItunesDb {
                     snapshot.tracks[index].mhii_link = id;
                 }
             }
-            let mut removed_ids = Vec::new();
-            for image in photos
-                .iter()
-                .filter(|image| !references.contains_key(&image.id))
-            {
-                if replacements.contains(&image.dbid) || occupied.contains(&image.dbid) {
-                    removed_ids.push(image.id);
-                } else {
-                    occupied.insert(image.dbid);
-                }
-            }
             let merged = crate::artworkdb::merge_existing_artwork_replacing(
                 &directory,
                 &additions,
@@ -1772,9 +1782,9 @@ impl ItunesDb {
                 256_000_000,
                 &replacements,
                 &reassigned,
-                &removed_ids,
                 &copied_records,
                 &self.uyvy_logical_sizes,
+                &reclamation,
             )?;
             if existing_bytes.as_deref() != Some(merged.original_database()) {
                 return Err(itunes_err(
@@ -1802,6 +1812,7 @@ impl ItunesDb {
                 directory,
                 generated,
                 previous_database,
+                reclamation,
             },
         )))
     }
@@ -2013,6 +2024,21 @@ impl ItunesDb {
         self.artwork_cache.clear();
     }
 
+    /// Report whether a track has a pending or stored thumbnail source.
+    ///
+    /// Mirrors `itdb_track_has_thumbnails()` by checking for an attached
+    /// source. Stored artwork is resolved from the mountpoint's ArtworkDB.
+    /// This does not read or decode the image pixels.
+    pub fn track_has_thumbnails(&self, track_id: u32) -> Result<bool> {
+        let Some(track) = self.track_by_id(track_id) else {
+            return Ok(false);
+        };
+        if track.pending_artwork.is_some() {
+            return Ok(true);
+        }
+        Ok(self.with_stored_track_thumbnail(track, |_| ())?.is_some())
+    }
+
     /// Borrow pending artwork or copy the indexed thumbnail from ArtworkDB.
     /// A dangling explicit link never falls back to the owner.
     pub fn track_thumbnail_source(
@@ -2026,12 +2052,20 @@ impl ItunesDb {
         if let Some(thumb) = &track.pending_artwork {
             return Ok(Some(Cow::Borrowed(thumb)));
         }
-        let id = if track.mhii_link != 0 {
-            track.mhii_link
-        } else {
-            track.artwork_id
-        };
-        if track.has_artwork == 2 || (id == 0 && (track.dbid == 0 || !track.has_thumbnails())) {
+        Ok(self
+            .with_stored_track_thumbnail(track, crate::Thumb::clone)?
+            .map(Cow::Owned))
+    }
+
+    fn with_stored_track_thumbnail<T>(
+        &self,
+        track: &Track,
+        use_thumbnail: impl FnOnce(&crate::Thumb) -> T,
+    ) -> Result<Option<T>> {
+        let id = track.artwork_reference_id().unwrap_or(0);
+        // A linked thumbnail can exist even when the iTunesDB flag is stale.
+        // Without a link, require the flag before looking up an owner record.
+        if id == 0 && (track.dbid == 0 || !track.has_thumbnails()) {
             return Ok(None);
         }
         let Some(root) = self.mountpoint.as_deref() else {
@@ -2040,7 +2074,7 @@ impl ItunesDb {
         let Some(index) = self.artwork_cache.load(root)? else {
             return Ok(None);
         };
-        Ok(index.thumbnail(id, track.dbid)?.cloned().map(Cow::Owned))
+        Ok(index.thumbnail(id, track.dbid)?.map(use_thumbnail))
     }
 
     /// Retrieve a track preview by track ID, mirroring itdb_track_get_thumbnail.
@@ -2108,7 +2142,8 @@ impl ItunesDb {
         width: i32,
         height: i32,
     ) -> Result<Option<std::sync::Arc<crate::image::OwnedThumbnailPixels>>> {
-        self.track_thumbnail_shared_reserved(track_id, width, height, true).0
+        self.track_thumbnail_shared_reserved(track_id, width, height, true)
+            .0
     }
 
     fn track_thumbnail_shared_reserved(
@@ -2122,12 +2157,20 @@ impl ItunesDb {
         Option<artwork_cache::SharedOutputPermit<'_>>,
     ) {
         Self::split_leased(self.track_thumbnail_shared_budgeted(
-            track_id, width, height, None, wait, &|| false,
+            track_id,
+            width,
+            height,
+            None,
+            wait,
+            &|| false,
         ))
     }
 
-    fn split_leased(result: Result<Option<artwork_cache::LeasedPixels<'_>>>) -> (
-        TrackThumbnailResult, Option<artwork_cache::SharedOutputPermit<'_>>,
+    fn split_leased(
+        result: Result<Option<artwork_cache::LeasedPixels<'_>>>,
+    ) -> (
+        TrackThumbnailResult,
+        Option<artwork_cache::SharedOutputPermit<'_>>,
     ) {
         match result {
             Ok(Some((pixels, permit))) => (Ok(Some(pixels)), permit),
@@ -2175,7 +2218,8 @@ impl ItunesDb {
                 } else {
                     None
                 };
-                self.artwork_cache.stored_preview(root, request, local_cap, wait, cancelled)?
+                self.artwork_cache
+                    .stored_preview(root, request, local_cap, wait, cancelled)?
             }
             thumb => {
                 if width > 0
@@ -2212,7 +2256,41 @@ impl ItunesDb {
 
     /// Associate ArtworkDB IDs with tracks, using the sparse `mhii_link`
     /// when present and the track's persistent ID otherwise.
+    ///
+    /// Kept as a short alias; see [`Self::associate_itunesdb_artwork`] for
+    /// the full semantics.
     pub fn associate_artwork_ids(&mut self, artwork: &[std::sync::Arc<crate::artwork::Artwork>]) {
+        self.associate_itunesdb_artwork(artwork);
+    }
+
+    /// Wire parsed ArtworkDB records to this database's tracks.
+    ///
+    /// Direct port of `mhfd_associate_itunesdb_artwork()` from
+    /// `gtkpod-libgpod/src/db-artwork-parser.c`, which runs at the end of
+    /// ArtworkDB parsing for `DB_TYPE_ITUNES` databases. In the C model each
+    /// track owns an `Itdb_Artwork` copy; this port keeps the established Rust
+    /// representation instead, where a track links to ArtworkDB records
+    /// through its `artwork_id` / `mhii_link` fields:
+    ///
+    /// 1. Legacy `dbid` link: for each artwork record, the track whose
+    ///    `dbid` equals the record's `dbid` gets `artwork_id = record.id`
+    ///    (a duplicate `dbid` resolves to the last track, matching the C
+    ///    `g_hash_table_insert` overwrite; records with no matching track
+    ///    are ignored, matching the C warning-only path).
+    /// 2. Sparse `mhii_link` link: for each track with a nonzero
+    ///    `mhii_link`, the link wins over the `dbid` association — if an
+    ///    artwork record with that ID exists, `artwork_id = mhii_link`;
+    ///    otherwise the track is inconsistent and
+    ///    [`Track::remove_thumbnails`] clears it (the C path calls
+    ///    `itdb_track_remove_thumbnails`).
+    ///
+    /// One deliberate deviation: C aborts the whole association with a
+    /// critical warning when a track has a resolvable `mhii_link` but no
+    /// `dbid`-matched artwork (`g_return_val_if_fail (track->artwork, -1)`);
+    /// the caller ignores that failure. The Rust port simply sets
+    /// `artwork_id`, which is the only consistent state in the ID-based
+    /// model.
+    pub fn associate_itunesdb_artwork(&mut self, artwork: &[std::sync::Arc<crate::artwork::Artwork>]) {
         use std::collections::{HashMap, HashSet};
         let mut tracks_by_dbid = HashMap::new();
         for (index, track) in self.tracks.iter().enumerate() {
@@ -2854,6 +2932,7 @@ impl ItunesDb {
     /// Shuffle devices also receive an iTunesSD companion database. Devices
     /// requiring SQLite companion databases are staged, signed and installed
     /// as a set. iPhone-family devices require the `iphone` feature.
+    /// Retained recovery backups from an incomplete device write block new writes.
     ///
     /// Requires `self.mountpoint` to be set; returns an error otherwise.
     /// This shared-reference API leaves pending artwork in memory after a
@@ -2875,6 +2954,7 @@ impl ItunesDb {
                 ),
             ))
         })?;
+        crate::sqlite::reject_pending_device_recovery(&itunes_dir)?;
         let (flat, generation, extended) = self.artwork_device_info(mountpoint)?;
         let caps = match extended.as_ref() {
             Some(props) => crate::device::DeviceCapabilities::with_sysinfo(generation, props),
@@ -2904,9 +2984,9 @@ impl ItunesDb {
                 None,
             );
         }
-        let pending = self.prepare_pending_artwork(mountpoint, &caps)?;
-        let database = pending.as_ref().map_or(self, |(db, _)| db);
         let timezone = crate::tzinfo::timezone_for_mountpoint(mountpoint);
+        let pending = self.prepare_pending_artwork(mountpoint, &caps, timezone)?;
+        let database = pending.as_ref().map_or(self, |(db, _)| db);
         let mut data = database.serialize_prepared_with_timezone(timezone)?.0;
         if caps.supports_compressed_itunesdb() {
             data = crate::zlib::compress_itunescdb(&data)?;
@@ -2939,69 +3019,75 @@ impl ItunesDb {
             None
         };
         if let Some((_, artwork)) = pending.as_ref() {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
-            let staging = loop {
-                let path = itunes_dir.join(format!(
-                    ".rpodlib-stage-{}-{}",
-                    std::process::id(),
-                    NEXT_STAGE.fetch_add(1, Ordering::Relaxed)
-                ));
-                match std::fs::create_dir(&path) {
-                    Ok(()) => break path,
-                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(error) => return Err(error.into()),
-                }
-            };
-            let result = (|| {
-                std::fs::write(staging.join("iTunesDB"), &data)?;
-                if let Some(bytes) = shuffle.as_ref() {
-                    std::fs::write(staging.join("iTunesSD"), bytes)?;
-                }
-                let artwork_stage = staging.join("artwork");
-                std::fs::create_dir(&artwork_stage)?;
-                artwork.generated.install_new(&artwork_stage)?;
-                let names: Vec<String> = artwork
-                    .generated
-                    .files
-                    .iter()
-                    .map(|file| file.filename.clone())
-                    .collect();
-                let installed = crate::sqlite::install_staged_uncompressed_with_artwork(
-                    &staging,
-                    &itunes_dir,
-                    shuffle.is_some(),
-                    crate::sqlite::ArtworkInstall {
-                        directory: &artwork.directory,
-                        filenames: &names,
-                        expected_database: artwork.previous_database.as_deref(),
-                    },
-                );
-                self.clear_artwork_cache();
-                installed?;
-                Self::rename_post_write_files(mountpoint)
-            })();
-            if !staging.join(".rpodlib-backup").exists() {
-                for name in ["iTunesDB", "iTunesSD"] {
-                    let _ = std::fs::remove_file(staging.join(name));
-                }
-                let artwork_stage = staging.join("artwork");
-                for file in &artwork.generated.files {
-                    if let Some(name) = file.filename.strip_prefix(':') {
-                        let _ = std::fs::remove_file(artwork_stage.join(name));
-                    }
-                }
-                let _ = std::fs::remove_file(artwork_stage.join("ArtworkDB"));
-                let _ = std::fs::remove_dir(&artwork_stage);
-                let _ = std::fs::remove_dir(&staging);
-            }
-            return result;
+            return self.write_uncompressed_artwork_stage(
+                mountpoint,
+                &itunes_dir,
+                artwork,
+                &data,
+                shuffle.as_deref(),
+                |_, file, data| file.write_all(data),
+            );
         }
         if let Some(shuffle) = shuffle {
             Self::write_serialized_file(&itunes_dir.join("iTunesSD"), &shuffle)?;
         }
         Self::write_serialized_file(&itunes_dir.join("iTunesDB"), &data)?;
         Self::rename_post_write_files(mountpoint)
+    }
+
+    fn write_uncompressed_artwork_stage(
+        &self,
+        mountpoint: &Path,
+        itunes_dir: &Path,
+        artwork: &PendingArtworkWrite,
+        data: &[u8],
+        shuffle: Option<&[u8]>,
+        mut write_database: impl FnMut(&Path, &mut std::fs::File, &[u8]) -> std::io::Result<()>,
+    ) -> Result<()> {
+        static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+        let staging = create_device_write_stage(itunes_dir, &NEXT_STAGE)?;
+        let result = (|| {
+            let path = staging.join("iTunesDB");
+            write_database(&path, &mut std::fs::File::create(&path)?, data)?;
+            if let Some(bytes) = shuffle {
+                std::fs::write(staging.join("iTunesSD"), bytes)?;
+            }
+            let artwork_stage = staging.join("artwork");
+            artwork.stage_with_database_write(&artwork_stage, write_database)?;
+            let names: Vec<_> = artwork.filenames().collect();
+            let installed = crate::sqlite::install_staged_uncompressed_with_artwork(
+                &staging,
+                itunes_dir,
+                shuffle.is_some(),
+                crate::sqlite::ArtworkInstall {
+                    directory: &artwork.directory,
+                    filenames: &names,
+                    expected_database: artwork.previous_database.as_deref(),
+                    retired: &artwork.reclamation.retired,
+                },
+            );
+            self.clear_artwork_cache();
+            installed?;
+            Self::rename_post_write_files(mountpoint)
+        })();
+        if !staging
+            .join(crate::sqlite::DEVICE_WRITE_BACKUP_DIR)
+            .exists()
+        {
+            for name in ["iTunesDB", "iTunesSD"] {
+                let _ = std::fs::remove_file(staging.join(name));
+            }
+            let artwork_stage = staging.join("artwork");
+            for file in artwork.filenames() {
+                if let Some(name) = file.strip_prefix(':') {
+                    let _ = std::fs::remove_file(artwork_stage.join(name));
+                }
+            }
+            let _ = std::fs::remove_file(artwork_stage.join("ArtworkDB"));
+            let _ = std::fs::remove_dir(&artwork_stage);
+            let _ = std::fs::remove_dir(&staging);
+        }
+        result
     }
 
     /// Write to the mountpoint and refresh successfully installed artwork IDs
@@ -3051,6 +3137,7 @@ impl ItunesDb {
                 track.artwork_id = id;
                 track.mhii_link = link;
                 track.pending_artwork = None;
+                track.pending_artwork_timestamp = None;
             } else if let Some(&(id, link)) = ids.get(&track.dbid) {
                 if id != 0 {
                     track.artwork_id = id;
@@ -3073,10 +3160,10 @@ impl ItunesDb {
         extended: Option<&crate::sysinfo::SysInfoProperties>,
         supplied_commands: Option<Vec<String>>,
     ) -> crate::Result<()> {
-        use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
 
-        let pending = self.prepare_pending_artwork(mountpoint, caps)?;
+        let timezone = crate::tzinfo::timezone_for_mountpoint(mountpoint);
+        let pending = self.prepare_pending_artwork(mountpoint, caps, timezone)?;
         let database = pending.as_ref().map_or(self, |(db, _)| db);
         if database
             .tracks
@@ -3104,18 +3191,7 @@ impl ItunesDb {
             .find(|value| !value.is_empty())
             .unwrap_or_else(|| "und".to_owned());
         let collator = crate::sqlite::LibraryCollator::for_host(&locale)?;
-        let staging = loop {
-            let path = itunes_dir.join(format!(
-                ".rpodlib-stage-{}-{}",
-                std::process::id(),
-                NEXT_STAGE.fetch_add(1, Ordering::Relaxed)
-            ));
-            match std::fs::create_dir(&path) {
-                Ok(()) => break path,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error.into()),
-            }
-        };
+        let staging = create_device_write_stage(itunes_dir, &NEXT_STAGE)?;
         let result = (|| {
             crate::sqlite::create_compressed_device_stage(
                 &staging,
@@ -3129,14 +3205,8 @@ impl ItunesDb {
             )?;
             if let Some((_, artwork)) = pending.as_ref() {
                 let artwork_stage = staging.join("artwork");
-                std::fs::create_dir(&artwork_stage)?;
-                artwork.generated.install_new(&artwork_stage)?;
-                let names: Vec<String> = artwork
-                    .generated
-                    .files
-                    .iter()
-                    .map(|file| file.filename.clone())
-                    .collect();
+                artwork.stage(&artwork_stage)?;
+                let names: Vec<_> = artwork.filenames().collect();
                 let installed = crate::sqlite::install_staged_device_write_with_artwork(
                     &staging,
                     itunes_dir,
@@ -3144,6 +3214,7 @@ impl ItunesDb {
                         directory: &artwork.directory,
                         filenames: &names,
                         expected_database: artwork.previous_database.as_deref(),
+                        retired: &artwork.reclamation.retired,
                     },
                 );
                 self.clear_artwork_cache();
@@ -3154,7 +3225,10 @@ impl ItunesDb {
             Self::rename_post_write_files(mountpoint)
         })();
         // A failed rollback leaves backups in staging for manual recovery.
-        if !staging.join(".rpodlib-backup").exists() {
+        if !staging
+            .join(crate::sqlite::DEVICE_WRITE_BACKUP_DIR)
+            .exists()
+        {
             for name in [
                 "Dynamic.itdb",
                 "Extras.itdb",
@@ -3169,8 +3243,8 @@ impl ItunesDb {
             }
             if let Some((_, artwork)) = pending.as_ref() {
                 let artwork_stage = staging.join("artwork");
-                for file in &artwork.generated.files {
-                    if let Some(name) = file.filename.strip_prefix(':') {
+                for file in artwork.filenames() {
+                    if let Some(name) = file.strip_prefix(':') {
                         let _ = std::fs::remove_file(artwork_stage.join(name));
                     }
                 }
@@ -3625,6 +3699,7 @@ impl ItunesDb {
     /// Mirrors `itdb_shuffle_write()` from `itdb_itunesdb.c`: resolves the
     /// iTunes control directory, writes `iTunesSD` atomically, then calls
     /// [`Self::rename_post_write_files`].
+    /// Retained recovery backups from an incomplete device write block new writes.
     ///
     /// Requires `self.mountpoint` to be set; returns an error otherwise.
     pub fn write_shuffle_to_mountpoint(&self, is_2g_shuffle: bool) -> crate::Result<()> {
@@ -3640,6 +3715,7 @@ impl ItunesDb {
                 ),
             ))
         })?;
+        crate::sqlite::reject_pending_device_recovery(&itunes_dir)?;
         self.write_itunessd_file(&itunes_dir.join("iTunesSD"), is_2g_shuffle)?;
         Self::rename_post_write_files(mountpoint)
     }
@@ -4801,14 +4877,16 @@ impl Track {
         self.clone()
     }
 
-    /// Return `true` if this track has artwork thumbnail metadata present.
-    ///
-    /// Mirrors `itdb_track_has_thumbnails()` in `itdb_track.c`.
-    /// The C function tests `track->artwork != NULL && track->artwork->thumbnail != NULL`;
-    /// in Rust the equivalent test is `has_artwork == 0x01` (the binary field written by
-    /// `itdb_track_set_thumbnails`).
+    /// Read the track's iTunesDB artwork flag. To check for an attached
+    /// thumbnail source, use [`ItunesDb::track_has_thumbnails`].
     pub fn has_thumbnails(&self) -> bool {
         self.has_artwork == 0x01
+    }
+
+    fn artwork_reference_id(&self) -> Option<u32> {
+        [self.mhii_link, self.artwork_id]
+            .into_iter()
+            .find(|&id| id != 0)
     }
 
     /// Clear all artwork thumbnail metadata on this track.
@@ -4819,6 +4897,7 @@ impl Track {
         self.artwork_count = 0;
         self.artwork_id = 0;
         self.pending_artwork = None;
+        self.pending_artwork_timestamp = None;
         self.mhii_link = 0;
         self.has_artwork = 0x02; // 0x02 = "no artwork present"
     }
@@ -4827,45 +4906,38 @@ impl Track {
     ///
     /// Stats `filename` to obtain its size, then sets `artwork_size`,
     /// `artwork_count = 1`, and `has_artwork = 0x01`.  Returns `true` on
-    /// success.  If the file cannot be stat-ed the track metadata is cleared
+    /// success. If the file metadata cannot be loaded or stored, the track is cleared
     /// via [`Self::remove_thumbnails`] and `false` is returned.
     ///
     /// Mirrors the track-metadata side of `itdb_track_set_thumbnails()` from
     /// `itdb_track.c`. The source is retained for mountpoint writes.
     pub fn set_thumbnails_from_file(&mut self, filename: &str) -> bool {
-        match std::fs::metadata(filename) {
-            Ok(m) => {
-                self.artwork_size = m.len() as u32;
-                self.artwork_count = 1;
-                self.artwork_id = 0;
-                self.mhii_link = 0;
-                self.pending_artwork = Some(crate::artwork::Thumb::new_from_file(filename));
-                self.has_artwork = 0x01;
-                true
-            }
-            Err(_) => {
-                self.remove_thumbnails();
-                false
-            }
+        let mut artwork = crate::Artwork::new();
+        if artwork
+            .set_thumbnail_from_file(filename, 0)
+            .and_then(|()| self.set_pending_artwork(artwork))
+            .is_err()
+        {
+            self.remove_thumbnails();
+            return false;
         }
+        true
     }
 
     /// Associate artwork with this track from raw image bytes.
     ///
     /// Sets `artwork_size` to `data.len()`, `artwork_count = 1`, and
-    /// `has_artwork = 0x01`.  Always returns `true`.
+    /// `has_artwork = 0x01`. Returns `false` if the metadata cannot be stored.
     ///
     /// Mirrors the track-metadata side of
     /// `itdb_track_set_thumbnails_from_data()` from `itdb_track.c`.
     /// The source is retained for mountpoint writes.
     pub fn set_thumbnails_from_data(&mut self, data: &[u8]) -> bool {
-        self.artwork_size = data.len() as u32;
-        self.artwork_count = 1;
-        self.artwork_id = 0;
-        self.mhii_link = 0;
-        self.pending_artwork = Some(crate::artwork::Thumb::new_from_data(data));
-        self.has_artwork = 0x01;
-        true
+        let mut artwork = crate::Artwork::new();
+        artwork
+            .set_thumbnail_from_data(data, 0)
+            .and_then(|()| self.set_pending_artwork(artwork))
+            .is_ok()
     }
 
     /// Associate validated full-color pixels with the track for previews and writes.
@@ -4878,16 +4950,23 @@ impl Track {
     }
 
     pub(crate) fn set_pixbuf_thumbnail(&mut self, thumb: crate::Thumb) -> Result<()> {
-        let crate::Thumb::Pixbuf { pixels, .. } = &thumb else {
-            return Err(itunes_err("expected a pixbuf thumbnail"));
-        };
-        let size = u32::try_from(pixels.source_size)
-            .map_err(|_| itunes_err("pixbuf artwork size overflow"))?;
-        self.artwork_size = size;
+        let rotation = thumb.rotation();
+        let mut artwork = crate::Artwork::new();
+        artwork.set_thumbnail_from_pixbuf(thumb, rotation)?;
+        self.set_pending_artwork(artwork)
+    }
+
+    fn set_pending_artwork(&mut self, artwork: crate::Artwork) -> Result<()> {
+        // ArtworkDB stores one more byte than iTunesDB for a single image.
+        if artwork.artwork_size == u32::MAX {
+            return Err(itunes_err("track artwork size overflow"));
+        }
+        self.artwork_size = artwork.artwork_size;
         self.artwork_count = 1;
         self.artwork_id = 0;
         self.mhii_link = 0;
-        self.pending_artwork = Some(thumb);
+        self.pending_artwork = artwork.thumbnail;
+        self.pending_artwork_timestamp = artwork.pending_photo_timestamp;
         self.has_artwork = 0x01;
         Ok(())
     }
@@ -5821,6 +5900,7 @@ fn parse_mhit(r: &Reader<'_>, seek: usize) -> Result<(Track, usize)> {
         artwork_size,
         artwork_id: 0,
         pending_artwork: None,
+        pending_artwork_timestamp: None,
         sample_rate2,
         time_released,
         unk144,
@@ -6557,6 +6637,864 @@ mod tests {
     use super::*;
 
     #[test]
+    fn artworkdb_blocks_writes_until_failed_rollback_is_recovered() {
+        verify_artwork_recovery_after_failed_rollback(false);
+    }
+
+    #[test]
+    fn artworkdb_recovers_compressed_device_after_failed_rollback() {
+        verify_artwork_recovery_after_failed_rollback(true);
+    }
+
+    fn verify_artwork_recovery_after_failed_rollback(compressed: bool) {
+        use crate::device::{fallback_photo_formats, DeviceCapabilities};
+        use crate::image::{IthmbBuilder, IthmbKind, OwnedThumbnailPixels, PixelLayout};
+        use std::fs::{self, File};
+        use std::io::{Read, Seek, SeekFrom, Write};
+
+        const LIMIT: u64 = 256_000_000;
+        const SLOT: usize = 8192;
+        let format = fallback_photo_formats(crate::IpodGeneration::Touch1)
+            .iter()
+            .find(|format| format.format_id == 3004)
+            .unwrap();
+        // Use the same padded geometry as the upstream PhotoDB fixture to
+        // exercise ArtworkDB staging with a synthetic device profile.
+        let sysinfo = crate::SysInfoProperties {
+            artwork_formats: vec![format.clone()],
+            supports_sparse_artwork: true,
+            ..Default::default()
+        };
+        let caps = DeviceCapabilities::with_sysinfo(crate::IpodGeneration::Unknown, &sysinfo);
+        let root = tempdir_fixture();
+        let control = root.path().join("iPod_Control");
+        let artwork_dir = control.join("Artwork");
+        let itunes = control.join("iTunes");
+        fs::create_dir_all(&artwork_dir).unwrap();
+        fs::create_dir_all(&itunes).unwrap();
+        let first = artwork_dir.join("F3004_1.ithmb");
+        let rollover = artwork_dir.join("F3004_2.ithmb");
+        let obsolete = artwork_dir.join("F3004_3.ithmb");
+        let mut first_file = File::create(&first).unwrap();
+        first_file.set_len(LIMIT).unwrap();
+        let mut rollover_file = File::create(&rollover).unwrap();
+        let mut obsolete_file = File::create(&obsolete).unwrap();
+        let mut db = ItunesDb::new();
+        db.mountpoint = Some(root.path().to_owned());
+        let mut photos = Vec::new();
+        let mut original_slots = Vec::new();
+        for (index, (file_index, offset, color, marker)) in [
+            (1, 0, [255, 0, 0], 0x11),
+            (1, LIMIT - SLOT as u64, [0, 255, 0], 0xa5),
+            (2, 0, [0, 0, 255], 0x5a),
+            (3, 0, [255, 255, 0], 0x3c),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut builder =
+                IthmbBuilder::new(format.clone(), file_index, IthmbKind::Artwork).unwrap();
+            let pixels = OwnedThumbnailPixels {
+                pixels: color.to_vec(),
+                width: 1,
+                height: 1,
+                layout: PixelLayout::Rgb,
+            };
+            let mut item = builder.push(&pixels.as_view()).unwrap();
+            item.offset = offset as u32;
+            let mut slot = builder.into_bytes();
+            assert_eq!(slot.len(), SLOT);
+            assert_eq!(item.size, 6160);
+            slot[item.size as usize..].fill(marker);
+            let file = match file_index {
+                1 => &mut first_file,
+                2 => &mut rollover_file,
+                _ => &mut obsolete_file,
+            };
+            file.seek(SeekFrom::Start(offset)).unwrap();
+            file.write_all(&slot).unwrap();
+            original_slots.push(slot);
+            let id = 64 + index as u32;
+            let dbid = 101 + index as u64;
+            photos.push(crate::Artwork {
+                id,
+                dbid,
+                thumbnail: Some(crate::Thumb::Ipod {
+                    items: vec![item],
+                    rotation: 0,
+                }),
+                ..Default::default()
+            });
+            db.add_track(
+                Track {
+                    dbid,
+                    has_artwork: 1,
+                    artwork_id: id,
+                    mhii_link: id,
+                    ipod_path: Some(format!(":iPod_Control:Music:F00:Song{index}.mp3")),
+                    ..Default::default()
+                },
+                None,
+                false,
+            );
+        }
+        drop(first_file);
+        drop(rollover_file);
+        drop(obsolete_file);
+        if compressed {
+            let mut playlist = Playlist::new("Device", false);
+            playlist.is_master = true;
+            playlist.track_ids = db.tracks.iter().map(|track| track.id).collect();
+            db.playlists.push(playlist);
+        }
+        let artwork_path = artwork_dir.join("ArtworkDB");
+        fs::write(
+            &artwork_path,
+            crate::serialize_artwork_db(&photos, std::slice::from_ref(format)).unwrap(),
+        )
+        .unwrap();
+        let stage_music = |stage: &Path, db: &ItunesDb| {
+            if compressed {
+                crate::sqlite::create_compressed_device_stage(
+                    stage,
+                    db,
+                    crate::device::ChecksumType::HashAb,
+                    "00112233445566778899aabbccddeeff00112233",
+                    None,
+                    &[],
+                    false,
+                    str::cmp,
+                )
+                .unwrap();
+            } else {
+                db.write_file(&stage.join("iTunesDB")).unwrap();
+                fs::write(stage.join("iTunesSD"), b"staged shuffle companion").unwrap();
+            }
+        };
+        let itunes_path = if compressed {
+            let stage = itunes.join("original-music");
+            fs::create_dir(&stage).unwrap();
+            stage_music(&stage, &db);
+            crate::sqlite::install_staged_device_write(&stage, &itunes).unwrap();
+            fs::remove_dir(stage).unwrap();
+            let mut fallback = db.clone();
+            fallback.tracks[0].mhii_link = 999;
+            fallback.tracks[0].title = Some("Legacy catalog".into());
+            fallback.write_file(&itunes.join("iTunesDB")).unwrap();
+            itunes.join("iTunesCDB")
+        } else {
+            let path = itunes.join("iTunesDB");
+            db.write_file(&path).unwrap();
+            path
+        };
+        let library = itunes.join(crate::sqlite::COMPANION_DIRECTORY);
+        let mut companions = Vec::new();
+        if compressed {
+            companions.extend(
+                crate::sqlite::COMPANION_FILES
+                    .into_iter()
+                    .chain([crate::sqlite::LOCATIONS_CHECKPOINT])
+                    .map(|name| library.join(name)),
+            );
+            companions.push(itunes.join("iTunesDB"));
+        } else {
+            let path = itunes.join("iTunesSD");
+            fs::write(&path, b"old shuffle companion").unwrap();
+            companions.push(path);
+        }
+        let companions: Vec<_> = companions
+            .into_iter()
+            .map(|path| {
+                let bytes = fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect();
+        let original_itunes = fs::read(&itunes_path).unwrap();
+        let original_artwork = fs::read(&artwork_path).unwrap();
+        db.tracks[0].remove_thumbnails();
+        db.tracks[3].remove_thumbnails();
+        let prepare = |stage: &Path| {
+            let (prepared, artwork) = db
+                .prepare_pending_artwork(root.path(), &caps, 0)
+                .unwrap()
+                .unwrap();
+            stage_music(stage, &prepared);
+            artwork.stage(&stage.join("artwork")).unwrap();
+            artwork
+        };
+        let assert_original_files = || {
+            assert_eq!(fs::read(&itunes_path).unwrap(), original_itunes);
+            assert_eq!(fs::read(&artwork_path).unwrap(), original_artwork);
+            for (path, expected) in &companions {
+                assert_eq!(&fs::read(path).unwrap(), expected);
+            }
+            assert!(!artwork_dir.join("F3004_4.ithmb").exists());
+            assert_eq!(fs::metadata(&first).unwrap().len(), LIMIT);
+            assert_eq!(fs::metadata(&rollover).unwrap().len(), SLOT as u64);
+            assert_eq!(fs::metadata(&obsolete).unwrap().len(), SLOT as u64);
+
+            let restored = crate::parse_photo_db(&fs::read(&artwork_path).unwrap()).unwrap();
+            let reopened = ItunesDb::parse_from_mountpoint(root.path()).unwrap();
+            assert_eq!(
+                reopened
+                    .tracks
+                    .iter()
+                    .map(|track| track.artwork_id)
+                    .collect::<Vec<_>>(),
+                [64, 65, 66, 67]
+            );
+            assert_eq!(restored.photos.len(), original_slots.len());
+            for (image, expected) in restored.photos.iter().zip(&original_slots) {
+                let item = &image.thumbnail.as_ref().unwrap().ipod_items()[0];
+                let path = crate::Thumb::ipod_get_filename(root.path(), item).unwrap();
+                let mut file = File::open(path).unwrap();
+                file.seek(SeekFrom::Start(item.offset.into())).unwrap();
+                let mut slot = vec![0; SLOT];
+                file.read_exact(&mut slot).unwrap();
+                assert_eq!(&slot, expected);
+            }
+        };
+        let install = |stage: &Path, artwork: &PendingArtworkWrite| {
+            let names = artwork.filenames().collect::<Vec<_>>();
+            let plan = crate::sqlite::ArtworkInstall {
+                directory: &artwork.directory,
+                filenames: &names,
+                expected_database: artwork.previous_database.as_deref(),
+                retired: &artwork.reclamation.retired,
+            };
+            if compressed {
+                crate::sqlite::install_staged_device_write_with_artwork(stage, &itunes, plan)
+            } else {
+                crate::sqlite::install_staged_uncompressed_with_artwork(stage, &itunes, true, plan)
+            }
+        };
+        // A non-file shuffle target fails after both databases have been
+        // installed, exercising rollback before the source files are retired.
+        if !compressed {
+            let stage = itunes.join("stage");
+            fs::create_dir(&stage).unwrap();
+            let artwork = prepare(&stage);
+            let (blocked, original) = &companions[0];
+            fs::remove_file(blocked).unwrap();
+            fs::create_dir(blocked).unwrap();
+            let error = install(&stage, &artwork).unwrap_err().to_string();
+            assert!(error.contains("iTunesSD is not a regular file"), "{error}");
+            assert!(error.contains("previous files restored"), "{error}");
+            fs::remove_dir(blocked).unwrap();
+            fs::write(blocked, original).unwrap();
+            assert!(!stage.join(".rpodlib-backup").exists());
+            assert_original_files();
+        }
+        let interrupted_stage = create_device_write_stage(&itunes, &AtomicU64::new(0)).unwrap();
+        let unexpected_stage_removal = |_: &Path| panic!("stage removal before recovery completed");
+        for block_restore in [false, true] {
+            let stage = if block_restore {
+                interrupted_stage.clone()
+            } else {
+                let stage = itunes.join("retirement");
+                fs::create_dir(&stage).unwrap();
+                stage
+            };
+            let artwork = prepare(&stage);
+            let competing_stage = itunes.join("competing-write");
+            let competing = block_restore.then(|| {
+                fs::create_dir(&competing_stage).unwrap();
+                prepare(&competing_stage)
+            });
+            let names: Vec<_> = artwork.filenames().collect();
+            let mut moved = None;
+            let error = crate::sqlite::install_staged_set_with_backup_rename(
+                &stage,
+                &itunes,
+                compressed,
+                !compressed,
+                !compressed,
+                Some(crate::sqlite::ArtworkInstall {
+                    directory: &artwork.directory,
+                    filenames: &names,
+                    expected_database: artwork.previous_database.as_deref(),
+                    retired: &artwork.reclamation.retired,
+                }),
+                |source, backup| {
+                    if source.parent().is_some_and(|parent| {
+                        parent.ends_with(crate::sqlite::DEVICE_WRITE_BACKUP_DIR)
+                    }) {
+                        if block_restore
+                            && ((!compressed && backup.file_name() == itunes_path.file_name())
+                                || backup.file_name() == artwork_path.file_name()
+                                || companions
+                                    .iter()
+                                    .any(|(path, _)| backup.file_name() == path.file_name()))
+                        {
+                            return Err(std::io::Error::other(
+                                "injected database rollback failure",
+                            ));
+                        }
+                        return fs::rename(source, backup);
+                    }
+                    if let Some(first_backup) = &moved {
+                        assert_eq!(source.file_name(), obsolete.file_name());
+                        assert!(source.is_file());
+                        assert!(!first.exists());
+                        assert_eq!(fs::metadata(first_backup).unwrap().len(), LIMIT);
+                        assert!(artwork_dir.join("F3004_4.ithmb").is_file());
+                        assert_ne!(fs::read(&itunes_path).unwrap(), original_itunes);
+                        assert_ne!(fs::read(&artwork_path).unwrap(), original_artwork);
+                        if block_restore {
+                            // A directory at the original path makes the real
+                            // backup-to-original rename fail during rollback.
+                            fs::create_dir(&first)?;
+                        }
+                        return Err(std::io::Error::other(
+                            "injected second thumbnail retirement failure",
+                        ));
+                    }
+                    assert_eq!(source.file_name(), first.file_name());
+                    fs::rename(source, backup)?;
+                    moved = Some(backup.to_owned());
+                    Ok(())
+                },
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains("injected second thumbnail retirement failure"),
+                "{error}"
+            );
+            if block_restore {
+                let backup = stage.join(".rpodlib-backup");
+                let saved = backup.join(first.file_name().unwrap());
+                assert!(error.contains("rollback failed"), "{error}");
+                assert!(
+                    error.contains("restoring ") && error.contains("F3004_1.ithmb"),
+                    "{error}"
+                );
+                assert!(
+                    error.contains(&backup.canonicalize().unwrap().display().to_string()),
+                    "{error}"
+                );
+                assert_eq!(moved.unwrap(), saved.canonicalize().unwrap());
+                assert_eq!(itunes_path.exists(), compressed);
+                assert!(!artwork_path.exists());
+                let saved_primary = backup.join(itunes_path.file_name().unwrap());
+                if compressed {
+                    // The original CDB was restored during rollback while the
+                    // fallback and its companions remained in the backup set.
+                    assert!(!saved_primary.exists());
+                    assert_eq!(fs::read(&itunes_path).unwrap(), original_itunes);
+                } else {
+                    assert_eq!(fs::read(saved_primary).unwrap(), original_itunes);
+                }
+                assert_eq!(
+                    fs::read(backup.join("ArtworkDB")).unwrap(),
+                    original_artwork
+                );
+                for (path, expected) in &companions {
+                    assert!(!path.exists());
+                    assert_eq!(
+                        &fs::read(backup.join(path.file_name().unwrap())).unwrap(),
+                        expected
+                    );
+                }
+                assert!(!artwork_dir.join("F3004_4.ithmb").exists());
+                let assert_recovery_error = |error: crate::Error| {
+                    let error = error.to_string();
+                    assert!(error.contains("recovery required"), "{error}");
+                    assert!(error.contains(&backup.display().to_string()), "{error}");
+                };
+                assert_recovery_error(db.write_to_mountpoint().unwrap_err());
+                assert_recovery_error(db.write_shuffle_to_mountpoint(false).unwrap_err());
+                let competing = competing.as_ref().unwrap();
+                assert_recovery_error(install(&competing_stage, competing).unwrap_err());
+                assert_eq!(itunes_path.exists(), compressed);
+                assert!(!artwork_path.exists());
+                assert!(!artwork_dir.join("F3004_4.ithmb").exists());
+                assert!(!competing_stage
+                    .join(crate::sqlite::DEVICE_WRITE_BACKUP_DIR)
+                    .exists());
+                assert_eq!(fs::metadata(&saved).unwrap().len(), LIMIT);
+                let mut file = File::open(&saved).unwrap();
+                for (offset, expected) in [
+                    (0, &original_slots[0]),
+                    (LIMIT - SLOT as u64, &original_slots[1]),
+                ] {
+                    file.seek(SeekFrom::Start(offset)).unwrap();
+                    let mut slot = vec![0; SLOT];
+                    file.read_exact(&mut slot).unwrap();
+                    assert_eq!(&slot, expected);
+                }
+                drop(file);
+                let error = crate::artworkdb::recover_artwork_backups(root.path(), &backup)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains("must be a regular file"), "{error}");
+                assert!(saved.is_file());
+                assert_eq!(itunes_path.exists(), compressed);
+                assert!(!artwork_path.exists());
+                fs::remove_dir(&first).unwrap();
+
+                let mut interrupted = None;
+                let error = crate::artworkdb::recover_artwork_backups_with_file_ops(
+                    root.path(),
+                    &backup,
+                    |scratch, destination| {
+                        assert!(!destination.exists());
+                        if destination.file_name() == first.file_name() {
+                            assert_eq!(fs::metadata(scratch)?.len(), LIMIT);
+                            return fs::rename(scratch, destination);
+                        }
+                        assert_eq!(fs::metadata(&first)?.len(), LIMIT);
+                        // Leave the same on-disk state as an interruption
+                        // during the next copy, after publishing one file.
+                        File::options().write(true).open(scratch)?.set_len(1)?;
+                        interrupted = Some((scratch.to_owned(), destination.to_owned()));
+                        Err(std::io::Error::other("injected recovery interruption"))
+                    },
+                    |_| panic!("cleanup before publication completed"),
+                    unexpected_stage_removal,
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(error.contains("injected recovery interruption"), "{error}");
+                let (partial, unpublished) = interrupted.unwrap();
+                assert_eq!(fs::metadata(partial).unwrap().len(), 1);
+                assert!(!unpublished.exists());
+                assert!(saved.is_file());
+                assert!(!artwork_path.exists());
+                assert!(stage.join("iTunesDB").is_file());
+                assert!(stage.join("artwork/F3004_4.ithmb").is_file());
+                assert_recovery_error(db.write_to_mountpoint().unwrap_err());
+                assert_recovery_error(install(&competing_stage, competing).unwrap_err());
+
+                let mut removed = None;
+                let error = crate::artworkdb::recover_artwork_backups_with_file_ops(
+                    root.path(),
+                    &backup,
+                    |scratch, destination| fs::rename(scratch, destination),
+                    |source| {
+                        assert!(!source.parent().unwrap().ends_with(".rpodlib-backup"));
+                        assert_original_files();
+                        fs::remove_file(source)?;
+                        removed = Some(source.to_owned());
+                        Err(std::io::Error::other(
+                            "injected staging cleanup interruption",
+                        ))
+                    },
+                    unexpected_stage_removal,
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(
+                    error.contains("injected staging cleanup interruption"),
+                    "{error}"
+                );
+                assert!(!removed.unwrap().exists());
+                assert!(
+                    stage.join("iTunesDB").is_file()
+                        || stage.join("artwork/F3004_4.ithmb").is_file()
+                );
+                assert_eq!(
+                    fs::read_dir(&backup).unwrap().count(),
+                    2 + usize::from(!compressed) + companions.len()
+                );
+                assert!(saved.is_file());
+                assert_original_files();
+                assert_recovery_error(db.write_to_mountpoint().unwrap_err());
+                assert_recovery_error(db.write_shuffle_to_mountpoint(false).unwrap_err());
+                assert_recovery_error(install(&competing_stage, competing).unwrap_err());
+
+                let backup_names = || {
+                    fs::read_dir(&backup)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().file_name())
+                        .collect::<std::collections::BTreeSet<_>>()
+                };
+                let before_backup_cleanup = backup_names();
+                let error = crate::artworkdb::recover_artwork_backups_with_file_ops(
+                    root.path(),
+                    &backup,
+                    |_, _| panic!("staging cleanup must reuse the files already restored"),
+                    |source| {
+                        if !source.parent().unwrap().ends_with(".rpodlib-backup") {
+                            return fs::remove_file(source);
+                        }
+                        // Stop at the first backup unlink, before deleting it.
+                        assert_eq!(source.file_name(), first.file_name());
+                        Err(std::io::Error::other(
+                            "injected interruption before backup cleanup",
+                        ))
+                    },
+                    unexpected_stage_removal,
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(
+                    error.contains("injected interruption before backup cleanup"),
+                    "{error}"
+                );
+                let stage_entries: Vec<_> = fs::read_dir(&stage)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                assert_eq!(stage_entries, [".rpodlib-backup"]);
+                assert_eq!(backup_names(), before_backup_cleanup);
+                assert_original_files();
+                assert_recovery_error(db.write_to_mountpoint().unwrap_err());
+                assert_recovery_error(db.write_shuffle_to_mountpoint(false).unwrap_err());
+                assert_recovery_error(install(&competing_stage, competing).unwrap_err());
+
+                let error = crate::artworkdb::recover_artwork_backups_with_file_ops(
+                    root.path(),
+                    &backup,
+                    |_, _| panic!("backup cleanup must reuse the files already restored"),
+                    |source| {
+                        assert!(source.parent().unwrap().ends_with(".rpodlib-backup"));
+                        // Leave the last backup for the next recovery run.
+                        if source.ends_with("iTunesDB") {
+                            return Err(std::io::Error::other("injected cleanup interruption"));
+                        }
+                        fs::remove_file(source)
+                    },
+                    unexpected_stage_removal,
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(error.contains("injected cleanup interruption"), "{error}");
+                let remaining: Vec<_> = fs::read_dir(&backup)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                assert_eq!(remaining, ["iTunesDB"]);
+                assert!(!stage.join("iTunesDB").exists());
+                assert!(!stage.join("artwork").exists());
+                assert_original_files();
+                assert_recovery_error(db.write_to_mountpoint().unwrap_err());
+                assert_recovery_error(db.write_shuffle_to_mountpoint(false).unwrap_err());
+                assert_recovery_error(install(&competing_stage, competing).unwrap_err());
+
+                // An interruption after the last unlink leaves the empty
+                // directory as the guard until recovery can remove it.
+                let error = crate::artworkdb::recover_artwork_backups_with_file_ops(
+                    root.path(),
+                    &backup,
+                    |_, _| panic!("cleanup must reuse the files already restored"),
+                    |source| {
+                        assert!(source.parent().unwrap().ends_with(".rpodlib-backup"));
+                        assert!(source.ends_with("iTunesDB"));
+                        fs::remove_file(source)?;
+                        Err(std::io::Error::other("injected interruption after unlink"))
+                    },
+                    unexpected_stage_removal,
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(
+                    error.contains("injected interruption after unlink"),
+                    "{error}"
+                );
+                assert!(fs::read_dir(&backup).unwrap().next().is_none());
+                assert_recovery_error(db.write_to_mountpoint().unwrap_err());
+                assert_recovery_error(install(&competing_stage, competing).unwrap_err());
+                let error = crate::artworkdb::recover_artwork_backups_with_file_ops(
+                    root.path(),
+                    &backup,
+                    |_, _| panic!("final cleanup must reuse the files already restored"),
+                    |_| panic!("no staged or backup files remain to unlink"),
+                    |directory| {
+                        assert_eq!(directory, stage.canonicalize().unwrap());
+                        assert!(!backup.exists());
+                        assert!(fs::read_dir(directory)?.next().is_none());
+                        Err(
+                            std::io::Error::other("injected interruption before stage removal")
+                                .into(),
+                        )
+                    },
+                )
+                .unwrap_err()
+                .to_string();
+                assert!(
+                    error.contains("injected interruption before stage removal"),
+                    "{error}"
+                );
+                assert!(fs::read_dir(&stage).unwrap().next().is_none());
+                crate::sqlite::reject_pending_device_recovery(&itunes).unwrap();
+            } else {
+                assert!(error.contains("previous files restored"), "{error}");
+            }
+            assert!(!stage.join(".rpodlib-backup").exists());
+            assert_original_files();
+        }
+
+        // Check the empty leftover path first, then occupy it with files
+        // that have the same names as output from a real staged write.
+        let next_stage = AtomicU64::new(0);
+        assert!(fs::read_dir(&interrupted_stage).unwrap().next().is_none());
+        let empty_retry = create_device_write_stage(&itunes, &next_stage).unwrap();
+        assert_ne!(empty_retry, interrupted_stage);
+        assert_eq!(next_stage.load(Ordering::Relaxed), 2);
+        fs::remove_dir(&empty_retry).unwrap();
+        assert!(fs::read_dir(&interrupted_stage).unwrap().next().is_none());
+
+        let occupied_file = empty_retry;
+        let occupied_file_bytes = b"regular file at the next staging path";
+        fs::write(&occupied_file, occupied_file_bytes).unwrap();
+        let occupied_artwork = interrupted_stage.join("artwork");
+        fs::create_dir(&occupied_artwork).unwrap();
+        let occupied_files: [(_, &[u8]); 2] = [
+            (interrupted_stage.join("iTunesDB"), b"preexisting database"),
+            (
+                occupied_artwork.join("F3004_4.ithmb"),
+                b"preexisting thumbnail",
+            ),
+        ];
+        for (path, bytes) in &occupied_files {
+            fs::write(path, bytes).unwrap();
+        }
+        #[cfg(unix)]
+        let (occupied_link, link_target, target_contents) = {
+            let link = create_device_write_stage(&itunes, &AtomicU64::new(2)).unwrap();
+            fs::remove_dir(&link).unwrap();
+            let target = root.path().join("staging-link-target");
+            let contents = b"preexisting database in the symlink target";
+            fs::create_dir(&target).unwrap();
+            fs::write(target.join("iTunesDB"), contents).unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            (link, target, contents)
+        };
+        #[cfg(unix)]
+        let (dangling_link, missing_target) = {
+            let link = create_device_write_stage(&itunes, &AtomicU64::new(3)).unwrap();
+            fs::remove_dir(&link).unwrap();
+            let target = root.path().join("missing-staging-target");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            (link, target)
+        };
+        let assert_occupied_paths = || {
+            assert!(fs::symlink_metadata(&occupied_file).unwrap().is_file());
+            assert_eq!(fs::read(&occupied_file).unwrap(), occupied_file_bytes);
+            for (path, bytes) in &occupied_files {
+                assert_eq!(fs::read(path).unwrap(), *bytes);
+            }
+            assert_eq!(fs::read_dir(&interrupted_stage).unwrap().count(), 2);
+            assert_eq!(fs::read_dir(&occupied_artwork).unwrap().count(), 1);
+            #[cfg(unix)]
+            {
+                assert_eq!(fs::read_link(&occupied_link).unwrap(), link_target);
+                assert_eq!(
+                    fs::read(link_target.join("iTunesDB")).unwrap(),
+                    target_contents
+                );
+                assert_eq!(fs::read_dir(&link_target).unwrap().count(), 1);
+                assert_eq!(fs::read_link(&dangling_link).unwrap(), missing_target);
+                assert_eq!(
+                    fs::symlink_metadata(&missing_target).unwrap_err().kind(),
+                    std::io::ErrorKind::NotFound
+                );
+            }
+        };
+        assert_occupied_paths();
+
+        let device = control.join("Device");
+        fs::create_dir(&device).unwrap();
+        let (sqlite, db_version) = if compressed {
+            ("true", 5)
+        } else {
+            ("false", 0)
+        };
+        fs::write(
+            device.join("SysInfoExtended"),
+            format!(
+                r#"<?xml version="1.0"?><plist version="1.0"><dict>
+                <key>SQLiteDB</key><{sqlite}/>
+                <key>DBVersion</key><integer>{db_version}</integer>
+                <key>FireWireGUID</key><string>00112233445566778899aabbccddeeff00112233</string>
+                <key>SupportsSparseArtwork</key><true/>
+                <key>AlbumArt</key><array><dict>
+                    <key>FormatId</key><integer>3004</integer>
+                    <key>RenderWidth</key><integer>56</integer>
+                    <key>RenderHeight</key><integer>55</integer>
+                    <key>PixelFormat</key><string>4C353535</string>
+                </dict></array>
+            </dict></plist>"#,
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let entries = || {
+                fs::read_dir(&itunes)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            let before = entries();
+            let permissions = fs::metadata(&itunes).unwrap().permissions();
+            fs::set_permissions(
+                &itunes,
+                fs::Permissions::from_mode(permissions.mode() & !0o222),
+            )
+            .unwrap();
+            let probe = itunes.join("permission-probe");
+            let mkdir = fs::create_dir(&probe);
+            let write = match &mkdir {
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    Some(db.write_to_mountpoint())
+                }
+                _ => None,
+            };
+            fs::set_permissions(&itunes, permissions).unwrap();
+            match mkdir {
+                Ok(()) => {
+                    fs::remove_dir(&probe).unwrap();
+                    eprintln!("skipping staging permission denial: process can write to a read-only directory");
+                }
+                Err(error) => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+                    let error = write.unwrap().unwrap_err();
+                    assert!(
+                        matches!(&error, crate::Error::Io(error)
+                            if error.kind() == std::io::ErrorKind::PermissionDenied),
+                        "{error}"
+                    );
+                }
+            }
+            assert_eq!(entries(), before);
+            assert_original_files();
+            assert_occupied_paths();
+        }
+
+        if !compressed {
+            let (prepared, artwork) = db
+                .prepare_pending_artwork(root.path(), &caps, 0)
+                .unwrap()
+                .unwrap();
+            let data = prepared.serialize_prepared_with_timezone(0).unwrap().0;
+            let shuffle = b"staged shuffle companion";
+            for failed_name in ["iTunesDB", "ArtworkDB"] {
+                let message = format!("injected partial staged {failed_name} write");
+                let mut failed_stage = None;
+                let error = db
+                    .write_uncompressed_artwork_stage(
+                        root.path(),
+                        &itunes,
+                        &artwork,
+                        &data,
+                        Some(shuffle),
+                        |path, file, bytes| {
+                            if !path.ends_with(failed_name) {
+                                return file.write_all(bytes);
+                            }
+                            let directory = path.parent().unwrap();
+                            let stage = if failed_name == "ArtworkDB" {
+                                assert!(directory.ends_with("artwork"));
+                                let stage = directory.parent().unwrap();
+                                assert_eq!(fs::read(stage.join("iTunesDB"))?, data);
+                                assert_eq!(fs::read(stage.join("iTunesSD"))?, shuffle);
+                                stage
+                            } else {
+                                assert_eq!(fs::read_dir(directory)?.count(), 1);
+                                directory
+                            };
+                            assert!(!stage.join(".rpodlib-backup").exists());
+                            assert_eq!(file.metadata()?.len(), 0);
+                            assert!(bytes.len() > 16);
+                            file.write_all(&bytes[..16])?;
+                            failed_stage = Some(stage.to_owned());
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::WriteZero,
+                                message.clone(),
+                            ))
+                        },
+                    )
+                    .unwrap_err();
+                assert!(
+                    matches!(&error, crate::Error::Io(error)
+                    if error.kind() == std::io::ErrorKind::WriteZero),
+                    "{error}"
+                );
+                assert_eq!(error.to_string(), message);
+                assert!(!failed_stage.unwrap().exists());
+                crate::sqlite::reject_pending_device_recovery(&itunes).unwrap();
+                assert_original_files();
+                assert_occupied_paths();
+            }
+        }
+
+        // Restart allocation so it hits every occupied path before creating
+        // the retry's staging directory.
+        let next_stage = AtomicU64::new(0);
+        let retry = create_device_write_stage(&itunes, &next_stage).unwrap();
+        assert_ne!(retry, interrupted_stage);
+        assert_ne!(retry, occupied_file);
+        #[cfg(unix)]
+        {
+            assert_ne!(retry, occupied_link);
+            assert_ne!(retry, dangling_link);
+        }
+        assert_eq!(
+            next_stage.load(Ordering::Relaxed),
+            3 + 2 * u64::from(cfg!(unix))
+        );
+        assert!(fs::read_dir(&retry).unwrap().next().is_none());
+        let artwork = prepare(&retry);
+        install(&retry, &artwork).unwrap();
+        assert_occupied_paths();
+        if compressed {
+            assert_eq!(fs::metadata(itunes.join("iTunesDB")).unwrap().len(), 0);
+            assert!(library.join(crate::sqlite::LOCATIONS_CHECKPOINT).is_file());
+        } else {
+            assert_eq!(
+                fs::read(itunes.join("iTunesSD")).unwrap(),
+                b"staged shuffle companion"
+            );
+        }
+        ItunesDb::parse_from_mountpoint(root.path())
+            .unwrap()
+            .write_to_mountpoint()
+            .unwrap();
+        assert_occupied_paths();
+
+        let stored = crate::parse_photo_db(&fs::read(artwork_path).unwrap()).unwrap();
+        let mut reopened = ItunesDb::parse_file(&itunes_path).unwrap();
+        reopened.associate_artwork_ids(&stored.photos);
+        assert_eq!(
+            reopened
+                .tracks
+                .iter()
+                .map(|track| track.artwork_id)
+                .collect::<Vec<_>>(),
+            [0, 65, 66, 0]
+        );
+        assert_eq!(stored.photos.len(), 2);
+        assert!(!first.exists());
+        assert!(!obsolete.exists());
+        assert_eq!(fs::read(rollover).unwrap(), original_slots[2]);
+        for ((image, expected), filename) in stored
+            .photos
+            .iter()
+            .zip(original_slots.into_iter().skip(1))
+            .zip([":F3004_4.ithmb", ":F3004_2.ithmb"])
+        {
+            let item = &image.thumbnail.as_ref().unwrap().ipod_items()[0];
+            assert_eq!(item.filename, filename);
+            assert_eq!(item.offset, 0);
+            let path = crate::Thumb::ipod_get_filename(root.path(), item).unwrap();
+            let mut file = File::open(path).unwrap();
+            assert_eq!(file.metadata().unwrap().len(), SLOT as u64);
+            let mut slot = vec![0; SLOT];
+            file.read_exact(&mut slot).unwrap();
+            assert_eq!(slot, expected);
+            let image = item.image_item(format).unwrap();
+            assert_eq!(
+                image.read_ithmb(&mut file).unwrap(),
+                image.decode_ithmb(&expected).unwrap()
+            );
+        }
+    }
+
+    #[test]
     fn music_directory_count_follows_model_and_capacity() {
         const THRESHOLD: u64 = 20 * 1024 * 1024 * 1024;
         assert_eq!(music_directory_count(7, Some(THRESHOLD)), 7);
@@ -7288,8 +8226,14 @@ mod tests {
         let start = std::sync::Barrier::new(8);
         let scaled = std::thread::scope(|scope| {
             let requests = [
-                (1, 4, 4), (2, 4, 8), (1, 4, 4), (2, 4, 4),
-                (1, 0, 0), (2, 2, 2), (3, 0, 0), (3, 3, 3),
+                (1, 4, 4),
+                (2, 4, 8),
+                (1, 4, 4),
+                (2, 4, 4),
+                (1, 0, 0),
+                (2, 2, 2),
+                (3, 0, 0),
+                (3, 3, 3),
             ];
             let workers: Vec<_> = requests
                 .into_iter()
@@ -7491,8 +8435,11 @@ mod tests {
         assert_eq!(db.thumbnail_memory_usage().active_rgb_bytes, 0);
         db.clear_artwork_cache();
         db.set_thumbnail_memory_budget(NonZeroUsize::new(peak - 1));
-        assert!(db.track_thumbnail_shared(1, 0, 0).unwrap_err()
-            .to_string().contains("database working byte budget"));
+        assert!(db
+            .track_thumbnail_shared(1, 0, 0)
+            .unwrap_err()
+            .to_string()
+            .contains("database working byte budget"));
         assert_eq!(db.thumbnail_memory_usage().active_rgb_bytes, 0);
         db.clear_artwork_cache();
         db.set_thumbnail_memory_budget(NonZeroUsize::new(peak));
@@ -7544,11 +8491,18 @@ mod tests {
                 .recv_timeout(std::time::Duration::from_secs(10))
                 .unwrap();
             let duplicate = db.track_thumbnails_shared(&[req, req], single);
-            assert!(duplicate.iter().all(|r| r.as_ref().unwrap().as_ref()
+            assert!(duplicate.iter().all(|r| r
+                .as_ref()
+                .unwrap()
+                .as_ref()
                 .is_some_and(|p| Arc::ptr_eq(p, &cached))));
             assert_eq!(db.thumbnail_memory_usage().active_rgb_bytes, 12);
             let distinct = db.track_thumbnails_shared(&[requests[0]], single);
-            assert!(distinct[0].as_ref().unwrap_err().to_string().contains("budget is occupied"));
+            assert!(distinct[0]
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("budget is occupied"));
             // The held callback leaves insufficient space for another cold
             // decode. Clearing the LRU must not release its reservation.
             db.clear_artwork_cache();
@@ -8894,6 +9848,105 @@ mod tests {
         assert_eq!(db.tracks[1].artwork_id, 0);
         assert_eq!(db.tracks[1].has_artwork, 2);
         assert_eq!(db.tracks[2].artwork_id, 99);
+    }
+
+    #[test]
+    fn associate_itunesdb_artwork_matches_c_edge_cases() {
+        use std::sync::Arc;
+        // Mirrors mhfd_associate_itunesdb_artwork: duplicate dbids resolve to
+        // the last track (g_hash_table_insert overwrite), a sparse mhii_link
+        // overrides the dbid-derived association, and a dangling mhii_link
+        // clears the track exactly like itdb_track_remove_thumbnails.
+        let mut db = ItunesDb::new();
+        db.tracks = vec![
+            Track {
+                dbid: 10,
+                mhii_link: 50,
+                has_artwork: 1,
+                artwork_size: 1234,
+                artwork_count: 2,
+                ..Track::default()
+            },
+            Track {
+                dbid: 10, // duplicate dbid: last track wins in both models
+                has_artwork: 1,
+                ..Track::default()
+            },
+            Track {
+                dbid: 11,
+                mhii_link: 999, // dangling link
+                has_artwork: 1,
+                artwork_size: 77,
+                artwork_count: 1,
+                ..Track::default()
+            },
+            Track {
+                dbid: 12,
+                has_artwork: 1,
+                ..Track::default()
+            },
+        ];
+        let images = vec![
+            Arc::new(crate::artwork::Artwork {
+                id: 50,
+                dbid: 10,
+                ..Default::default()
+            }),
+            Arc::new(crate::artwork::Artwork {
+                id: 60,
+                dbid: 12,
+                ..Default::default()
+            }),
+            Arc::new(crate::artwork::Artwork {
+                id: 70,
+                dbid: 424_242, // no matching track: ignored
+                ..Default::default()
+            }),
+        ];
+        db.associate_itunesdb_artwork(&images);
+        // Track 0: dbid link would give id 50, mhii_link 50 agrees.
+        assert_eq!(db.tracks[0].artwork_id, 50);
+        assert_eq!(db.tracks[0].has_artwork, 1);
+        // Track 1: duplicate dbid wins the legacy link, no mhii_link.
+        assert_eq!(db.tracks[1].artwork_id, 50);
+        // Track 2: dangling mhii_link -> remove_thumbnails clears everything.
+        assert_eq!(db.tracks[2].artwork_id, 0);
+        assert_eq!(db.tracks[2].mhii_link, 0);
+        assert_eq!(db.tracks[2].artwork_size, 0);
+        assert_eq!(db.tracks[2].artwork_count, 0);
+        assert_eq!(db.tracks[2].has_artwork, 2);
+        // Track 3: legacy dbid link only.
+        assert_eq!(db.tracks[3].artwork_id, 60);
+    }
+
+    #[test]
+    fn associate_itunesdb_artwork_sparse_link_overrides_dbid() {
+        use std::sync::Arc;
+        // A sparse mhii_link pointing at a different record than the dbid
+        // match replaces the association (C: track->artwork->id !=
+        // mhii_link -> track->artwork = duplicate of the linked record).
+        let mut db = ItunesDb::new();
+        db.tracks = vec![Track {
+            dbid: 10,
+            mhii_link: 60,
+            has_artwork: 1,
+            ..Track::default()
+        }];
+        let images = vec![
+            Arc::new(crate::artwork::Artwork {
+                id: 50,
+                dbid: 10,
+                ..Default::default()
+            }),
+            Arc::new(crate::artwork::Artwork {
+                id: 60,
+                dbid: 12,
+                ..Default::default()
+            }),
+        ];
+        db.associate_itunesdb_artwork(&images);
+        assert_eq!(db.tracks[0].artwork_id, 60);
+        assert_eq!(db.tracks[0].mhii_link, 60);
     }
 
     #[test]
