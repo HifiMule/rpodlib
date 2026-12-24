@@ -3903,6 +3903,54 @@ impl ItunesDb {
         track.finalize_copy(&mountpoint, &dest)
     }
 
+    /// Copy a local media file to the device via a [`crate::device_fs::DeviceFs`]
+    /// and mark the track as transferred.
+    ///
+    /// This is the `DeviceFs` analogue of [`Self::cp_track_to_ipod`] for
+    /// iPhone/AFC targets. The source `filename` is a local host path (e.g.
+    /// a transcoded file); bytes are pushed to the device through
+    /// [`cp_file_fs`]. `mountpoint` is the device root (e.g. `""` or `/` for
+    /// AFC). The track's `ipod_path` is stored in colon-separated iPod form
+    /// relative to the device root.
+    pub fn cp_track_to_ipod_fs(
+        &mut self,
+        fs: &dyn crate::device_fs::DeviceFs,
+        mountpoint: &str,
+        track_id: u32,
+        filename: impl AsRef<Path>,
+    ) -> crate::Result<()> {
+        let filename = filename.as_ref();
+
+        if self.track_by_id(track_id).is_some_and(|t| t.transferred) {
+            return Ok(());
+        }
+
+        let track = self
+            .track_by_id(track_id)
+            .ok_or_else(|| itunes_err(format!("Track ID {track_id} not found")))?;
+        let source_name = filename.to_string_lossy().into_owned();
+        let dest = cp_get_dest_filename_fs(fs, Some(track), mountpoint, &source_name)?;
+        cp_file_fs(filename, fs, &dest)?;
+
+        // Finalize: compute the colon-separated ipod_path relative to the
+        // device root, set transferred/size/filetype_marker.
+        let track = self.tracks.iter_mut().find(|t| t.id == track_id).unwrap();
+        let metadata = fs.metadata(&dest).map_err(crate::Error::from)?;
+        track.transferred = true;
+        track.size = metadata.size.min(u64::from(u32::MAX)) as u32;
+        track.filetype_marker = filetype_marker_from_path(Path::new(&dest));
+        let relative = dest
+            .strip_prefix(mountpoint)
+            .unwrap_or(&dest);
+        let relative = if relative.starts_with('/') {
+            relative.to_string()
+        } else {
+            format!("/{relative}")
+        };
+        track.ipod_path = Some(crate::paths::filename_fs_to_ipod(&relative));
+        Ok(())
+    }
+
     /// Return the first track whose `id` matches, or `None`.
     ///
     /// Mirrors `itdb_track_by_id` in `itdb_track.c`.  O(n) linear scan;
@@ -4599,6 +4647,23 @@ impl ItunesDb {
         }
         Ok(())
     }
+
+    /// Release the iPhone sync lock if one is currently held, without
+    /// requiring the device to be an iPhone family device. Returns `Ok(())`
+    /// when no sync context is active. Useful for teardown paths (e.g.
+    /// [`crate::ipod::IpodDevice::close`]) where the device identity may
+    /// not be known.
+    #[cfg(feature = "iphone")]
+    pub fn stop_sync_if_active(&mut self) -> crate::Result<()> {
+        if self.iphone_sync_context.is_some() {
+            self.iphone_sync_nest_level = 0;
+            let ctx = self.iphone_sync_context.take().unwrap();
+            let rt = tokio::runtime::Runtime::new()
+                .map_err(|e| crate::Error::parse(crate::ErrorKind::Io, e.to_string()))?;
+            rt.block_on(crate::iphone::stop_sync(ctx))?;
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4961,6 +5026,92 @@ pub fn cp_file(from_file: impl AsRef<Path>, to_file: impl AsRef<Path>) -> crate:
     }
 
     result.map_err(Into::into)
+}
+
+/// Copy a local file to a destination on a [`crate::device_fs::DeviceFs`].
+///
+/// This is the `DeviceFs` analogue of [`cp_file`] for pushing a local
+/// (e.g. transcoded) media file to an iPhone over AFC. The source is read
+/// from the local host filesystem; the destination is written via
+/// [`crate::device_fs::DeviceFs::write`]. On failure the destination file
+/// is removed from the device.
+pub fn cp_file_fs(
+    from_file: impl AsRef<Path>,
+    fs: &dyn crate::device_fs::DeviceFs,
+    to_path: &str,
+) -> crate::Result<()> {
+    let from_file = from_file.as_ref();
+    let result = (|| -> std::result::Result<(), crate::Error> {
+        let data = std::fs::read(from_file)?;
+        fs.write(to_path, &data).map_err(crate::Error::from)?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs.remove_file(to_path);
+    }
+
+    result
+}
+
+/// DeviceFs analogue of [`ItunesDb::cp_get_dest_filename`].
+///
+/// When `track` already has an `ipod_path` that resolves to an existing file
+/// on the device, that path is reused. Otherwise a fresh
+/// `libgpodNNNNNN.ext` filename is selected below a random `Music/Fnn`
+/// directory on the device, using the source filename's suffix lowercased.
+pub fn cp_get_dest_filename_fs(
+    fs: &dyn crate::device_fs::DeviceFs,
+    track: Option<&Track>,
+    mountpoint: &str,
+    filename: &str,
+) -> crate::Result<String> {
+    use crate::paths::{get_music_dir_fs, get_path_fs, musicdirs_number_fs, resolve_path_fs};
+
+    if let Some(track) = track {
+        if let Some(ref ipod_path) = track.ipod_path {
+            let fs_path = crate::paths::filename_ipod_to_fs(ipod_path);
+            let candidate = resolve_path_fs(fs, mountpoint, [fs_path.as_str()]);
+            if let Some(p) = candidate {
+                if fs.is_file(&p) {
+                    return Ok(p);
+                }
+            }
+        }
+    }
+
+    let music_dir = get_music_dir_fs(fs, mountpoint).ok_or_else(|| {
+        itunes_err(format!("No Music directory found below '{mountpoint}'"))
+    })?;
+    let musicdirs_number = musicdirs_number_fs(fs, mountpoint);
+    if musicdirs_number == 0 {
+        return Err(itunes_err(format!(
+            "No 'F..' directories found in '{music_dir}'"
+        )));
+    }
+
+    let dir_num = random_below(musicdirs_number as u32) as usize;
+    let dir_name = format!("F{dir_num:02}");
+    let parent = resolve_path_fs(fs, &music_dir, [&dir_name]).ok_or_else(|| {
+        itunes_err(format!("Path not found: '{music_dir}/{dir_name}'"))
+    })?;
+
+    let suffix = filename
+        .rfind('.')
+        .map(|pos| ascii_lowercase(&filename[pos..]))
+        .unwrap_or_default();
+    let start = random_below(900_000);
+
+    for attempt in 0..=999_999u32 {
+        let candidate = format!("libgpod{:06}{suffix}", start.wrapping_add(attempt));
+        if get_path_fs(fs, &parent, &candidate).is_none() {
+            return Ok(format!("{parent}/{candidate}"));
+        }
+    }
+
+    Err(itunes_err(format!(
+        "No unused libgpod destination filename found in '{parent}'"
+    )))
 }
 
 impl Track {
@@ -9086,6 +9237,78 @@ mod tests {
             !dest.exists(),
             "itdb_cp removes the destination path after copy failure"
         );
+    }
+
+    #[test]
+    fn cp_file_fs_copies_local_to_device_fs() {
+        use crate::device_fs::{DeviceFs, LocalFs};
+        let dir = tempdir_fixture();
+        let fs = LocalFs::new();
+        let source = dir.path().join("source.m4a");
+        std::fs::write(&source, b"audio data").unwrap();
+        let device_path = dir.path().join("device/music.m4a").to_string_lossy().into_owned();
+        std::fs::create_dir_all(dir.path().join("device")).unwrap();
+
+        cp_file_fs(&source, &fs, &device_path).expect("fs copy should succeed");
+        assert_eq!(fs.read(&device_path).unwrap(), b"audio data");
+    }
+
+    #[test]
+    fn cp_file_fs_removes_device_dest_on_error() {
+        use crate::device_fs::{DeviceFs, LocalFs};
+        let dir = tempdir_fixture();
+        let fs = LocalFs::new();
+        let missing = dir.path().join("missing.m4a");
+        let device_path = dir.path().join("device/out.m4a").to_string_lossy().into_owned();
+        std::fs::create_dir_all(dir.path().join("device")).unwrap();
+        fs.write(&device_path, b"old").unwrap();
+
+        assert!(cp_file_fs(&missing, &fs, &device_path).is_err());
+        assert!(!fs.exists(&device_path));
+    }
+
+    #[test]
+    fn cp_get_dest_filename_fs_generates_unused_name() {
+        use crate::device_fs::{DeviceFs, LocalFs};
+        let dir = tempdir_fixture();
+        let fs = LocalFs::new();
+        let root = dir.path().to_string_lossy().into_owned();
+        // Set up iPod_Control/Music/F00
+        let music = dir.path().join("iPod_Control/Music/F00");
+        std::fs::create_dir_all(&music).unwrap();
+
+        let dest = cp_get_dest_filename_fs(&fs, None, &root, "My Song.MP3").unwrap();
+        assert!(dest.contains("libgpod"));
+        assert!(dest.ends_with(".mp3"), "suffix should be lowercased: {dest}");
+        assert!(dest.contains("/F00/"));
+    }
+
+    #[test]
+    fn cp_track_to_ipod_fs_copies_and_finalizes() {
+        use crate::device_fs::{DeviceFs, LocalFs};
+        let dir = tempdir_fixture();
+        let fs = LocalFs::new();
+        let root = dir.path().to_string_lossy().into_owned();
+        let music = dir.path().join("iPod_Control/Music/F00");
+        std::fs::create_dir_all(&music).unwrap();
+
+        let mut db = ItunesDb::new();
+        let mut track = Track::default();
+        track.dbid = 42;
+        db.add_track(track, None, false);
+        let track_id = db.tracks[0].id;
+
+        let source = dir.path().join("local.m4a");
+        std::fs::write(&source, b"media bytes").unwrap();
+
+        db.cp_track_to_ipod_fs(&fs, &root, track_id, &source).unwrap();
+        let t = db.track_by_id(track_id).unwrap();
+        assert!(t.transferred);
+        assert_eq!(t.size, 11);
+        assert!(t.ipod_path.is_some());
+        let ipod_path = t.ipod_path.as_ref().unwrap();
+        assert!(ipod_path.contains("libgpod"), "ipod_path: {ipod_path}");
+        assert!(ipod_path.contains(":F00:"), "ipod_path should use colon separators: {ipod_path}");
     }
 
     #[test]

@@ -23,6 +23,19 @@ migration scope now includes:
 - flat `SysInfo` key/value store (`/iPod_Control/Device/SysInfo`) — `FlatSysInfo`
 - iPhone/iPod touch sync session management (`iphone` feature, `src/iphone.rs`)
   using `jkcoxson/idevice` as the libimobiledevice replacement
+- Device filesystem abstraction (`src/device_fs.rs`) with `LocalFs` and
+  AFC-backed `AfcFs` implementations of the `DeviceFs` trait, plus `*_fs`
+  path helpers in `src/paths.rs`
+- iPhone device enumeration (`iphone::list_connected_devices`) and
+  high-level `IpodDevice::open_fs(udid)` that holds the sync lock + AFC
+  filesystem + parsed iTunesDB together
+- DeviceFs-based track copy (`cp_file_fs`, `cp_get_dest_filename_fs`,
+  `ItunesDb::cp_track_to_ipod_fs`) for pushing local files to an iPhone
+- DeviceFs-based artwork sync (`IpodDevice::sync_artwork_fs`,
+  `GeneratedArtwork::install_new_fs`, `MergedArtwork::install_fs`,
+  `merge_existing_artwork_fs`)
+- DeviceFs-based SQLite companion install (`install_staged_to_device_fs`)
+  for uploading locally staged companion databases to an iPhone
 - C ABI wrappers for the migrated Rust surface
 
 Remaining out of scope:
@@ -3148,3 +3161,83 @@ cargo test --locked --test photodb_upstream -- --nocapture
   the database flush error, reports success, and writes SysInfo. Rust returns
   a database error and keeps the change queued. With a directory at the
   SysInfo target, both commit the database and report the SysInfo error.
+
+## Slice 48: DeviceFs Abstraction and iPhone Glue
+
+Added the `DeviceFs` trait abstraction and the iPhone-specific glue that
+composes existing ingredients into end-to-end AFC workflows.
+
+**New in `src/device_fs.rs` (pre-existing):**
+
+- `DeviceFs` trait with `LocalFs` (always available) and `AfcFs` (behind
+  `iphone` feature) implementations.
+- `FsError`, `FsMetadata`, `FsResult` types.
+
+**New in `src/paths.rs` (pre-existing):**
+
+- `*_fs` path helpers (`resolve_path_fs`, `get_path_fs`, `get_control_dir_fs`,
+  `get_itunes_dir_fs`, `get_music_dir_fs`, `get_artwork_dir_fs`,
+  `get_itunesdb_path_fs`, `musicdirs_number_fs`, etc.) that operate on a
+  `&dyn DeviceFs` with case-repair behavior matching libgpod.
+
+**New in `src/itunesdb.rs`:**
+
+- `cp_file_fs(from_file, fs, to_path)` — copies a local file to a device
+  path via `DeviceFs::write`; removes the device destination on failure.
+- `cp_get_dest_filename_fs(fs, track, mountpoint, filename)` — `DeviceFs`
+  analogue of `cp_get_dest_filename`; reuses an existing `ipod_path` or
+  generates a fresh `libgpodNNNNNN.ext` under a random `Music/Fnn` directory
+  on the device.
+- `ItunesDb::cp_track_to_ipod_fs(fs, mountpoint, track_id, filename)` —
+  `DeviceFs` analogue of `cp_track_to_ipod`; pushes a local file to the
+  device and finalizes the track's `ipod_path` in colon-separated form.
+- `ItunesDb::parse_from_device_fs(fs, mountpoint)` (pre-existing) and
+  `write_to_device_fs` / `write_compressed_to_device_fs` (pre-existing).
+- `ItunesDb::stop_sync_if_active()` — releases the iPhone sync lock if held,
+  regardless of device family detection.
+
+**New in `src/artworkdb.rs`:**
+
+- `GeneratedArtwork::install_new_fs(fs, artwork_dir)` — installs fresh
+  `.ithmb` files + ArtworkDB onto a `DeviceFs`; removes uploaded files on
+  failure.
+- `MergedArtwork::install_fs(fs, artwork_dir)` — append-only ArtworkDB
+  replace on a `DeviceFs` via `.tmp` sibling rename.
+- `merge_existing_artwork_fs(original_database, reserved_names, additions,
+  formats, processor, max_file_size)` — merge new artwork into a
+  pre-read ArtworkDB byte buffer with caller-supplied reserved filenames,
+  for use with `DeviceFs`.
+
+**New in `src/ipod.rs`:**
+
+- `IpodDevice::open_fs(udid)` (requires `iphone` feature) — opens an iPhone
+  by UDID: acquires the sync lock via `iphone::start_sync`, opens a second
+  AFC service wrapped in `AfcFs`, parses the iTunesDB via
+  `parse_from_device_fs`, and holds all three together. Call `close()` or
+  drop to release the lock.
+- `IpodDevice::sync_artwork_fs(fs, device_root)` — `DeviceFs` variant of
+  `sync_artwork`; resolves the artwork directory via `get_artwork_dir_fs`,
+  reads the existing ArtworkDB via `fs.read`, and installs via
+  `install_fs` / `install_new_fs`.
+- `IpodDevice::device_fs()` / `device_root()` accessors.
+- `ArtworkSyncReportFs` — string-path variant of `ArtworkSyncReport`.
+
+**New in `src/sqlite.rs`:**
+
+- `install_staged_to_device_fs(staging, fs, device_itunes_dir)` — uploads a
+  locally staged companion set (from `create_compressed_device_stage`) to an
+  iPhone via `DeviceFs::write` into `iTunes Library.itlp` on the device.
+  Removes already-uploaded files on failure.
+
+**Parity decisions:**
+
+- `cp_track_to_ipod_fs` reads the entire local source file into memory
+  before writing to the device (`fs.write` takes a full byte slice). For
+  very large media files a streaming variant would be preferable, but the
+  current `DeviceFs` trait is whole-file oriented.
+- `install_staged_to_device_fs` uploads files one at a time without local
+  backup/rollback on the device side; the local staging directory remains
+  the source of truth for retry.
+- `sync_artwork_fs` collects existing thumbnail filenames from both the
+  device directory listing and the parsed ArtworkDB records to build the
+  reserved-name set, matching the local-path merge behavior.

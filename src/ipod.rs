@@ -51,15 +51,23 @@ pub struct ArtworkSyncReport {
 
 /// A mounted classic iPod: parsed database plus device metadata.
 ///
-/// Obtained via [`IpodDevice::open`]. Owns the [`ItunesDb`] so callers can
-/// mutate it (add tracks, stage artwork) and then push changes back with
-/// [`ItunesDb::write_to_mountpoint`].
+/// Obtained via [`IpodDevice::open`] (local mountpoint) or
+/// [`IpodDevice::open_fs`] (iPhone over AFC, requires the `iphone` feature).
+/// Owns the [`ItunesDb`] so callers can mutate it (add tracks, stage
+/// artwork) and then push changes back with [`ItunesDb::write_to_mountpoint`]
+/// or [`ItunesDb::write_to_device_fs`].
 pub struct IpodDevice {
     database: ItunesDb,
     playcounts: PlayCountsImportStatus,
     mountpoint: PathBuf,
     generation: IpodGeneration,
     extended: Option<crate::sysinfo::SysInfoProperties>,
+    /// Device filesystem for AFC-backed (iPhone) devices. `None` for
+    /// locally mounted iPods.
+    fs: Option<Box<dyn crate::device_fs::DeviceFs>>,
+    /// Device root path on the `fs` (e.g. `""` for AFC). Empty for local
+    /// devices.
+    device_root: String,
 }
 
 impl IpodDevice {
@@ -90,6 +98,8 @@ impl IpodDevice {
             mountpoint,
             generation,
             extended,
+            fs: None,
+            device_root: String::new(),
         })
     }
 
@@ -101,6 +111,106 @@ impl IpodDevice {
     /// Mutable access to the parsed iTunesDB for edits before writing back.
     pub fn database_mut(&mut self) -> &mut ItunesDb {
         &mut self.database
+    }
+
+    /// Open an iPhone/iPod touch by UDID over AFC, holding the sync lock,
+    /// the device filesystem, and the parsed iTunesDB together.
+    ///
+    /// Requires the `iphone` Cargo feature. Steps:
+    /// 1. Acquire the iTunes sync lock via [`crate::iphone::start_sync`].
+    /// 2. Open a second AFC service for data transfer and wrap it in an
+    ///    [`crate::AfcFs`].
+    /// 3. Parse the iTunesDB from the device via
+    ///    [`ItunesDb::parse_from_device_fs`].
+    /// 4. Resolve the device generation from the flat SysInfo.
+    ///
+    /// The returned `IpodDevice` holds the sync lock for its lifetime; call
+    /// [`Self::close`] (or drop it) to release the lock via
+    /// [`crate::iphone::stop_sync`]. `device_root` is `""` (AFC root).
+    #[cfg(feature = "iphone")]
+    pub fn open_fs(udid: &str) -> Result<Self> {
+        use idevice::{
+            lockdown::LockdownClient,
+            provider::IdeviceProvider,
+            usbmuxd::{UsbmuxdAddr, UsbmuxdConnection},
+            IdeviceError, IdeviceService,
+        };
+
+        fn map_idevice(e: IdeviceError) -> Error {
+            Error::parse(ErrorKind::Io, e.to_string())
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| Error::parse(ErrorKind::Io, e.to_string()))?;
+
+        // 1. Start sync (acquires the iTunes sync lock).
+        let sync_ctx = rt.block_on(crate::iphone::start_sync(udid))?;
+
+        // 2. Open a second AFC service for data transfer.
+        let afc_client = rt.block_on(async {
+            let mut muxd = UsbmuxdConnection::default().await.map_err(map_idevice)?;
+            let device = muxd.get_device(udid).await.map_err(map_idevice)?;
+            let provider = device.to_provider(UsbmuxdAddr::default(), "rpodlib");
+            let mut lockdown = LockdownClient::connect(&provider)
+                .await
+                .map_err(map_idevice)?;
+            let (afc_port, _ssl) = lockdown
+                .start_service("com.apple.afc")
+                .await
+                .map_err(map_idevice)?;
+            let afc_idevice = provider.connect(afc_port).await.map_err(map_idevice)?;
+            Ok::<_, Error>(idevice::afc::AfcClient::new(afc_idevice))
+        })?;
+        let afc_fs = crate::AfcFs::new(afc_client);
+        let fs: Box<dyn crate::device_fs::DeviceFs> = Box::new(afc_fs);
+
+        // 3. Parse the database from the device.
+        let device_root = "";
+        let mut database = ItunesDb::parse_from_device_fs(&*fs, device_root)?;
+        database.iphone_sync_context = Some(sync_ctx);
+
+        // 4. Resolve generation from SysInfo.
+        let flat = database.sysinfo.clone();
+        let generation = crate::ipod_info::resolve_ipod_info(
+            flat.as_ref().and_then(|s| s.get("SerialNumber")),
+            flat.as_ref().and_then(|s| s.get("ModelNumStr")),
+        )
+        .generation;
+
+        Ok(Self {
+            database,
+            playcounts: PlayCountsImportStatus::NoUsableSource,
+            mountpoint: PathBuf::from("/"),
+            generation,
+            extended: None,
+            fs: Some(fs),
+            device_root: device_root.to_string(),
+        })
+    }
+
+    /// The device filesystem, if this device was opened over AFC
+    /// (via [`Self::open_fs`]). `None` for locally mounted iPods.
+    pub fn device_fs(&self) -> Option<&dyn crate::device_fs::DeviceFs> {
+        self.fs.as_deref()
+    }
+
+    /// The device root path used with [`Self::device_fs`] (e.g. `""` for
+    /// AFC). Empty for locally mounted iPods.
+    pub fn device_root(&self) -> &str {
+        &self.device_root
+    }
+
+    /// Release the iPhone sync lock (if held) and drop the device
+    /// filesystem. No-op for locally mounted iPods.
+    pub fn close(&mut self) -> Result<()> {
+        self.fs = None;
+        #[cfg(feature = "iphone")]
+        {
+            self.database.stop_sync_if_active()?;
+        }
+        Ok(())
     }
 
     /// Host path of the mounted iPod.
@@ -286,4 +396,151 @@ impl IpodDevice {
             updates,
         })
     }
+
+    /// Run the artwork write orchestration against a [`crate::device_fs::DeviceFs`]
+    /// (e.g. an iPhone over AFC), equivalent to [`Self::sync_artwork`] but using
+    /// device paths instead of local mountpoint paths.
+    ///
+    /// `fs` is the device filesystem; `device_root` is the root on that
+    /// filesystem (e.g. `""` for AFC). The artwork directory is resolved via
+    /// [`paths::get_artwork_dir_fs`].
+    pub fn sync_artwork_fs(
+        &mut self,
+        fs: &dyn crate::device_fs::DeviceFs,
+        device_root: &str,
+    ) -> Result<ArtworkSyncReportFs> {
+        let artwork_dir = paths::get_artwork_dir_fs(fs, device_root).ok_or_else(|| {
+            ipod_err("artwork directory not found on device")
+        })?;
+        let pending: Vec<usize> = self
+            .database
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, track)| track.pending_artwork.is_some())
+            .map(|(index, _)| index)
+            .collect();
+        if pending.is_empty() {
+            return Ok(ArtworkSyncReportFs {
+                artwork_dir,
+                database_replaced: false,
+                updates: Vec::new(),
+            });
+        }
+        let mut seen = HashSet::new();
+        for &index in &pending {
+            let track = &self.database.tracks[index];
+            if track.dbid == 0 || !seen.insert(track.dbid) {
+                return Err(ipod_err(
+                    "pending artwork requires a unique nonzero persistent track ID",
+                ));
+            }
+        }
+        let formats = self.capabilities().cover_art_formats();
+        if formats.is_empty() {
+            return Err(ipod_err("device has no supported artwork formats"));
+        }
+        let existing = paths::get_path_fs(fs, &artwork_dir, "ArtworkDB")
+            .map(|p| fs.read(&p).map_err(crate::Error::from))
+            .transpose()?;
+        let mut next_id = existing
+            .as_ref()
+            .map(|bytes| crate::artworkdb::parse_photo_db(bytes))
+            .transpose()?
+            .map(|db| {
+                db.photos
+                    .iter()
+                    .map(|image| image.id)
+                    .max()
+                    .unwrap_or(63)
+                    .max(63)
+            })
+            .unwrap_or(63);
+        let processor = crate::image::GdkThumbnailProcessor::from_environment()?;
+        let timezone = self.database.tz_offset;
+        let mut additions = Vec::with_capacity(pending.len());
+        let mut updates = Vec::with_capacity(pending.len());
+        for &index in &pending {
+            next_id = next_id
+                .checked_add(1)
+                .ok_or_else(|| ipod_err("artwork ID overflow"))?;
+            let track = &mut self.database.tracks[index];
+            let thumb = track
+                .pending_artwork
+                .take()
+                .expect("pending artwork was checked above");
+            let creation_date = track
+                .pending_artwork_timestamp
+                .as_ref()
+                .map_or(0, |time| i64::from(crate::itunesdb::unix_to_mac(time.unix_seconds, timezone)));
+            additions.push(Artwork {
+                id: next_id,
+                dbid: track.dbid,
+                creation_date,
+                artwork_size: track
+                    .artwork_size
+                    .checked_add(u32::from(track.artwork_count))
+                    .ok_or_else(|| ipod_err("track artwork size overflow"))?,
+                thumbnail: Some(thumb),
+                ..Default::default()
+            });
+            track.artwork_id = next_id;
+            track.mhii_link = next_id;
+            track.has_artwork = 1;
+            updates.push(ArtworkLinkUpdate {
+                track_dbid: track.dbid,
+                artwork_id: next_id,
+            });
+        }
+        let database_replaced = existing.is_some();
+        if database_replaced {
+            let existing_bytes = existing.as_ref().unwrap();
+            let mut reserved: std::collections::HashSet<String> = fs
+                .list_dir(&artwork_dir)
+                .map_err(crate::Error::from)?
+                .into_iter()
+                .map(|n| n.to_ascii_lowercase())
+                .collect();
+            // Also reserve filenames referenced by existing thumbnail records.
+            let parsed = crate::artworkdb::parse_photo_db(existing_bytes)?;
+            for image in &parsed.photos {
+                if let Some(thumb) = image.thumbnail.as_ref() {
+                    for item in thumb.ipod_items() {
+                        if let Some(name) = item.filename.strip_prefix(':') {
+                            reserved.insert(name.to_ascii_lowercase());
+                        }
+                    }
+                }
+            }
+            let merged = crate::artworkdb::merge_existing_artwork_fs(
+                existing_bytes,
+                reserved,
+                &additions,
+                &formats,
+                &processor,
+                256_000_000,
+            )?;
+            merged.install_fs(fs, &artwork_dir)?;
+        } else {
+            let generated = crate::artworkdb::generate_artwork(&additions, &formats, &processor)?;
+            generated.install_new_fs(fs, &artwork_dir)?;
+        }
+        self.database.clear_artwork_cache();
+        Ok(ArtworkSyncReportFs {
+            artwork_dir,
+            database_replaced,
+            updates,
+        })
+    }
+}
+
+/// Outcome of a successful [`IpodDevice::sync_artwork_fs`] run.
+#[derive(Debug, Clone)]
+pub struct ArtworkSyncReportFs {
+    /// Artwork directory on the device where files were installed.
+    pub artwork_dir: String,
+    /// `true` when an existing ArtworkDB was replaced, `false` when fresh.
+    pub database_replaced: bool,
+    /// Per-track artwork links that were assigned.
+    pub updates: Vec<ArtworkLinkUpdate>,
 }

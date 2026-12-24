@@ -47,7 +47,7 @@ pub use artwork::{
     PhotoDbStringTag, PhotoDbStringTail, Thumb,
 };
 pub use artworkdb::{
-    generate_artwork, generate_artwork_with_limit, merge_existing_artwork, parse_photo_db,
+    generate_artwork, generate_artwork_with_limit, merge_existing_artwork, merge_existing_artwork_fs, parse_photo_db,
     serialize_artwork_db, serialize_photo_db, GeneratedArtwork, GeneratedIthmb, MergedArtwork,
 };
 pub use chapterdata::{build_chapter_blob, Chapter, ChapterData};
@@ -61,7 +61,7 @@ pub use hash::{
     hash72_generate, hash72_itunesdb_sha1, hash_ab_generate, hash_ab_itunesdb_sha1,
     hash_ab_random_bytes, hex_uuid_from_str, write_hash58, write_hash72, write_hash_ab,
 };
-pub use ipod::{ArtworkLinkUpdate, ArtworkSyncReport, IpodDevice};
+pub use ipod::{ArtworkLinkUpdate, ArtworkSyncReport, ArtworkSyncReportFs, IpodDevice};
 pub use image::{
     image_format_from_id, ipod_image_from_mhni, thumb_format_byte_order, thumb_format_is_rotated,
     ByteOrder, IpodImageItem, ThumbnailPreviewContext,
@@ -71,7 +71,7 @@ pub use ipod_info::{
     resolve_ipod_info, IpodInfo, IpodModel, INVALID_IPOD_INFO, UNKNOWN_IPOD_INFO,
 };
 pub use itunesdb::{
-    cp_file, init_ipod, time_get_mac_time, time_host_to_mac, time_mac_to_host, ItunesDb, ItunesDbImport, PlayCountsImportStatus, OtgImportStatus, OtgImportFailure, LimitSort,
+    cp_file, cp_file_fs, cp_get_dest_filename_fs, init_ipod, time_get_mac_time, time_host_to_mac, time_mac_to_host, ItunesDb, ItunesDbImport, PlayCountsImportStatus, OtgImportStatus, OtgImportFailure, LimitSort,
     LimitType, Playlist, SortOrder, SplAction, SplActionType, SplField, SplFieldType, SplMatch,
     SplPref, SplRule, SplRuleValue, SplRules, Track, TrackThumbnailRequest, TrackThumbnailResult, ThumbnailMemoryUsage,
     MEDIA_TYPE_AUDIOBOOK, MEDIA_TYPE_PODCAST,

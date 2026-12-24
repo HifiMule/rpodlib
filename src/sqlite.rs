@@ -298,6 +298,57 @@ pub fn install_staged_device_write(
     install_staged_set(staging, itunes_directory, true, false, false, None)
 }
 
+/// Upload a locally staged companion set to an iPhone over a
+/// [`crate::device_fs::DeviceFs`] (e.g. [`crate::AfcFs`]).
+///
+/// `staging` is the local staging directory (as produced by
+/// [`create_compressed_device_stage`]). `device_itunes_dir` is the absolute
+/// device path of the `iTunes_Control/iTunes` directory (e.g.
+/// `/iTunes_Control/iTunes`). All companion files plus `iTunesCDB` and the
+/// empty `iTunesDB` are uploaded into `device_itunes_dir/iTunes Library.itlp`
+/// (created if missing). On failure, files already uploaded are removed from
+/// the device.
+///
+/// This is the AFC-friendly alternative to [`install_staged_device_write`]:
+/// the heavy SQLite work happens locally, then the finished files are pushed
+/// to the device via [`crate::device_fs::DeviceFs::write`].
+pub fn install_staged_to_device_fs(
+    staging: &std::path::Path,
+    fs: &dyn crate::device_fs::DeviceFs,
+    device_itunes_dir: &str,
+) -> crate::Result<()> {
+    let destination = format!("{device_itunes_dir}/{COMPANION_DIRECTORY}");
+    fs.create_dir_all(&destination)
+        .map_err(crate::Error::from)?;
+
+    let files: Vec<&str> = COMPANION_FILES
+        .into_iter()
+        .chain([LOCATIONS_CHECKPOINT, "iTunesCDB", "iTunesDB"])
+        .collect();
+
+    let mut uploaded: Vec<String> = Vec::new();
+    let result: crate::Result<()> = (|| {
+        for name in &files {
+            let local = staging.join(name);
+            if !local.is_file() {
+                return Err(sqlite_error(format!("staged {name} is not a regular file")));
+            }
+            let data = std::fs::read(&local)?;
+            let device_path = format!("{destination}/{name}");
+            fs.write(&device_path, &data).map_err(crate::Error::from)?;
+            uploaded.push(device_path);
+        }
+        Ok(())
+    })();
+
+    if result.is_err() {
+        for path in uploaded {
+            let _ = fs.remove_file(&path);
+        }
+    }
+    result
+}
+
 pub(crate) struct ArtworkInstall<'a> {
     pub directory: &'a std::path::Path,
     pub filenames: &'a [&'a str],
@@ -2150,5 +2201,74 @@ mod tests {
             select_postprocess_commands(&value),
             vec!["SELECT 2", "SELECT 1"]
         );
+    }
+
+    #[test]
+    fn install_staged_to_device_fs_uploads_all_files() {
+        use crate::device_fs::{DeviceFs, LocalFs};
+
+        let root = std::env::temp_dir().join(format!(
+            "rpod-staged-fs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let staging = root.join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        for name in COMPANION_FILES
+            .into_iter()
+            .chain([LOCATIONS_CHECKPOINT, "iTunesCDB", "iTunesDB"])
+        {
+            std::fs::write(staging.join(name), format!("data:{name}").as_bytes()).unwrap();
+        }
+
+        let fs = LocalFs::new();
+        let device_itunes = root.join("device/iTunes").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&device_itunes).unwrap();
+
+        install_staged_to_device_fs(&staging, &fs, &device_itunes).unwrap();
+
+        let dest = format!("{device_itunes}/{COMPANION_DIRECTORY}");
+        assert!(fs.is_dir(&dest));
+        for name in COMPANION_FILES
+            .into_iter()
+            .chain([LOCATIONS_CHECKPOINT, "iTunesCDB", "iTunesDB"])
+        {
+            let path = format!("{dest}/{name}");
+            assert!(fs.is_file(&path), "missing {path}");
+            assert_eq!(fs.read(&path).unwrap(), format!("data:{name}").as_bytes());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn install_staged_to_device_fs_cleans_up_on_missing_file() {
+        use crate::device_fs::{DeviceFs, LocalFs};
+
+        let root = std::env::temp_dir().join(format!(
+            "rpod-staged-fs-err-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let staging = root.join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("Dynamic.itdb"), b"partial").unwrap();
+
+        let fs = LocalFs::new();
+        let device_itunes = root.join("device/iTunes").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&device_itunes).unwrap();
+
+        assert!(install_staged_to_device_fs(&staging, &fs, &device_itunes).is_err());
+
+        let dest = format!("{device_itunes}/{COMPANION_DIRECTORY}");
+        assert!(!fs.exists(&format!("{dest}/Dynamic.itdb")));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

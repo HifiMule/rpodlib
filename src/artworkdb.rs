@@ -1603,6 +1603,58 @@ impl MergedArtwork {
         std::fs::remove_dir(&stage)?;
         Ok(())
     }
+
+    /// Install an append-only update onto a [`crate::device_fs::DeviceFs`]
+    /// (e.g. an iPhone over AFC), replacing the existing ArtworkDB.
+    ///
+    /// The new `.ithmb` files are written first (they must not already exist
+    /// on the device), then the ArtworkDB is replaced atomically via a
+    /// `.tmp` sibling rename. On failure, newly written thumbnail files are
+    /// removed and the original ArtworkDB is left intact.
+    pub fn install_fs(
+        &self,
+        fs: &dyn crate::device_fs::DeviceFs,
+        artwork_dir: &str,
+    ) -> Result<()> {
+        validate_generated_filenames(&self.generated.files)?;
+
+        let target = crate::paths::get_path_fs(fs, artwork_dir, "ArtworkDB")
+            .ok_or_else(|| adb_err("existing ArtworkDB not found on device"))?;
+
+        // Verify the on-device ArtworkDB still matches the snapshot.
+        let current = fs.read(&target).map_err(crate::Error::from)?;
+        if current != self.original_database {
+            return Err(adb_err("ArtworkDB changed since the merge was prepared"));
+        }
+
+        let mut created = Vec::new();
+        let result: Result<()> = (|| {
+            for file in &self.generated.files {
+                let name = &file.filename[1..]; // strip leading ':'
+                if crate::paths::get_path_fs(fs, artwork_dir, name).is_some() {
+                    return Err(adb_err(format!("thumbnail {name} already exists")));
+                }
+                let path = format!("{artwork_dir}/{name}");
+                fs.write(&path, &file.bytes).map_err(crate::Error::from)?;
+                created.push(path);
+            }
+            // Atomic replace: write to .tmp, then rename.
+            let tmp_path = format!("{target}.tmp");
+            fs.write(&tmp_path, &self.generated.database)
+                .map_err(crate::Error::from)?;
+            fs.rename(&tmp_path, &target).map_err(crate::Error::from)?;
+            Ok(())
+        })();
+
+        if result.is_err() {
+            for path in created {
+                let _ = fs.remove_file(&path);
+            }
+            let _ = fs.remove_file(&format!("{target}.tmp"));
+            return result;
+        }
+        Ok(())
+    }
 }
 
 /// Prepare new artwork alongside an existing ArtworkDB without modifying its
@@ -1649,7 +1701,75 @@ pub(crate) fn merge_existing_artwork_replacing(
         return Err(adb_err("existing ArtworkDB must be a regular file"));
     }
     let original_database = std::fs::read(path)?;
-    let parsed = parse_photo_db(&original_database)?;
+    let mut reserved = HashSet::new();
+    for entry in std::fs::read_dir(artwork_dir)? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str() {
+            reserved.insert(name.to_ascii_lowercase());
+        }
+    }
+    merge_existing_artwork_from_bytes(
+        &original_database,
+        reserved,
+        additions,
+        formats,
+        processor,
+        max_file_size,
+        replacements,
+        reassigned_owners,
+        copied_records,
+        logical_uyvy_sizes,
+        reclamation,
+    )
+}
+
+/// Merge new artwork into an existing ArtworkDB whose bytes and on-device
+/// thumbnail filenames are supplied by the caller (e.g. read via a
+/// [`crate::device_fs::DeviceFs`] on an iPhone).
+///
+/// `original_database` is the raw ArtworkDB bytes; `reserved_names` is the
+/// set of existing filenames in the artwork directory (lowercased). This is
+/// the `DeviceFs`-friendly variant of [`merge_existing_artwork`].
+#[allow(clippy::too_many_arguments)]
+pub fn merge_existing_artwork_fs(
+    original_database: &[u8],
+    reserved_names: std::collections::HashSet<String>,
+    additions: &[Artwork],
+    formats: &[crate::sysinfo::ArtworkFormat],
+    processor: &crate::image::GdkThumbnailProcessor,
+    max_file_size: usize,
+) -> Result<MergedArtwork> {
+    merge_existing_artwork_from_bytes(
+        original_database,
+        reserved_names,
+        additions,
+        formats,
+        Some(processor),
+        max_file_size,
+        &[],
+        &[],
+        &[],
+        &std::collections::BTreeMap::new(),
+        &reclaim::ArtworkReclamation::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_existing_artwork_from_bytes(
+    original_database: &[u8],
+    mut reserved: std::collections::HashSet<String>,
+    additions: &[Artwork],
+    formats: &[crate::sysinfo::ArtworkFormat],
+    processor: Option<&crate::image::GdkThumbnailProcessor>,
+    max_file_size: usize,
+    replacements: &[u64],
+    reassigned_owners: &[(u32, u64)],
+    copied_records: &[Artwork],
+    logical_uyvy_sizes: &std::collections::BTreeMap<i32, (u32, u32)>,
+    reclamation: &reclaim::ArtworkReclamation,
+) -> Result<MergedArtwork> {
+    use std::collections::HashSet;
+    let parsed = parse_photo_db(original_database)?;
     let mut existing: Vec<Artwork> = parsed
         .photos
         .iter()
@@ -1674,13 +1794,6 @@ pub(crate) fn merge_existing_artwork_replacing(
         return Err(adb_err(
             "new artwork conflicts with an existing artwork or track ID",
         ));
-    }
-    let mut reserved = HashSet::new();
-    for entry in std::fs::read_dir(artwork_dir)? {
-        let entry = entry?;
-        if let Some(name) = entry.file_name().to_str() {
-            reserved.insert(name.to_ascii_lowercase());
-        }
     }
     reserved.extend(
         existing
@@ -1726,7 +1839,7 @@ pub(crate) fn merge_existing_artwork_replacing(
     generated.records = existing;
     Ok(MergedArtwork {
         generated,
-        original_database,
+        original_database: original_database.to_vec(),
     })
 }
 
@@ -1776,6 +1889,42 @@ impl GeneratedArtwork {
         if result.is_err() {
             for path in created {
                 let _ = std::fs::remove_file(path);
+            }
+        }
+        result
+    }
+
+    /// Install into a new artwork database directory on a [`crate::device_fs::DeviceFs`]
+    /// (e.g. an iPhone over AFC), without replacing any existing files.
+    ///
+    /// The `.ithmb` files are written first, then the `ArtworkDB`. On failure,
+    /// files already written to the device are removed. Refuses to overwrite
+    /// an existing `ArtworkDB` on the device.
+    pub fn install_new_fs(
+        &self,
+        fs: &dyn crate::device_fs::DeviceFs,
+        artwork_dir: &str,
+    ) -> Result<()> {
+        validate_generated_filenames(&self.files)?;
+        if crate::paths::get_path_fs(fs, artwork_dir, "ArtworkDB").is_some() {
+            return Err(adb_err("refusing to replace an existing ArtworkDB"));
+        }
+        let mut created = Vec::new();
+        let result = (|| -> Result<()> {
+            for file in &self.files {
+                let name = &file.filename[1..]; // strip leading ':'
+                let path = format!("{artwork_dir}/{name}");
+                fs.write(&path, &file.bytes).map_err(crate::Error::from)?;
+                created.push(path);
+            }
+            let db_path = format!("{artwork_dir}/ArtworkDB");
+            fs.write(&db_path, &self.database).map_err(crate::Error::from)?;
+            created.push(db_path);
+            Ok(())
+        })();
+        if result.is_err() {
+            for path in created {
+                let _ = fs.remove_file(&path);
             }
         }
         result
