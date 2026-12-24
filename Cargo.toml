@@ -1,6 +1,6 @@
 [package]
 name = "rpodlib"
-version = "0.1.0"
+version = "2.1.5"
 edition = "2021"
 license = "LGPL-2.1-or-later"
 description = "Incremental Rust migration of gtkpod libgpod functionality."
