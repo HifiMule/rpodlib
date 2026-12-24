@@ -4,6 +4,14 @@
 The project is intentionally incremental: each Rust slice should carry a small
 typed API plus parity tests before more of the C implementation is replaced.
 
+## Upstream
+
+The original library is **libgpod**, part of the gtkpod project:
+<https://www.gtkpod.org/> (source: <https://sourceforge.net/projects/gtkpod/>, <https://git.code.sf.net/p/gtkpod/libgpod>).
+. File-by-file port mappings are in
+[MIGRATION.md](MIGRATION.md). Both projects are licensed LGPL-2.1-or-later
+(see [COPYING](COPYING)).
+
 ## Implemented Slice
 
 - XML plist reader for libgpod's supported plist value types.
