@@ -1,0 +1,3 @@
+# Golden/fixture text files must keep LF endings so golden comparisons are
+# identical on every platform, regardless of core.autocrlf.
+tests/fixtures/sysinfo/* text eol=lf

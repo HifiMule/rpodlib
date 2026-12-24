@@ -30,23 +30,27 @@ fn check_or_update(fixture_xml: &str, golden_txt: &str) {
     let xml_path = golden_path(fixture_xml);
     let txt_path = golden_path(golden_txt);
 
+    // Normalize line endings: Windows checkouts may deliver CRLF fixtures.
     let xml = fs::read_to_string(&xml_path)
-        .unwrap_or_else(|e| panic!("read {}: {e}", xml_path.display()));
+        .unwrap_or_else(|e| panic!("read {}: {e}", xml_path.display()))
+        .replace("\r\n", "\n");
     let props = SysInfoProperties::from_xml(&xml)
         .unwrap_or_else(|e| panic!("parse {}: {e}", xml_path.display()));
-    let got = props.dump();
+    let got = props.dump().replace("\r\n", "\n");
 
     if std::env::var("UPDATE_SNAPSHOTS").is_ok() {
         fs::write(&txt_path, &got).unwrap_or_else(|e| panic!("write {}: {e}", txt_path.display()));
         return;
     }
 
-    let want = fs::read_to_string(&txt_path).unwrap_or_else(|e| {
-        panic!(
-            "read {}: {e}\nHint: run with UPDATE_SNAPSHOTS=1 to generate",
-            txt_path.display()
-        )
-    });
+    let want = fs::read_to_string(&txt_path)
+        .unwrap_or_else(|e| {
+            panic!(
+                "read {}: {e}\nHint: run with UPDATE_SNAPSHOTS=1 to generate",
+                txt_path.display()
+            )
+        })
+        .replace("\r\n", "\n");
 
     if got != want {
         eprintln!("--- expected ({}) ---", txt_path.display());
