@@ -8,12 +8,18 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ENTRIES: usize = 128;
 type Pixels = Arc<OwnedThumbnailPixels>;
 type Target = Option<(usize, usize)>;
+
+struct ResizeInput<'a> {
+    rgb: usize,
+    packed: usize,
+    decode: &'a dyn Fn() -> Result<Pixels>,
+}
 
 #[derive(PartialEq)]
 enum Source<'a> {
@@ -43,6 +49,15 @@ impl Source<'_> {
             Self::Memory(data) => data.len(),
             Self::Stored(s, _) | Self::File(s) => s.path.as_os_str().len(),
         }
+    }
+
+    fn validate_stamp(&self) -> Result<()> {
+        if let Some(stamp) = self.stamp() {
+            if Stamp::read(&stamp.path)? != *stamp {
+                return Err(super::itunes_err("thumbnail source changed while decoding"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -90,6 +105,17 @@ struct Claim {
     pixels: Option<Pixels>,
 }
 
+impl Claim {
+    fn join<'a>(&mut self, cache: &'a PixelCache) -> SharedOutputPermit<'a> {
+        self.users += 1;
+        SharedOutputPermit {
+            cache,
+            id: self.id.clone(),
+            leader: false,
+        }
+    }
+}
+
 /// Retain an admitted shared result until the final delivery finishes.
 pub(in crate::itunesdb) struct SharedOutputPermit<'a> {
     cache: &'a PixelCache,
@@ -126,6 +152,54 @@ impl Drop for SharedOutputPermit<'_> {
 pub(in crate::itunesdb) type LeasedPixels<'a> = (Pixels, Option<SharedOutputPermit<'a>>);
 
 impl State {
+    fn claim_index(
+        &self,
+        generation: &Arc<()>,
+        source: &Source<'_>,
+        target: Target,
+    ) -> Option<usize> {
+        self.claims.iter().position(|claim| {
+            Arc::ptr_eq(generation, &claim.generation)
+                && claim.target == target
+                && claim.source.as_ref() == source
+        })
+    }
+
+    fn begin_claim<'a>(
+        &mut self,
+        cache: &'a PixelCache,
+        generation: &Arc<()>,
+        source: Arc<Source<'static>>,
+        target: Target,
+        charge: usize,
+        pixels: Option<Pixels>,
+    ) -> SharedOutputPermit<'a> {
+        let id = Arc::new(());
+        let leader = pixels.is_none();
+        self.active += charge;
+        self.claims.push(Claim {
+            id: id.clone(),
+            generation: generation.clone(),
+            source,
+            target,
+            charge,
+            users: 1,
+            pixels,
+        });
+        SharedOutputPermit { cache, id, leader }
+    }
+
+    fn set_charge(&mut self, permit: &SharedOutputPermit<'_>, charge: usize) -> &mut Claim {
+        let claim = self
+            .claims
+            .iter_mut()
+            .find(|c| Arc::ptr_eq(&c.id, &permit.id))
+            .unwrap();
+        self.active = self.active - claim.charge + charge;
+        claim.charge = charge;
+        claim
+    }
+
     fn take(&mut self, source: &Source<'_>, target: Target) -> Option<Entry> {
         let pos = self
             .entries
@@ -172,7 +246,6 @@ impl State {
         if cost > cap || source.stamp().is_some_and(|s| s.modified.is_none()) {
             return;
         }
-        // An intermediate native flight can have retained the same key.
         self.take(source, target);
         self.evict_to(cap - cost);
         while self.entries.len() >= MAX_ENTRIES {
@@ -243,9 +316,28 @@ impl PixelCache {
         Ok((bytes, working))
     }
 
-    /// Cache hits transfer retained bytes into an active claim under the
-    /// same mutex. Matching active requests join the original charge, even
-    /// while the leader is decoding. Only a cold leader needs the peak.
+    fn wait_for_claim(
+        &self,
+        mut state: MutexGuard<'_, State>,
+        permit: &SharedOutputPermit<'_>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Pixels>> {
+        loop {
+            if cancelled() {
+                return Err(super::itunes_err("thumbnail batch cancelled"));
+            }
+            match state.claims.iter().find(|c| Arc::ptr_eq(&c.id, &permit.id)) {
+                Some(claim) => {
+                    if let Some(pixels) = &claim.pixels {
+                        return Ok(Some(pixels.clone()));
+                    }
+                }
+                None => return Ok(None), // failed leader: retry normal admission
+            }
+            state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
     fn load_leased<'a>(
         &'a self,
         generation: &Arc<()>,
@@ -257,57 +349,48 @@ impl PixelCache {
         cancelled: &dyn Fn() -> bool,
         decode: impl FnOnce(Option<usize>, Option<Pixels>) -> Result<Pixels>,
     ) -> Result<LeasedPixels<'a>> {
+        self.load_claim(
+            generation, source, target, size, local_cap, wait, cancelled, None, decode,
+        )
+    }
+
+    /// Admit the output and any new native work together. An existing native
+    /// claim pays for its own RGB while a resize holds a reference to it.
+    fn load_claim<'a>(
+        &'a self,
+        generation: &Arc<()>,
+        source: &Source<'_>,
+        target: Target,
+        size: OutputSize,
+        local_cap: Option<usize>,
+        wait: bool,
+        cancelled: &dyn Fn() -> bool,
+        input: Option<ResizeInput<'_>>,
+        decode: impl FnOnce(Option<usize>, Option<Pixels>) -> Result<Pixels>,
+    ) -> Result<LeasedPixels<'a>> {
         let Some(limit) = self.limit.map(NonZeroUsize::get) else {
             return Ok((decode(local_cap, None)?, None));
         };
         let output_cap = local_cap.unwrap_or(usize::MAX).min(limit);
+        let mut native_waiter = None;
         loop {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if cancelled() {
                 return Err(super::itunes_err("thumbnail batch cancelled"));
             }
-            if let Some(claim) = state.claims.iter_mut().find(|c| {
-                Arc::ptr_eq(generation, &c.generation)
-                    && c.target == target
-                    && c.source.as_ref() == source
-            }) {
-                claim.users += 1;
-                let permit = SharedOutputPermit {
-                    cache: self,
-                    id: claim.id.clone(),
-                    leader: false,
-                };
-                // Hold a claim reference before waiting, so even an uncached
-                // oversized result cannot disappear before followers see it.
-                loop {
-                    if cancelled() {
-                        drop(state);
-                        drop(permit);
-                        return Err(super::itunes_err("thumbnail batch cancelled"));
+            if let Some(index) = state.claim_index(generation, source, target) {
+                let permit = state.claims[index].join(self);
+                if let Some(pixels) = self.wait_for_claim(state, &permit, cancelled)? {
+                    if pixels.pixels.len() > output_cap {
+                        return Err(super::itunes_err("thumbnail exceeds batch RGB byte budget"));
                     }
-                    match state.claims.iter().find(|c| Arc::ptr_eq(&c.id, &permit.id)) {
-                        Some(c) if c.pixels.is_some() => {
-                            let pixels = c.pixels.as_ref().unwrap().clone();
-                            drop(state);
-                            if pixels.pixels.len() > output_cap {
-                                return Err(super::itunes_err(
-                                    "thumbnail exceeds batch RGB byte budget",
-                                ));
-                            }
-                            return Ok((pixels, Some(permit)));
-                        }
-                        None => break, // failed leader: retry normal admission
-                        _ => state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner()),
-                    }
+                    return Ok((pixels, Some(permit)));
                 }
-                drop(state);
-                drop(permit);
                 continue;
             }
 
-            // Do not pin a cache hit until local output admission succeeds.
-            // Transfer its cost rather than evicting and decoding it again.
-            if Arc::ptr_eq(generation, &state.generation) {
+            let current = Arc::ptr_eq(generation, &state.generation);
+            if current {
                 if let Some(hit) = state
                     .entries
                     .iter()
@@ -317,65 +400,59 @@ impl PixelCache {
                         return Err(super::itunes_err("thumbnail exceeds batch RGB byte budget"));
                     }
                     let hit = state.take(source, target).unwrap();
-                    let charge = hit.pixels.pixels.len();
                     let pixels = hit.pixels.clone();
-                    let id = Arc::new(());
-                    state.active += charge;
-                    state.claims.push(Claim {
-                        id: id.clone(),
-                        generation: generation.clone(),
-                        source: hit.source,
+                    let permit = state.begin_claim(
+                        self,
+                        generation,
+                        hit.source,
                         target,
-                        charge,
-                        users: 1,
-                        pixels: Some(hit.pixels),
-                    });
-                    return Ok((
-                        pixels,
-                        Some(SharedOutputPermit {
-                            cache: self,
-                            id,
-                            leader: false,
-                        }),
-                    ));
+                        pixels.pixels.len(),
+                        Some(hit.pixels),
+                    );
+                    return Ok((pixels, Some(permit)));
                 }
             }
 
-            // A resize can skip packed-record decoding if the native image
-            // is already available. Borrow it only under the admission lock;
-            // clone it after capacity is granted, before LRU eviction.
-            let native = if target.is_some() && matches!(source, Source::Stored(..)) {
-                state
-                    .claims
-                    .iter()
-                    .find(|c| {
-                        Arc::ptr_eq(generation, &c.generation)
-                            && c.target.is_none()
-                            && c.source.as_ref() == source
-                            && c.pixels.is_some()
-                    })
-                    .and_then(|c| c.pixels.as_ref())
-                    .or_else(|| {
-                        if !Arc::ptr_eq(generation, &state.generation) {
-                            return None;
+            let mut native_index = None;
+            let mut cached_native = false;
+            let (output, working) =
+                if let (Some(input), OutputSize::Native { output, .. }) = (&input, size) {
+                    // Both buffers must fit during resizing, even when the native
+                    // bytes are already charged to another caller.
+                    Self::allocation(
+                        OutputSize::Native {
+                            output,
+                            working: input.rgb,
+                        },
+                        local_cap,
+                        limit,
+                    )?;
+                    native_index = state.claim_index(generation, source, None);
+                    if let Some(index) = native_index {
+                        let claim = &mut state.claims[index];
+                        if claim.pixels.is_none() {
+                            let permit = claim.join(self);
+                            if self.wait_for_claim(state, &permit, cancelled)?.is_some() {
+                                native_waiter = Some(permit);
+                            }
+                            continue;
                         }
-                        state
-                            .entries
-                            .iter()
-                            .find(|e| e.target.is_none() && e.source.as_ref() == source)
-                            .map(|e| &e.pixels)
-                    })
-            } else {
-                None
-            };
-            let plan = match (size, native) {
-                (OutputSize::Native { output, .. }, Some(pixels)) => OutputSize::Native {
-                    output,
-                    working: pixels.pixels.len(),
-                },
-                _ => size,
-            };
-            let (output, working) = Self::allocation(plan, local_cap, limit)?;
+                        (output, 0)
+                    } else {
+                        cached_native = current
+                            && state
+                                .entries
+                                .iter()
+                                .any(|e| e.target.is_none() && e.source.as_ref() == source);
+                        if cached_native {
+                            (output, input.rgb)
+                        } else {
+                            Self::allocation(size, local_cap, limit)?
+                        }
+                    }
+                } else {
+                    Self::allocation(size, local_cap, limit)?
+                };
             let charge = output + working;
             if state.active > limit - charge {
                 if !wait {
@@ -383,48 +460,70 @@ impl PixelCache {
                         "database thumbnail RGB byte budget is occupied; use streaming retrieval",
                     ));
                 }
-                state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
-                drop(state);
+                // Do not hold a native input while waiting for capacity. Two
+                // resizes could otherwise pin each other's available bytes.
+                if let Some(permit) = native_waiter.take() {
+                    drop(state);
+                    drop(permit);
+                    continue;
+                }
+                drop(self.changed.wait(state).unwrap_or_else(|e| e.into_inner()));
                 continue;
             }
-            let native = native.cloned();
-            let cache_cap = limit - state.active - charge;
-            state.evict_to(cache_cap);
-            let id = Arc::new(());
-            state.active += charge;
-            state.claims.push(Claim {
-                id: id.clone(),
-                generation: generation.clone(),
-                source: source.key(),
-                target,
-                charge,
-                users: 1,
-                pixels: None,
-            });
-            let permit = SharedOutputPermit {
-                cache: self,
-                id,
-                leader: true,
+
+            let key = source.key();
+            let mut output_charge = charge;
+            let mut native = if let Some(index) = native_index {
+                let claim = &mut state.claims[index];
+                let permit = native_waiter.take().unwrap_or_else(|| claim.join(self));
+                Some((claim.pixels.clone(), permit))
+            } else if cached_native {
+                let hit = state.take(source, None).unwrap();
+                let pixels = hit.pixels.clone();
+                let bytes = pixels.pixels.len();
+                output_charge -= bytes;
+                let permit =
+                    state.begin_claim(self, generation, hit.source, None, bytes, Some(hit.pixels));
+                Some((Some(pixels), permit))
+            } else if let Some(input) = &input {
+                // During decoding the packed bytes and RGB overlap. Only the
+                // portion of the output beyond the packed charge is reserved
+                // separately until decoding finishes.
+                let bytes = input.rgb + input.packed;
+                output_charge -= bytes;
+                let permit = state.begin_claim(self, generation, key.clone(), None, bytes, None);
+                Some((None, permit))
+            } else {
+                None
             };
+            let cache_cap = limit - state.active - output_charge;
+            state.evict_to(cache_cap);
+            let permit = state.begin_claim(self, generation, key, target, output_charge, None);
             drop(state);
-            let pixels = decode(Some(output), native)?;
+
+            if let Some((slot, native_permit)) = &mut native {
+                if slot.is_none() {
+                    let pixels = (input.as_ref().unwrap().decode)()?;
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.set_charge(native_permit, pixels.pixels.len()).pixels =
+                        Some(pixels.clone());
+                    state.set_charge(&permit, output);
+                    *slot = Some(pixels);
+                    self.changed.notify_all();
+                }
+            }
+            let native_pixels = native.as_mut().and_then(|(pixels, _)| pixels.take());
+            let pixels = decode(Some(output), native_pixels)?;
+            drop(native);
             let actual = pixels.pixels.len();
             if actual > output {
                 return Err(super::itunes_err("thumbnail exceeds batch RGB byte budget"));
             }
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            // The leader keeps its own claim live even across cache clearing.
             if Arc::ptr_eq(generation, &state.generation) {
                 state.take(source, target);
             }
-            let claim = state
-                .claims
-                .iter_mut()
-                .find(|c| Arc::ptr_eq(&c.id, &permit.id))
-                .unwrap();
-            claim.pixels = Some(pixels.clone());
-            claim.charge = actual;
-            state.active -= charge - actual;
+            state.set_charge(&permit, actual).pixels = Some(pixels.clone());
             self.changed.notify_all();
             drop(state);
             return Ok((pixels, Some(permit)));
@@ -477,20 +576,6 @@ impl PixelCache {
         let flight = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let current = Arc::ptr_eq(generation, &state.generation);
-            // A scaled request has already reserved its own intermediate
-            // peak, so it can safely borrow an active native result.
-            if let Some(hit) = state
-                .claims
-                .iter()
-                .find(|c| {
-                    Arc::ptr_eq(generation, &c.generation)
-                        && c.target == target
-                        && c.source.as_ref() == source
-                })
-                .and_then(|c| c.pixels.as_ref())
-            {
-                return Ok(hit.clone());
-            }
             if current {
                 if let Some(hit) = state.get(source, target) {
                     return Ok(hit);
@@ -524,11 +609,7 @@ impl PixelCache {
             return Ok(Arc::clone(hit));
         }
         let (pixels, retain) = decode()?;
-        if let Some(stamp) = source.stamp() {
-            if Stamp::read(&stamp.path)? != *stamp {
-                return Err(super::itunes_err("thumbnail source changed while decoding"));
-            }
-        }
+        source.validate_stamp()?;
         if retain {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if Arc::ptr_eq(generation, &state.generation) {
@@ -592,37 +673,54 @@ impl ArtworkCache {
         let generation = cache.generation();
         let path = preview_path(root, request.item)?;
         let source = Source::Stored(Stamp::read(&path)?, request.record.clone());
-        let (output, working) = request.memory_plan()?;
-        let native_dims = request.record.decoded_rgb_dimensions()?;
-        let target = request.target.filter(|&target| target != native_dims);
-        let budgeted = cache.limit().is_some();
-        let native = || {
-            cache.load_in(&generation, &source, None, || {
-                let pixels = request
-                    .record
-                    .read_ithmb(&mut std::fs::File::open(&path)?)?;
-                Ok((Arc::new(pixels), !budgeted || target.is_some()))
-            })
+        let plan = request.memory_plan()?;
+        let target = request.target.filter(|&target| target != plan.native_dims);
+        let read = || -> Result<Pixels> {
+            let pixels = request
+                .record
+                .read_ithmb(&mut std::fs::File::open(&path)?)?;
+            Ok(Arc::new(pixels))
         };
-        cache.load_leased(
+        let checked_read = || {
+            let pixels = read()?;
+            source.validate_stamp()?;
+            Ok(pixels)
+        };
+        let size = OutputSize::Native {
+            output: plan.output,
+            working: plan.working,
+        };
+        if cache.limit().is_none() {
+            let native = || cache.load_in(&generation, &source, None, || Ok((read()?, true)));
+            let pixels = match target {
+                Some((w, h)) => cache.load_in(&generation, &source, target, || {
+                    Ok((Arc::new(resize(native()?.as_ref(), w, h)?), true))
+                })?,
+                None => native()?,
+            };
+            return Ok((pixels, None));
+        }
+        let input = target.map(|_| ResizeInput {
+            rgb: plan.native,
+            packed: plan.packed,
+            decode: &checked_read,
+        });
+        cache.load_claim(
             &generation,
             &source,
             target,
-            OutputSize::Native { output, working },
+            size,
             local_cap,
             wait,
             cancelled,
-            |_, pinned| {
+            input,
+            |_, native| {
                 let Some((w, h)) = target else {
-                    return native();
+                    return checked_read();
                 };
-                cache.load_in(&generation, &source, target, || {
-                    let decoded = match pinned {
-                        Some(pixels) => pixels,
-                        None => native()?,
-                    };
-                    Ok((Arc::new(resize(&decoded, w, h)?), !budgeted))
-                })
+                let pixels = resize(native.as_ref().unwrap(), w, h)?;
+                source.validate_stamp()?;
+                Ok(Arc::new(pixels))
             },
         )
     }
@@ -679,6 +777,105 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn database_thumbnail_budget_shares_native_lease_across_sizes() {
+        // The cold decode peak and the combined resize peak both fit exactly.
+        // Charging the second resize for its native input would exceed the limit.
+        let cache = PixelCache::with_limit(NonZeroUsize::new(21));
+        let generation = cache.generation();
+        let source = Source::Memory(Cow::Borrowed(&[7]));
+        let original = pixel(7);
+        let load = |width, height, read: &dyn Fn() -> Result<Pixels>, hold: &dyn Fn()| {
+            let output = width * height * 3;
+            cache.load_claim(
+                &generation,
+                &source,
+                Some((width, height)),
+                OutputSize::Native {
+                    output,
+                    working: 21 - output,
+                },
+                Some(output),
+                false,
+                &|| false,
+                Some(ResizeInput {
+                    rgb: 3,
+                    packed: 18,
+                    decode: read,
+                }),
+                |_, native| {
+                    let native = native.unwrap();
+                    assert!(Arc::ptr_eq(&native, &original));
+                    hold();
+                    Ok(Arc::new(resize(&native, width, height)?))
+                },
+            )
+        };
+        let (decoding, decode_started) = mpsc::channel();
+        let (decode, decode_allowed) = mpsc::channel();
+        let (resizing, resize_started) = mpsc::channel();
+        let (finish_first, first_allowed) = mpsc::channel();
+        let (finish_second, second_allowed) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let load = &load;
+            let original = &original;
+            let resizing_first = resizing.clone();
+            let first = scope.spawn(move || {
+                load(
+                    2,
+                    2,
+                    &|| {
+                        decoding.send(()).unwrap();
+                        decode_allowed.recv_timeout(TIMEOUT).unwrap();
+                        Ok(original.clone())
+                    },
+                    &|| {
+                        resizing_first.send(1).unwrap();
+                        first_allowed.recv_timeout(TIMEOUT).unwrap();
+                    },
+                )
+            });
+            decode_started.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(cache.usage().active_rgb_bytes, 21);
+            let second = scope.spawn(move || {
+                load(2, 1, &|| panic!("duplicate packed record read"), &|| {
+                    resizing.send(2).unwrap();
+                    second_allowed.recv_timeout(TIMEOUT).unwrap();
+                })
+            });
+            let deadline = Instant::now() + TIMEOUT;
+            while cache.state.lock().unwrap().claims[0].users != 2 {
+                assert!(
+                    Instant::now() < deadline,
+                    "second resize did not join the native decode"
+                );
+                std::thread::yield_now();
+            }
+            decode.send(()).unwrap();
+            let mut started = [
+                resize_started.recv_timeout(TIMEOUT).unwrap(),
+                resize_started.recv_timeout(TIMEOUT).unwrap(),
+            ];
+            started.sort_unstable();
+            assert_eq!(started, [1, 2]);
+            assert_eq!(cache.usage().active_rgb_bytes, 3 + 12 + 6);
+
+            cache.clear();
+            finish_first.send(()).unwrap();
+            let (first_pixels, first_lease) = first.join().unwrap().unwrap();
+            assert_eq!(first_pixels.pixels, [7; 12]);
+            drop(first_lease);
+            assert_eq!(cache.usage().active_rgb_bytes, 3 + 6);
+            finish_second.send(()).unwrap();
+            let (second_pixels, second_lease) = second.join().unwrap().unwrap();
+            assert_eq!(second_pixels.pixels, [7; 6]);
+            assert_eq!(cache.usage().active_rgb_bytes, 6);
+            drop(second_lease);
+        });
+        assert_eq!(cache.usage().active_rgb_bytes, 0);
+        assert_eq!(cache.usage().cached_bytes, 0);
+    }
 
     const TIMEOUT: Duration = Duration::from_secs(10);
 

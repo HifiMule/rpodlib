@@ -76,12 +76,20 @@ pub(crate) struct PreviewRequest<'a> {
     pub target: Option<(usize, usize)>,
 }
 
+pub(crate) struct PreviewMemory {
+    pub native_dims: (usize, usize),
+    pub native: usize,
+    pub packed: usize,
+    pub output: usize,
+    pub working: usize,
+}
+
 impl PreviewRequest<'_> {
     /// Logical output bytes and additional peak native working bytes.
     /// Decoding overlaps the packed record and cropped RGB; resizing overlaps
     /// the cropped RGB and the output, but the packed record has been dropped.
     /// Calculate the larger phase, not the sum of non-overlapping buffers.
-    pub(crate) fn memory_plan(&self) -> Result<(usize, usize)> {
+    pub(crate) fn memory_plan(&self) -> Result<PreviewMemory> {
         let native_dims = self.record.decoded_rgb_dimensions()?;
         let rgb_bytes = |(w, h): (usize, usize)| {
             w.checked_mul(h)
@@ -104,7 +112,13 @@ impl PreviewRequest<'_> {
                     .ok_or_else(|| image_err("thumbnail working byte count overflow"))?,
             )
         };
-        Ok((output, peak - output))
+        Ok(PreviewMemory {
+            native_dims,
+            native,
+            packed,
+            output,
+            working: peak - output,
+        })
     }
 }
 
@@ -279,11 +293,12 @@ mod tests {
         });
         let (native, packed) = (56 * 56 * 3, 56 * 56 * 2);
         let plan = |w, h| {
-            thumb
+            let plan = thumb
                 .preview_request(&caps, w, h)
                 .unwrap()
                 .memory_plan()
-                .unwrap()
+                .unwrap();
+            (plan.output, plan.working)
         };
         assert_eq!(plan(0, 0), (native, packed));
         assert_eq!(plan(56, 56), (native, packed));

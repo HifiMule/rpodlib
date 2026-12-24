@@ -1583,12 +1583,14 @@ The final delivery releases the claim, restoring the result to the LRU
 if current and within the remaining cache capacity. The native-size
 target and an identical-size resize share a normalized key.
 
-A new stored resize that can use a ready native claim or retained native
-entry reserves only N + O, pins the native pixels during admission, and
-skips the packed-record read even if the LRU entry is evicted during
-admission. Distinct resize claims still conservatively reserve their
-native working inputs separately. Pending native subflights can share
-decoding, but use the cold working plan until native pixels are ready.
+Stored previews of different sizes share a native RGB lease when they
+select the same record. A cold resize reserves max(P + N, N + O)
+atomically. Once the packed buffer is released, it publishes the native
+pixels and other sizes can join with just their own output charge.
+A retained native entry transfers into an active lease under the same
+lock as output admission. A native-size delivery can share that lease
+with resizes. Each resize releases its native reference before delivery,
+and the final reference returns the native pixels to the LRU if eligible.
 
 Local streaming allowances remain per request (including conservative
 encoded-image bounds); global reuse cannot bypass a request's output
@@ -1612,6 +1614,29 @@ peak) delivered all eight requests with pointer-identical RGB snapshots.
 Median completion times across three runs were 12.7 ms cold and 1.1 ms
 warm. Callback-sampled accounting was 1,769,472 bytes in both cases;
 these synthetic timings and samples do not measure process RSS.
+
+### Concurrent mixed-size previews
+
+A release benchmark on Windows (Intel Core i9-9900K) compared the
+previous cache-aware admission slice (`70b727e`) with shared native RGB
+leases. Two concurrent streams with four workers each requested eight
+square sizes from 384×384 to 608×608 in 32-pixel steps, all from one
+320×320 `.ithmb` record. The database artwork cache was cleared before
+each trial. All eight previews were delivered in each of 48 measured
+trials per build and budget.
+
+| Database budget | Peak accounted memory, previous | Peak accounted memory, shared | Throughput, previous | Throughput, shared |
+| --- | ---: | ---: | ---: | ---: |
+| 4 MiB | 3.999 MiB | 3.993 MiB | 322.1 previews/s | 399.1 previews/s |
+| 16 MiB | 8.391 MiB | 6.048 MiB | 463.6 previews/s | 524.6 previews/s |
+
+Peak accounted memory is the highest combined active reservation and
+retained-cache charge recorded under the accounting lock. Throughput is
+eight previews divided by the median wall-clock time for both streams.
+At 4 MiB, median time fell from 24.83 ms to 20.04 ms, a 23.9% throughput
+gain. At 16 MiB, peak accounted memory fell by 27.9% and throughput
+increased by 13.1%. The active charge alone peaked at 8.098 MiB in the
+previous slice and 6.047 MiB with shared leases at that budget.
 
 ## Automatic on-device previews
 

@@ -2112,8 +2112,11 @@ impl ItunesDb {
                 };
                 let request = source.preview_request(&caps, width, height)?;
                 let local_cap = if let Some(reserve) = reserve {
-                    let (output, working) = request.memory_plan()?;
-                    Some(reserve(OutputSize::Native { output, working })?)
+                    let plan = request.memory_plan()?;
+                    Some(reserve(OutputSize::Native {
+                        output: plan.output,
+                        working: plan.working,
+                    })?)
                 } else {
                     None
                 };
@@ -7490,6 +7493,25 @@ mod tests {
         db.set_thumbnail_memory_budget(NonZeroUsize::new(512));
         let resized = db.track_thumbnail_shared(1, 4, 4).unwrap().unwrap();
         assert_eq!(resized.pixels, [248, 0, 0].repeat(16));
+        assert_eq!(db.thumbnail_memory_usage().active_rgb_bytes, 0);
+
+        // A resize at an exact-fit budget can share a native delivery's charge.
+        db.clear_artwork_cache();
+        db.set_thumbnail_memory_budget(NonZeroUsize::new(peak));
+        db.track_thumbnail_shared(1, 0, 0).unwrap().unwrap();
+        let output = 16 * 16 * 3;
+        db.set_thumbnail_memory_budget(NonZeroUsize::new(3 + output));
+        let (_, native_lease) = db
+            .track_thumbnail_shared_budgeted(1, 0, 0, None, false, &|| false)
+            .unwrap()
+            .unwrap();
+        let (resized, resize_lease) = db
+            .track_thumbnail_shared_budgeted(1, 16, 16, None, false, &|| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resized.pixels, [248, 0, 0].repeat(16 * 16));
+        assert_eq!(db.thumbnail_memory_usage().active_rgb_bytes, 3 + output);
+        drop((native_lease, resize_lease));
         assert_eq!(db.thumbnail_memory_usage().active_rgb_bytes, 0);
         db.set_thumbnail_memory_budget(NonZeroUsize::new(peak));
         let clone = db.clone();
