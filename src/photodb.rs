@@ -7,7 +7,10 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
-use crate::artwork::{Artwork, BigEndianStringTag, PhotoDbStringTag, PhotoDbStringTail};
+use crate::artwork::{
+    photo_provisional_timestamp, Artwork, BigEndianStringTag, PendingPhotoTimestamp,
+    PhotoDbStringTag, PhotoDbStringTail,
+};
 
 /// Placement of the slideshow song ID and previous-album ID in `mhba`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -500,7 +503,7 @@ impl PhotoDb {
         Ok(entries)
     }
 
-    /// Add a pending file or memory photo to the database and master album.
+    /// Add a pending file, memory or pixbuf photo to the database and master album.
     /// Image decoding is deferred until the mountpoint write. Returns its index.
     /// The provisional timestamp uses the current device or host timezone and
     /// may be outside the 32-bit on-device range. The destination value is
@@ -514,7 +517,7 @@ impl PhotoDb {
         thumbnail: crate::artwork::Thumb,
         position: i32,
     ) -> crate::Result<usize> {
-        use std::time::{SystemTime, UNIX_EPOCH};
+        use std::time::SystemTime;
         let (size, created) = match &thumbnail {
             crate::artwork::Thumb::File { filename, .. } => {
                 let metadata = std::fs::metadata(filename)?;
@@ -529,9 +532,12 @@ impl PhotoDb {
             crate::artwork::Thumb::Memory { data, .. } if !data.is_empty() => {
                 (data.len() as u64, SystemTime::now())
             }
+            crate::artwork::Thumb::Pixbuf { pixels, .. } => {
+                (pixels.source_size as u64, SystemTime::now())
+            }
             _ => {
                 return Err(photo_err(
-                    "pending photo requires a nonempty file or memory image",
+                    "pending photo requires a nonempty image",
                 ))
             }
         };
@@ -540,33 +546,18 @@ impl PhotoDb {
         }
         let artwork_size =
             u32::try_from(size).map_err(|_| photo_err("photo source is too large"))?;
-        let seconds = match created.duration_since(UNIX_EPOCH) {
-            Ok(duration) => i64::try_from(duration.as_secs()).ok(),
-            Err(error) => {
-                let duration = error.duration();
-                duration
-                    .as_secs()
-                    .checked_add(u64::from(duration.subsec_nanos() != 0))
-                    .and_then(|value| i64::try_from(value).ok())
-                    .and_then(i64::checked_neg)
-            }
-        };
         let shift = match self.mountpoint.as_deref() {
             Some(mountpoint) => photo_timezone_shift(mountpoint)?
                 .or_else(crate::tzinfo::host_timezone)
                 .unwrap_or(0),
             None => 0,
         };
-        let seconds = seconds.ok_or_else(|| photo_err("photo timestamp is out of range"))?;
-        let creation_date = photo_provisional_timestamp(seconds, shift)?;
+        let timestamp = PendingPhotoTimestamp::from_system_time(created, shift)?;
         let photo = Arc::new(Artwork {
             thumbnail: Some(thumbnail),
             artwork_size,
-            creation_date,
-            pending_photo_timestamp: Some(crate::artwork::PendingPhotoTimestamp {
-                unix_seconds: seconds,
-                initial_creation_date: creation_date,
-            }),
+            creation_date: timestamp.initial_creation_date,
+            pending_photo_timestamp: Some(timestamp),
             ..Default::default()
         });
         if self.photo_albums.is_empty() {
@@ -615,7 +606,7 @@ impl PhotoDb {
     }
 
     /// Write a PhotoDB and its pending thumbnails to its mountpoint.
-    /// Photo and album IDs are assigned as in libgpod. Pending file/memory
+    /// Photo and album IDs are assigned as in libgpod. Pending file/memory/pixbuf
     /// images require configured GdkPixbuf and device photo formats.
     /// Creation and digitized dates must fit the unsigned 32-bit device fields;
     /// unchanged pending creation dates are first rebased to the destination.
@@ -837,10 +828,10 @@ impl PhotoDb {
         }
         let mut snapshot = self.clone();
         let has_pending = self.photos.iter().any(|photo| {
-            matches!(
-                photo.thumbnail,
-                Some(crate::artwork::Thumb::File { .. } | crate::artwork::Thumb::Memory { .. })
-            )
+            photo
+                .thumbnail
+                .as_ref()
+                .is_some_and(crate::Thumb::is_pending)
         });
         let needs_thumbs = has_pending
             || self.photos.iter().any(|photo| {
@@ -904,9 +895,7 @@ impl PhotoDb {
         for (index, photo) in self.photos.iter().enumerate() {
             let items: &[crate::artwork::IpodThumbItem] = match &photo.thumbnail {
                 Some(crate::artwork::Thumb::Ipod { items, .. }) => items,
-                Some(crate::artwork::Thumb::File { .. } | crate::artwork::Thumb::Memory { .. }) => {
-                    &[]
-                }
+                Some(thumb) if thumb.is_pending() => &[],
                 _ => return Err(photo_err("photo requires an on-device thumbnail")),
             };
             for item in items {
@@ -1379,16 +1368,6 @@ impl PhotoNameConflicts {
 
 fn photo_err(message: impl Into<String>) -> crate::Error {
     crate::Error::parse(crate::ErrorKind::ArtworkDb, message)
-}
-
-fn photo_provisional_timestamp(seconds: i64, shift: i32) -> crate::Result<i64> {
-    if seconds == 0 {
-        return Ok(0);
-    }
-    seconds
-        .checked_add(2_082_844_800)
-        .and_then(|value| value.checked_add(i64::from(shift)))
-        .ok_or_else(|| photo_err("photo timestamp is out of range"))
 }
 
 fn photo_creation_timestamp(seconds: i64, shift: i32) -> crate::Result<i64> {
@@ -2231,10 +2210,7 @@ fn prepare_photo_thumbnails(
         };
         let mut builder = make_builder(&mut index)?;
         for (photo_index, photo) in photos.iter().enumerate() {
-            let Some(
-                thumb @ (crate::artwork::Thumb::File { .. } | crate::artwork::Thumb::Memory { .. }),
-            ) = photo.thumbnail.as_ref()
-            else {
+            let Some(thumb) = photo.thumbnail.as_ref().filter(|thumb| thumb.is_pending()) else {
                 continue;
             };
             if builder.as_bytes().len() as u64 >= thumbnail_limit {
@@ -2260,8 +2236,8 @@ fn prepare_photo_thumbnails(
     let generated = photos
         .iter()
         .zip(items)
-        .map(|(photo, items)| match photo.thumbnail {
-            Some(crate::artwork::Thumb::File { .. } | crate::artwork::Thumb::Memory { .. }) => {
+        .map(|(photo, items)| match photo.thumbnail.as_ref() {
+            Some(thumb) if thumb.is_pending() => {
                 Some(crate::artwork::Thumb::Ipod { items, rotation: 0 })
             }
             _ => None,
@@ -7944,9 +7920,9 @@ mod tests {
 
     #[test]
     fn pending_timestamp_survives_clone_and_preserves_explicit_edit() {
-        for edit in [false, true] {
+        for (edit, pixbuf) in [(false, false), (true, false), (false, true), (true, true)] {
             let root = std::env::temp_dir().join(format!(
-                "rpod-photo-time-edit-{}-{edit}",
+                "rpod-photo-time-edit-{}-{edit}-{pixbuf}",
                 std::process::id()
             ));
             let device = root.join("iPod_Control/Device");
@@ -7957,6 +7933,19 @@ mod tests {
             let mut db = PhotoDb::create(None::<&str>);
             db.add_pending_photo(crate::artwork::Thumb::new_from_data([1u8]), -1)
                 .unwrap();
+            if pixbuf {
+                Arc::make_mut(&mut db.photos[0])
+                    .set_thumbnail_from_pixels(
+                        crate::image::OwnedThumbnailPixels {
+                            pixels: vec![1, 2, 3],
+                            width: 1,
+                            height: 1,
+                            layout: crate::image::PixelLayout::Rgb,
+                        },
+                        0,
+                    )
+                    .unwrap();
+            }
             let provisional = db.photos[0].creation_date;
             {
                 let photo = Arc::make_mut(&mut db.photos[0]);

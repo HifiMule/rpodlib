@@ -2181,14 +2181,14 @@ uint32_t rpodlib_artwork_rating(const RpodlibArtwork *artwork);
 int rpodlib_artwork_has_thumbnail(const RpodlibArtwork *artwork);
 
 /* -------------------------------------------------------------------------
- * Thumb lifecycle  (mirrors itdb_thumb.c non-pixbuf API)
+ * Thumb lifecycle  (mirrors itdb_thumb.c)
  * ------------------------------------------------------------------------- */
 
 /**
  * Opaque handle for an owned Thumb value.
  *
  * Created by rpodlib_thumb_new_from_file, rpodlib_thumb_new_from_data,
- * rpodlib_thumb_ipod_new, or rpodlib_thumb_duplicate.
+ * rpodlib_thumb_new_from_pixbuf, rpodlib_thumb_ipod_new, or rpodlib_thumb_duplicate.
  * Freed by rpodlib_thumb_free.
  */
 typedef struct RpodlibThumb RpodlibThumb;
@@ -2208,6 +2208,12 @@ RpodlibThumb *rpodlib_thumb_new_from_file(const char *filename);
  * Mirrors itdb_thumb_new_from_data().
  */
 RpodlibThumb *rpodlib_thumb_new_from_data(const uint8_t *data, size_t len);
+
+/* Copy a live 8-bit RGB or RGBA GdkPixbuf with stable pixels. The caller keeps
+ * ownership of the input. Requires matching GdkPixbuf/GObject libraries set
+ * via RPODLIB_GDK_PIXBUF_PATH and RPODLIB_GOBJECT_PATH.
+ * Returns an owned thumbnail or NULL. Free with rpodlib_thumb_free. */
+RpodlibThumb *rpodlib_thumb_new_from_pixbuf(const void *pixbuf);
 
 /**
  * Create an empty on-iPod thumbnail container.
@@ -2272,6 +2278,73 @@ typedef struct RpodlibRgb {
     size_t height;
 } RpodlibRgb;
 
+typedef struct RpodlibEncodedPreview {
+    uint8_t *pixels;
+    size_t width;
+    size_t height;
+    size_t channels; /* 3 for RGB, 4 for RGBA. */
+} RpodlibEncodedPreview;
+
+typedef struct RpodlibPixbufList RpodlibPixbufList;
+
+/* Read a sized preview from any thumbnail. File inputs fit within the bounds;
+ * memory and pixbuf inputs use the requested dimensions, and stored iPod
+ * inputs select and resize a stored variant. The existing per-source 0/-1
+ * size semantics and pixel limits apply. Preserves RGB/RGBA and alpha.
+ *
+ * mountpoint, generation and sysinfo are used only for stored iPod inputs.
+ * sysinfo may be NULL to use generation defaults. File/memory decoding and
+ * pixbuf scaling use the configured GdkPixbuf/GObject libraries.
+ * Returns 1 with an owned buffer, or 0 without changing out.
+ * Free with rpodlib_encoded_preview_free. */
+int32_t rpodlib_thumb_to_pixbuf_at_size(const RpodlibThumb *thumb, const char *mountpoint,
+                                        int32_t generation, const RpodlibSysInfo *sysinfo,
+                                        int32_t width, int32_t height, RpodlibEncodedPreview *out);
+/* Retrieve a full-color artwork preview with the same device arguments and
+ * sizing rules. Returns 1 with owned pixels, 0 for absent artwork, or -1 on
+ * error. Only success writes out. Free with rpodlib_encoded_preview_free. */
+int32_t rpodlib_artwork_get_pixbuf(const RpodlibArtwork *artwork, const char *mountpoint,
+                                   int32_t generation, const RpodlibSysInfo *sysinfo,
+                                   int32_t width, int32_t height, RpodlibEncodedPreview *out);
+/* Read all readable stored iPod variants in database order, or one full-size
+ * image for file, memory and pixbuf inputs. The result can be an empty list
+ * for stored variants. NULL indicates failure. Device arguments have the
+ * same meaning as above. Free the list with rpodlib_pixbuf_list_free. */
+RpodlibPixbufList *rpodlib_thumb_to_pixbufs(const RpodlibThumb *thumb, const char *mountpoint,
+                                            int32_t generation, const RpodlibSysInfo *sysinfo);
+size_t rpodlib_pixbuf_list_count(const RpodlibPixbufList *list);
+/* Return an owned copy of one list entry, independent of the list lifetime.
+ * Returns 1 on success, or 0 without changing out. Free with
+ * rpodlib_encoded_preview_free before reusing out. */
+int32_t rpodlib_pixbuf_list_at(const RpodlibPixbufList *list, size_t index,
+                               RpodlibEncodedPreview *out);
+void rpodlib_pixbuf_list_free(RpodlibPixbufList *list);
+
+/* Read a file, memory, or pixbuf-backed thumbnail at full size with its original
+ * orientation and alpha. File and memory reads use the configured GdkPixbuf
+ * and GObject libraries. Returns 1 with an owned buffer of
+ * width * height * channels bytes, or 0 without changing out.
+ * Free before reusing out. */
+int32_t rpodlib_thumb_encoded_preview(const RpodlibThumb *thumb, RpodlibEncodedPreview *out);
+/* Decode a file or memory thumbnail at a requested size. Files fit the bounds
+ * preserving their aspect ratio. Memory thumbnails request the two dimensions
+ * directly from the image loader. Zero or -1 on either axis decodes at full
+ * size. Positive requests are limited to 16,777,216 pixels. Preserves alpha
+ * and ignores stored rotation. Uses the configured GdkPixbuf/GObject libraries.
+ * Returns 1 with an owned buffer, or 0 without changing out.
+ * Free with rpodlib_encoded_preview_free. */
+int32_t rpodlib_thumb_encoded_preview_at_size(const RpodlibThumb *thumb, int32_t width,
+                                             int32_t height, RpodlibEncodedPreview *out);
+/* Scale a pixbuf-backed thumbnail bilinearly to the exact positive width and
+ * height, with a limit of 16,777,216 pixels. An axis of 0 or -1 returns the
+ * original size. Preserves alpha and ignores stored rotation. Scaling uses the
+ * configured GdkPixbuf and GObject libraries. Returns 1 with an owned buffer,
+ * or 0 without changing out. Free with rpodlib_encoded_preview_free. */
+int32_t rpodlib_thumb_pixbuf_preview_at_size(const RpodlibThumb *thumb, int32_t width,
+                                            int32_t height, RpodlibEncodedPreview *out);
+/* Release an unmodified successful result and clear its fields. NULL is OK. */
+void rpodlib_encoded_preview_free(RpodlibEncodedPreview *preview);
+
 /* Decode one item from the entire .ithmb file, including its initial offset.
  * sysinfo may be NULL for generation defaults. Returns 1 with an owned,
  * tightly packed RGB buffer (width * height * 3 bytes), in stored orientation.
@@ -2287,6 +2360,14 @@ int32_t rpodlib_thumb_ipod_decode_ithmb(const RpodlibThumb *thumb, size_t index,
 int32_t rpodlib_thumb_ipod_preview(const RpodlibThumb *thumb, const char *mountpoint,
                                    int32_t generation, const RpodlibSysInfo *sysinfo,
                                    int32_t width, int32_t height, RpodlibRgb *out);
+/* Read an item at its native cropped size. Iterate indices from zero to
+ * rpodlib_thumb_ipod_items_count(thumb) - 1 and skip failures to get libgpod's
+ * stored preview order. sysinfo may be NULL. Returns 1 with owned RGB, or 0
+ * without changing out.
+ * Free with rpodlib_rgb_free before reusing out. */
+int32_t rpodlib_thumb_ipod_preview_at(const RpodlibThumb *thumb, size_t index,
+                                      const char *mountpoint, int32_t generation,
+                                      const RpodlibSysInfo *sysinfo, RpodlibRgb *out);
 /* Release an unmodified successful result and clear its fields. NULL is OK. */
 void rpodlib_rgb_free(RpodlibRgb *rgb);
 
@@ -2338,6 +2419,14 @@ int rpodlib_artwork_set_thumb_from_file(RpodlibArtwork *artwork,
 int rpodlib_artwork_set_thumb_from_data(RpodlibArtwork *artwork,
                                          const uint8_t *data, size_t len);
 
+/* Snapshot a live GdkPixbuf from the configured matching libraries, replacing
+ * the artwork thumbnail and recording its source row-stride byte size and
+ * provisional UTC Mac-epoch creation date. Rotation is 0, 90, 180 or 270
+ * degrees counterclockwise and applies at device write. The caller retains
+ * the input pixbuf. Returns 1 on success, 0 on failure without changing artwork. */
+int32_t rpodlib_artwork_set_thumb_from_pixbuf(RpodlibArtwork *artwork, const void *pixbuf,
+                                              uint32_t rotation);
+
 /**
  * Transfer ownership of a thumb handle into an artwork record as its thumbnail.
  * The thumb handle is consumed after this call and must not be freed separately.
@@ -2385,13 +2474,21 @@ RpodlibThumb *rpodlib_itunesdb_track_duplicate_thumb(const RpodlibItunesDb *db,
                                                      uint32_t track_id);
 
 /* Select and resize the current cover. Either 0 or -1 disables resizing.
- * Pending file and memory sources require configured GdkPixbuf/GObject.
+ * Pending file/memory sources and pixbuf scaling require configured
+ * GdkPixbuf/GObject libraries.
  * Returns 1 with an independent RGB copy, 0 for no track or artwork, -1 on
  * invalid input or error. Only success writes out. Release a successful
  * result with rpodlib_rgb_free before reusing out. */
 int32_t rpodlib_itunesdb_track_get_thumbnail(const RpodlibItunesDb *db,
                                             uint32_t track_id, int32_t width,
                                             int32_t height, RpodlibRgb *out);
+/* Retrieve a full-color track preview, preserving source alpha. Pending
+ * inputs use direct unified previews; stored inputs use cached retrieval.
+ * Returns 1 with owned pixels, 0 for absent artwork or track, -1 on error.
+ * Only success writes out. Free with rpodlib_encoded_preview_free. */
+int32_t rpodlib_itunesdb_track_get_thumbnail_pixbuf(const RpodlibItunesDb *db,
+                                                    uint32_t track_id, int32_t width,
+                                                    int32_t height, RpodlibEncodedPreview *out);
 
 typedef struct RpodlibThumbnailRequest {
     uint32_t track_id;
@@ -2484,6 +2581,11 @@ int rpodlib_itunesdb_track_set_thumbnails_from_data(RpodlibItunesDb *db,
                                                      uint32_t track_id,
                                                      const uint8_t *data,
                                                      size_t len);
+/* Associate a snapshot of a borrowed, live 8-bit RGB/RGBA GdkPixbuf.
+ * The matching libraries must be configured and pixels stable during the
+ * call. Returns 1 on success, 0 on error. Supports previews and device writes. */
+int32_t rpodlib_itunesdb_track_set_thumbnails_from_pixbuf(RpodlibItunesDb *db,
+                                                         uint32_t track_id, const void *pixbuf);
 
 /* -------------------------------------------------------------------------
  * PhotoDB model and binary parse/serialize
@@ -2691,6 +2793,11 @@ size_t rpodlib_photodb_add_photo_from_file(RpodlibPhotoDb *db, const char *filen
                                           int32_t position, uint32_t rotation);
 size_t rpodlib_photodb_add_photo_from_data(RpodlibPhotoDb *db, const uint8_t *data,
                                           size_t len, int32_t position, uint32_t rotation);
+/* Snapshot a live RGB/RGBA GdkPixbuf with the configured matching libraries.
+ * The caller keeps ownership of the source. Returns the pending photo index
+ * or SIZE_MAX on failure. Rotation and transformation take place at write. */
+size_t rpodlib_photodb_add_photo_from_pixbuf(RpodlibPhotoDb *db, const void *pixbuf,
+                                             int32_t position, uint32_t rotation);
 
 /**
  * Serialize a PhotoDB to a binary blob.

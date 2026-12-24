@@ -1655,6 +1655,248 @@ magnification and area averaging for reduction. Samples use GdkPixbuf's
 The 2×2 to 3×3 checkerboard fixture differs from GdkPixbuf by one channel
 level at a rounding boundary. Exact pixel parity is not guaranteed.
 
+## Native previews for all stored thumbnail variants
+
+`Thumb::ipod_previews` ports the stored-thumbnail branch of
+`itdb_thumb_to_pixbufs`. It yields each readable variant in database order
+with its original item index and native cropped RGB pixels. Libgpod prepends
+records when parsing and prepends each successful decode to the returned list,
+so successful previews appear in database order. Rust opens files as the
+iterator advances. `Thumb::ipod_previews_with` accepts a callback that opens
+a complete seekable source for each record.
+
+`Thumb::ipod_preview_at` reads one variant and returns individual lookup or
+decode errors. C callers iterate up to `rpodlib_thumb_ipod_items_count` with
+`rpodlib_thumb_ipod_preview_at` and free each successful result with
+`rpodlib_rgb_free`. The C comparison covers ordering and skipped failures.
+Rust fixtures also check lazy reads, file offsets, native pixels, and result
+ownership through the C ABI.
+
+A Windows release benchmark decoded 30,000 in-memory RGB555 previews per
+trial. Across seven trials, median times were 151 ms for the iterator and
+152 ms for repeated scalar calls on individual variants.
+
+## Full-size previews for file and memory thumbnails
+
+`Thumb::encoded_preview` ports the file-backed and memory-backed branches of
+`itdb_thumb_to_pixbufs`. A successful decode returns one full-size image with
+its RGB or RGBA channels in tightly packed rows. It retains alpha and skips
+the rotation and scaling used by the device writer. The file branch calls
+GdkPixbuf's file loader. The memory branch writes the encoded bytes to a
+GdkPixbuf loader and closes it before copying pixels.
+
+Libgpod builds a one-element list even if the decoder returns NULL, and its
+memory branch can return partial pixels after a failed loader write or close.
+Rust reports either failure as an error. The C wrapper
+`rpodlib_thumb_encoded_preview` returns zero on failure and leaves the
+output untouched. It uses the configured GdkPixbuf and GObject libraries.
+Successful C results own their pixels and are released with
+`rpodlib_encoded_preview_free`.
+
+The C comparison checks full-size RGB and RGBA output from both sources,
+Unicode filenames, and decode failures. The Rust test also exercises result
+ownership through the C ABI.
+
+A Windows release benchmark took a median of 171 ms for 3,000 full-size
+decodes from a cached 9×9 RGB PNG file and 27 ms from its encoded bytes in
+memory, over five trials per source.
+
+## Sized previews for file and memory thumbnails
+
+`Thumb::encoded_preview_at_size` ports the file-backed and memory-backed
+scaling branches of `itdb_thumb_to_pixbuf_at_size`. The file branch fits the
+image within the requested bounds while preserving its aspect ratio. The
+memory branch passes both dimensions directly to GdkPixbuf's loader before
+feeding it the encoded bytes. A zero or `-1` on either axis requests the
+original size. Positive requests are capped at 16,777,216 pixels. Both paths
+preserve RGB or RGBA layout and ignore stored rotation.
+
+C callers use `rpodlib_thumb_encoded_preview_at_size` and release successful
+results with `rpodlib_encoded_preview_free`. Failed decodes or invalid requests
+leave the output untouched. The C reference tests compare dimensions and
+pixel bytes for enlargement, reduction, non-square requests, and native-size
+sentinels. They also cover Unicode filenames and malformed memory inputs.
+
+A Windows release benchmark resized 3,000 previews from a 9×9 RGB PNG to
+48×48 in a median of 253 ms from the cached file and 87 ms from memory,
+over five trials per source.
+
+## Full-size previews for pixbuf-backed thumbnails
+
+`Thumb::new_from_pixels` takes ownership of a full-size, tightly packed RGB
+or RGBA buffer. `Thumb::pixbuf_preview` returns a shared reference to the same
+pixels and preserves their dimensions, orientation, and alpha. Like the
+pixbuf-backed branch of `itdb_thumb_to_pixbufs`, the result stays valid after
+the thumbnail is freed. The Rust constructor and preview require no GdkPixbuf
+library.
+
+`rpodlib_thumb_new_from_pixbuf` accepts a borrowed GdkPixbuf from the configured
+libraries and snapshots its active rows. The caller can release or mutate the
+original after import. Libgpod retains the original mutable GdkPixbuf, so later
+mutations would also affect its previews. C callers use
+`rpodlib_thumb_encoded_preview` for the full-size result and
+`rpodlib_encoded_preview_free` to release the copied output.
+
+The C reference comparison covers padded RGB and RGBA rows and checks
+dimensions and pixels after source and thumbnail handles are released. Rust
+tests also verify shared pixel ownership and invalid input lengths. Sized
+previews and pixbuf-backed writing are covered in subsequent slices.
+
+A Windows release benchmark took a median of 7.7 ms for one million shared
+Rust previews of a 56×56 RGBA image and 8.0 ms for a 768×768 image, over seven
+trials per size. The benchmark measured retrieval from an existing thumbnail.
+
+## Sized previews for pixbuf-backed thumbnails
+
+`Thumb::pixbuf_preview_at_size` ports the pixbuf-backed branch of
+`itdb_thumb_to_pixbuf_at_size`. Positive width and height are exact, even
+when they change the aspect ratio. Scaling uses GdkPixbuf's bilinear filter
+and preserves RGB or RGBA layout. Stored rotation is ignored. A zero or
+`-1` on either axis shares the original pixels without calling the scaler.
+Other negative dimensions fail, and scaled previews are capped at
+16,777,216 pixels.
+
+C callers use `rpodlib_thumb_pixbuf_preview_at_size` and release successful
+results with `rpodlib_encoded_preview_free`. Scaling uses the configured
+GdkPixbuf/GObject libraries. The C reference tests compare the dimensions and
+pixel bytes for enlargement, reduction, identical sizes, and the no-scale
+sentinels. Failed requests leave the C output untouched.
+
+A Windows release benchmark resized 200 in-memory previews from 128×128
+to 256×192 in a median of 51 ms for RGB and 110 ms for RGBA, over five
+trials per layout.
+
+## Unified thumbnail preview API
+
+`Thumb::to_pixbuf_at_size` and `Thumb::to_pixbufs` dispatch all four
+thumbnail storage forms through their existing preview implementations.
+`ThumbnailPreviewContext` supplies the mounted device and capabilities
+for stored thumbnails or the GdkPixbuf processor for encoded input and
+pixbuf scaling. Native pixbuf previews share their pixels without either
+resource. Both methods return owned RGB or RGBA pixel references.
+
+The sized API retains each branch's original sizing rules, including the
+stored-record selection and crop geometry. The list API returns one native
+preview for file, memory, or pixbuf thumbnails, and every readable stored
+variant in database order. It reports missing resources and failed
+single-image decodes as errors; unreadable stored variants are skipped.
+The branch-specific APIs remain available, including the lazy stored iterator.
+
+C callers use `rpodlib_thumb_to_pixbuf_at_size` with
+`rpodlib_encoded_preview_free`, or `rpodlib_thumb_to_pixbufs` with the
+`rpodlib_pixbuf_list_count`, `rpodlib_pixbuf_list_at`, and
+`rpodlib_pixbuf_list_free` functions. Each indexed result owns its pixel
+buffer independently of the list and thumbnail. A valid empty stored
+list has a non-null handle and count zero; NULL indicates a failure.
+Device arguments are consulted only for stored thumbnails.
+
+The C reference comparisons exercise the unified APIs for file, memory,
+and pixbuf sources. The mounted-device fixture verifies stored ordering,
+skipped records, sizing, empty lists, missing contexts and C ownership.
+The compiled C caller also checks symbol exports and the empty-list ABI.
+
+A Windows release benchmark on a shared 768×768 RGBA thumbnail measured
+median times of 7.7 ms for one million branch-specific native previews,
+13.3 ms for the unified sized API, and 68.9 ms for the unified list API
+over seven trials per path.
+
+## Artwork and track preview integration
+
+`Artwork::get_pixbuf` delegates to the unified thumbnail API and returns
+None for missing artwork. `ItunesDb::track_get_thumbnail` resolves the
+active track source and provides a full-color preview, retaining alpha
+from file, memory, and pixbuf inputs. The mounted path uses the existing
+shared RGB cache. Direct full-color pending previews have their own
+caller-owned output and do not participate in the database RGB cache budget.
+
+The existing RGB track APIs, including the batch and streaming entry points,
+now also accept pixbuf-backed sources. Native RGB pixels can be shared;
+RGBA pixels are converted to tightly packed RGB. Scaled pixbuf previews
+use the same GdkPixbuf bilinear operation as the unified preview API, copying
+only RGB bytes into the cache. Exact output sizes are admitted under the
+existing budgets. Weak identity keys avoid retaining source buffers solely
+for cache lookup and distinguish replaced pixbufs from earlier sources.
+
+C callers use `rpodlib_artwork_get_pixbuf` and
+`rpodlib_itunesdb_track_get_thumbnail_pixbuf` for full-color results, and
+`rpodlib_itunesdb_track_get_thumbnail` for the established RGB result
+format. `rpodlib_itunesdb_track_set_thumbnails_from_pixbuf` snapshots
+the supplied GdkPixbuf and records its original row-stride byte size.
+Rust callers can set tightly packed pixels with
+`Track::set_thumbnails_from_pixels`.
+
+The C reference comparisons check artwork and track preview dimensions,
+RGB/RGBA bytes and source lifetime. Track tests cover cache replacement,
+exact RGB budgets and streaming delivery. A Windows release benchmark
+measured median times of 3.0 ms for 100,000 native RGBA track previews and
+11.2 ms for 100,000 warm cached RGB previews of a 768×768 pixbuf, across
+seven trials per path.
+
+## Pixbuf-backed thumbnail generation and device writing
+
+`IthmbBuilder::push_thumb` and `push_thumb_logical_uyvy` now borrow validated
+RGB/RGBA pixbuf pixels through GdkPixbuf. The same transform used for encoded
+images applies rotation, bilinear fit or crop, and the format-specific
+packer. The Rust buffer remains owned by the thumbnail throughout the
+call. A C GdkPixbuf snapshot retains the recognized EXIF rotation and its
+original row-stride byte size. An explicit thumbnail rotation overrides
+EXIF, and native Rust pixels use their explicit rotation.
+
+ArtworkDB generation, merge, and mountpoint writes accept pixbuf pending
+sources. Sparse artwork compares album and active packed pixels, with
+dimensions, layout and effective rotation included to avoid conflating
+different rendered images. Libgpod hashes the original rows including
+padding and omits those additional fields; Rust copies only readable
+active rows and never hashes uninitialized padding.
+
+PhotoDB queues pixbufs through `PhotoDb::add_pending_photo`, including
+timestamp handling, and generates the device formats on write. The
+C `rpodlib_photodb_add_photo_from_pixbuf` snapshots pixels before queuing
+and retains the original byte size. The upstream public photo add helper
+has a filename-or-data guard that rejects pixbuf-only calls when GLib
+checks are enabled; the Rust entry implements the intended pixbuf branch.
+
+The existing ArtworkDB and PhotoDB transactional paths retain pending
+sources until installation succeeds. Tests compare fit/crop, RGB/RGBA,
+logical UYVY, compressed and uncompressed ArtworkDB, PhotoDB in both byte
+orders, sparse IDs, and EXIF versus explicit rotation. The C photo
+fixture releases the source before writing and retries a blocked database
+installation.
+
+A Windows release benchmark generated and packed 1,000 56×56 RGB565
+thumbnails from the same 9×9 RGB PNG. Median times over five trials were
+849 ms for the memory-backed source and 842 ms for the pixbuf-backed
+source.
+
+## Pixbuf artwork setter
+
+`Artwork::set_thumbnail_from_pixbuf` and
+`Artwork::set_thumbnail_from_pixels` replace an artwork's pending
+thumbnail and update its original byte size and creation date. For a
+GdkPixbuf snapshot the size is the original rowstride times height; for
+tightly packed Rust pixels it is the RGB/RGBA buffer length. The setter
+preserves the artwork ID, owner, rating and digitized date. The new
+source timestamp replaces any previous pending timestamp.
+
+Libgpod records the current Unix time. Rust stores the equivalent
+provisional UTC Mac-epoch timestamp to preserve the established Artwork
+representation, and retains the Unix time so PhotoDB can apply the
+destination timezone. The setter accepts explicit 0, 90, 180 or 270 degree
+counterclockwise rotation. It preserves EXIF rotation for use when the
+explicit angle is zero. Pixel rotation and generation remain deferred
+until writing.
+
+C callers use `rpodlib_artwork_set_thumb_from_pixbuf` with the configured
+GdkPixbuf/GObject libraries. The caller retains the source GdkPixbuf;
+Rust owns an immutable snapshot. The C wrapper checks the GObject type
+before copying, returns zero on invalid inputs or errors, and preserves
+the previous artwork on failure. The tests compare original row-stride
+sizes and creation times with the C reference, check all supported
+rotations and failure cases, and verify timestamp rebasing and ownership.
+
+A Windows release benchmark replaced artwork from a shared 768×768 RGBA
+pixbuf one million times in a median of 44.5 ms over seven trials.
+
 ## On-device thumbnail preview planning
 
 `Thumb::ipod_size_plan` ports selection and scale geometry from the iPod
@@ -2379,7 +2621,7 @@ thumbnail-cleanup and SysInfo failures, followed by a successful retry.
 Rust albums do not retain an originating database marker.
 
 `PhotoDb::parse_from_mountpoint` and `PhotoDb::write_to_mountpoint` support
-album and metadata updates and generate pending file or memory thumbnails
+album and metadata updates and generate pending file, memory or pixbuf thumbnails
 using device photo formats and the configured GdkPixbuf bridge. Adding a photo
 rejects case-colliding device `Preferences` files instead of choosing an
 arbitrary timezone; absent preferences still use the host fallback. The writer

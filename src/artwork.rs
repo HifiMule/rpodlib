@@ -1,9 +1,12 @@
 /// Artwork metadata model — cover art and photo records.
 ///
-/// Ports `itdb_artwork.c` and `itdb_thumb.c` (non-pixbuf functions) along with
+/// Ports parts of `itdb_artwork.c` and `itdb_thumb.c` along with
 /// the `Itdb_Artwork` / `Itdb_Thumb` types from `itdb_thumb.h`. Pixel processing
 /// and ArtworkDB serialization are provided by separate modules.
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::image::{OwnedThumbnailPixels, PixelLayout};
 
 /// String encoding tag in a PhotoDB name record. UTF-16 uses the database byte order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -101,12 +104,17 @@ pub struct IpodThumbnailPlan {
     pub height: i32,
 }
 
+/// Shared, validated full-size pixels of a pixbuf-backed thumbnail.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PixbufPixels {
+    pub(crate) image: Arc<OwnedThumbnailPixels>,
+    pub(crate) source_size: usize,
+    pub(crate) exif_rotation: u32,
+}
+
 /// Thumbnail data in one of several storage forms.
 ///
-/// Mirrors `Itdb_Thumb` and its concrete subtypes (`Itdb_Thumb_File`,
-/// `Itdb_Thumb_Memory`, `Itdb_Thumb_Ipod`) from `itdb_thumb.h`.
-/// The `Itdb_Thumb_Pixbuf` variant (which depends on GdkPixbuf) is not
-/// ported because it requires a pixel-processing dependency.
+/// Mirrors `Itdb_Thumb` and its concrete subtypes from `itdb_thumb.h`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Thumb {
     /// Thumbnail to be loaded from a file when written to the iPod.
@@ -115,6 +123,8 @@ pub enum Thumb {
     /// Thumbnail as raw image file bytes (not yet written to the iPod).
     /// Mirrors `Itdb_Thumb_Memory`.
     Memory { data: Vec<u8>, rotation: u32 },
+    /// Full-size RGB or RGBA pixels shared across previews and duplicates.
+    Pixbuf { pixels: PixbufPixels, rotation: u32 },
     /// Thumbnail items as stored in an ArtworkDB or PhotoDB on the iPod.
     /// Mirrors `Itdb_Thumb_Ipod`.
     Ipod {
@@ -124,6 +134,10 @@ pub enum Thumb {
 }
 
 impl Thumb {
+    pub(crate) fn is_pending(&self) -> bool {
+        !matches!(self, Self::Ipod { .. })
+    }
+
     /// Create a file-backed thumbnail.  Mirrors `itdb_thumb_new_from_file()`.
     pub fn new_from_file(filename: impl Into<PathBuf>) -> Self {
         Thumb::File {
@@ -138,6 +152,51 @@ impl Thumb {
         Thumb::Memory {
             data: data.into(),
             rotation: 0,
+        }
+    }
+
+    /// Create a pixbuf-backed thumbnail from tightly packed RGB or RGBA pixels.
+    /// Ownership of the pixel buffer transfers to the thumbnail.
+    pub fn new_from_pixels(pixels: OwnedThumbnailPixels) -> crate::Result<Self> {
+        let source_size = pixels.pixels.len();
+        Self::new_from_pixels_with_metadata(pixels, source_size, 0)
+    }
+
+    pub(crate) fn new_from_pixels_with_metadata(
+        pixels: OwnedThumbnailPixels,
+        source_size: usize,
+        exif_rotation: u32,
+    ) -> crate::Result<Self> {
+        let channels = match pixels.layout {
+            PixelLayout::Rgb => 3,
+            PixelLayout::Rgba => 4,
+        };
+        let bytes = pixels
+            .width
+            .checked_mul(pixels.height)
+            .and_then(|area| area.checked_mul(channels));
+        if pixels.width == 0 || pixels.height == 0 || bytes != Some(pixels.pixels.len()) {
+            return Err(crate::Error::parse(
+                crate::ErrorKind::Image,
+                "invalid pixbuf dimensions or pixel length",
+            ));
+        }
+        Ok(Self::Pixbuf {
+            pixels: PixbufPixels {
+                image: Arc::new(pixels),
+                source_size,
+                exif_rotation,
+            },
+            rotation: 0,
+        })
+    }
+
+    /// Return the single full-size preview of a pixbuf-backed thumbnail.
+    /// The returned reference shares the original pixels and keeps them alive.
+    pub fn pixbuf_preview(&self) -> Option<Arc<OwnedThumbnailPixels>> {
+        match self {
+            Self::Pixbuf { pixels, .. } => Some(Arc::clone(&pixels.image)),
+            _ => None,
         }
     }
 
@@ -157,6 +216,7 @@ impl Thumb {
         match self {
             Thumb::File { rotation, .. }
             | Thumb::Memory { rotation, .. }
+            | Thumb::Pixbuf { rotation, .. }
             | Thumb::Ipod { rotation, .. } => *rotation,
         }
     }
@@ -167,6 +227,7 @@ impl Thumb {
         match self {
             Thumb::File { rotation, .. }
             | Thumb::Memory { rotation, .. }
+            | Thumb::Pixbuf { rotation, .. }
             | Thumb::Ipod { rotation, .. } => *rotation = value,
         }
     }
@@ -296,6 +357,51 @@ pub struct PendingPhotoTimestamp {
     pub(crate) initial_creation_date: i64,
 }
 
+impl PendingPhotoTimestamp {
+    pub(crate) fn from_system_time(
+        created: std::time::SystemTime,
+        shift: i32,
+    ) -> crate::Result<Self> {
+        use std::time::UNIX_EPOCH;
+        let seconds = match created.duration_since(UNIX_EPOCH) {
+            Ok(duration) => i64::try_from(duration.as_secs()).ok(),
+            Err(error) => {
+                let duration = error.duration();
+                duration
+                    .as_secs()
+                    .checked_add(u64::from(duration.subsec_nanos() != 0))
+                    .and_then(|value| i64::try_from(value).ok())
+                    .and_then(i64::checked_neg)
+            }
+        }
+        .ok_or_else(|| {
+            crate::Error::parse(
+                crate::ErrorKind::ArtworkDb,
+                "photo timestamp is out of range",
+            )
+        })?;
+        Ok(Self {
+            unix_seconds: seconds,
+            initial_creation_date: photo_provisional_timestamp(seconds, shift)?,
+        })
+    }
+}
+
+pub(crate) fn photo_provisional_timestamp(seconds: i64, shift: i32) -> crate::Result<i64> {
+    if seconds == 0 {
+        return Ok(0);
+    }
+    seconds
+        .checked_add(2_082_844_800)
+        .and_then(|value| value.checked_add(i64::from(shift)))
+        .ok_or_else(|| {
+            crate::Error::parse(
+                crate::ErrorKind::ArtworkDb,
+                "photo timestamp is out of range",
+            )
+        })
+}
+
 /// Cover-art or photo metadata.
 ///
 /// Mirrors `Itdb_Artwork` from `itdb.h` / `itdb_artwork.c`.  The `thumbnail`
@@ -345,6 +451,50 @@ impl Artwork {
         Self::default()
     }
 
+    /// Replace the thumbnail with a pixbuf-backed source, preserving the
+    /// original source size and recording the current creation time.
+    /// Rotation is deferred until device generation. The creation date uses
+    /// the provisional UTC Mac-epoch representation used by PhotoDB; a later
+    /// PhotoDB write applies its destination timezone. Invalid input leaves
+    /// this artwork unchanged.
+    pub fn set_thumbnail_from_pixbuf(
+        &mut self,
+        mut thumbnail: Thumb,
+        rotation: u32,
+    ) -> crate::Result<()> {
+        let Thumb::Pixbuf { pixels, .. } = &thumbnail else {
+            return Err(crate::Error::parse(
+                crate::ErrorKind::Image,
+                "expected a pixbuf thumbnail",
+            ));
+        };
+        if !matches!(rotation, 0 | 90 | 180 | 270) {
+            return Err(crate::Error::parse(
+                crate::ErrorKind::Image,
+                "rotation must be 0, 90, 180 or 270",
+            ));
+        }
+        let size = u32::try_from(pixels.source_size).map_err(|_| {
+            crate::Error::parse(crate::ErrorKind::Image, "pixbuf artwork size overflow")
+        })?;
+        let timestamp = PendingPhotoTimestamp::from_system_time(std::time::SystemTime::now(), 0)?;
+        thumbnail.set_rotation(rotation);
+        self.artwork_size = size;
+        self.creation_date = timestamp.initial_creation_date;
+        self.pending_photo_timestamp = Some(timestamp);
+        self.thumbnail = Some(thumbnail);
+        Ok(())
+    }
+
+    /// Replace the thumbnail from owned, tightly packed RGB or RGBA pixels.
+    pub fn set_thumbnail_from_pixels(
+        &mut self,
+        pixels: OwnedThumbnailPixels,
+        rotation: u32,
+    ) -> crate::Result<()> {
+        self.set_thumbnail_from_pixbuf(Thumb::new_from_pixels(pixels)?, rotation)
+    }
+
     /// Removes the thumbnail and resets `artwork_size` and `id` to zero.
     ///
     /// Mirrors `itdb_artwork_remove_thumbnails()`.
@@ -359,6 +509,79 @@ impl Artwork {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artwork_pixbuf_setter_replaces_source_and_preserves_other_metadata() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let pixels = OwnedThumbnailPixels {
+            pixels: vec![20, 40, 60, 128, 80, 100, 120, 0],
+            width: 2,
+            height: 1,
+            layout: PixelLayout::Rgba,
+        };
+        let mut artwork = Artwork {
+            id: 64,
+            dbid: 42,
+            rating: 80,
+            artwork_size: 100,
+            creation_date: 77,
+            digitized_date: 88,
+            thumbnail: Some(Thumb::new_from_data([1, 2, 3])),
+            pending_photo_timestamp: Some(PendingPhotoTimestamp {
+                unix_seconds: 10,
+                initial_creation_date: 77,
+            }),
+            ..Artwork::default()
+        };
+        let now = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64
+        };
+        let before = now();
+        let thumb = Thumb::new_from_pixels_with_metadata(pixels.clone(), 12, 270).unwrap();
+        artwork.set_thumbnail_from_pixbuf(thumb, 90).unwrap();
+        let after = now();
+        assert_eq!(
+            (
+                artwork.id,
+                artwork.dbid,
+                artwork.rating,
+                artwork.digitized_date
+            ),
+            (64, 42, 80, 88)
+        );
+        assert_eq!(artwork.artwork_size, 12);
+        let pending = artwork.pending_photo_timestamp.as_ref().unwrap();
+        assert!((before..=after).contains(&pending.unix_seconds));
+        assert_eq!(artwork.creation_date, pending.unix_seconds + 2_082_844_800);
+        assert_eq!(pending.initial_creation_date, artwork.creation_date);
+        let thumbnail = artwork.thumbnail.as_ref().unwrap();
+        assert_eq!(thumbnail.rotation(), 90);
+        assert_eq!(*thumbnail.pixbuf_preview().unwrap(), pixels);
+        let Thumb::Pixbuf { pixels: source, .. } = thumbnail else {
+            panic!("expected pixbuf");
+        };
+        assert_eq!(source.exif_rotation, 270);
+
+        let unchanged = artwork.clone();
+        assert!(artwork
+            .set_thumbnail_from_pixbuf(Thumb::new_from_pixels(pixels.clone()).unwrap(), 45)
+            .is_err());
+        assert!(artwork
+            .set_thumbnail_from_pixbuf(Thumb::new_from_data([1]), 0)
+            .is_err());
+        if let Some(size) = (u32::MAX as usize).checked_add(1) {
+            let oversized = Thumb::new_from_pixels_with_metadata(pixels.clone(), size, 0).unwrap();
+            assert!(artwork.set_thumbnail_from_pixbuf(oversized, 0).is_err());
+        }
+        assert_eq!(artwork, unchanged);
+
+        artwork.set_thumbnail_from_pixels(pixels, 0).unwrap();
+        assert_eq!(artwork.artwork_size, 8);
+        assert_eq!(artwork.thumbnail.as_ref().unwrap().rotation(), 0);
+    }
 
     #[test]
     fn artwork_new_zeroed() {

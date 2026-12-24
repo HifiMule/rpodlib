@@ -1756,7 +1756,7 @@ impl GeneratedArtwork {
     }
 }
 
-/// Generate ArtworkDB and RGB thumbnail files from pending file/memory images.
+/// Generate ArtworkDB and thumbnail files from pending file, memory or pixbuf images.
 ///
 /// Callers must assign nonzero artwork IDs and track DBIDs first. A record with
 /// `dbid == 0` is a sparse shared reference and is not written again. Existing
@@ -1826,13 +1826,8 @@ fn generate_artwork_reserved(
                 "new artwork needs unique nonzero artwork and track IDs",
             ));
         }
-        if !matches!(
-            image.thumbnail,
-            Some(Thumb::File { .. } | Thumb::Memory { .. })
-        ) {
-            return Err(adb_err(
-                "new artwork requires a pending file or memory thumbnail",
-            ));
+        if !image.thumbnail.as_ref().is_some_and(Thumb::is_pending) {
+            return Err(adb_err("new artwork requires a pending thumbnail"));
         }
     }
     if formats.is_empty() && !ids.is_empty() {

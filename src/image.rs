@@ -7,6 +7,7 @@
 
 mod ithmb;
 pub(crate) mod preview;
+pub use preview::ThumbnailPreviewContext;
 
 use crate::device::DeviceCapabilities;
 pub use crate::gdk_pixbuf::GdkThumbnailProcessor;
@@ -353,28 +354,14 @@ impl IthmbBuilder {
         Ok(item)
     }
 
-    /// Decode, rotate and scale a pending file or memory thumbnail with
+    /// Decode or borrow, rotate and scale a pending thumbnail with
     /// GdkPixbuf, then append its packed pixels to this file.
     pub fn push_thumb(
         &mut self,
         processor: &GdkThumbnailProcessor,
         thumb: &crate::artwork::Thumb,
     ) -> Result<crate::artwork::IpodThumbItem> {
-        let (encoded, rotation) = match thumb {
-            crate::artwork::Thumb::File { filename, rotation } => {
-                (std::borrow::Cow::Owned(std::fs::read(filename)?), *rotation)
-            }
-            crate::artwork::Thumb::Memory { data, rotation } => {
-                (std::borrow::Cow::Borrowed(data.as_slice()), *rotation)
-            }
-            crate::artwork::Thumb::Ipod { .. } => {
-                return Err(crate::Error::parse(
-                    ErrorKind::Image,
-                    "on-iPod thumbnails are already encoded",
-                ))
-            }
-        };
-        let image = processor.decode_and_transform(&encoded, rotation, &self.format)?;
+        let image = processor.transform_thumb(thumb, &self.format)?;
         self.push(&image.as_view())
     }
 
@@ -387,23 +374,12 @@ impl IthmbBuilder {
         logical_width: usize,
         logical_height: usize,
     ) -> Result<crate::artwork::IpodThumbItem> {
-        let (encoded, rotation) = match thumb {
-            crate::artwork::Thumb::File { filename, rotation } => {
-                (std::borrow::Cow::Owned(std::fs::read(filename)?), *rotation)
-            }
-            crate::artwork::Thumb::Memory { data, rotation } => {
-                (std::borrow::Cow::Borrowed(data.as_slice()), *rotation)
-            }
-            crate::artwork::Thumb::Ipod { .. } => {
-                return Err(image_err("on-iPod thumbnails are already encoded"))
-            }
-        };
         let mut logical_format = self.format.clone();
         logical_format.width =
             i32::try_from(logical_width).map_err(|_| image_err("invalid logical width"))?;
         logical_format.height =
             i32::try_from(logical_height).map_err(|_| image_err("invalid logical height"))?;
-        let image = processor.decode_and_transform(&encoded, rotation, &logical_format)?;
+        let image = processor.transform_thumb(thumb, &logical_format)?;
         self.push_logical_uyvy(&image.as_view(), logical_width, logical_height)
     }
 

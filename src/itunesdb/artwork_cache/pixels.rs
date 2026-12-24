@@ -1,7 +1,7 @@
 //! Bounded LRU shared by decoded track images and their scaled previews.
 use super::{ArtworkCache, Stamp, ThumbnailMemoryUsage};
 use crate::image::preview::{preview_path, resize, PreviewRequest};
-use crate::image::{GdkThumbnailProcessor, IpodImageItem, OwnedThumbnailPixels};
+use crate::image::{IpodImageItem, OwnedThumbnailPixels};
 use crate::itunesdb::thumbnail_stream::OutputSize;
 use crate::{Result, Thumb};
 use std::borrow::Cow;
@@ -26,13 +26,23 @@ enum Source<'a> {
     Stored(Stamp, IpodImageItem),
     File(Stamp),
     Memory(Cow<'a, [u8]>),
+    Pixbuf(PixbufSource),
+}
+
+#[derive(Clone)]
+struct PixbufSource(Weak<OwnedThumbnailPixels>);
+
+impl PartialEq for PixbufSource {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
 }
 
 impl Source<'_> {
     fn stamp(&self) -> Option<&Stamp> {
         match self {
             Self::Stored(stamp, _) | Self::File(stamp) => Some(stamp),
-            Self::Memory(_) => None,
+            Self::Memory(_) | Self::Pixbuf(_) => None,
         }
     }
 
@@ -41,6 +51,7 @@ impl Source<'_> {
             Self::Stored(s, record) => Source::Stored(s.clone(), record.clone()),
             Self::File(s) => Source::File(s.clone()),
             Self::Memory(data) => Source::Memory(Cow::Owned(data.to_vec())),
+            Self::Pixbuf(source) => Source::Pixbuf(source.clone()),
         })
     }
 
@@ -48,6 +59,9 @@ impl Source<'_> {
         match self {
             Self::Memory(data) => data.len(),
             Self::Stored(s, _) | Self::File(s) => s.path.as_os_str().len(),
+            // The track owns these immutable pixels. A weak identity key
+            // prevents address reuse without retaining the source buffer.
+            Self::Pixbuf(_) => 0,
         }
     }
 
@@ -740,6 +754,9 @@ impl ArtworkCache {
         let source = match thumb {
             Thumb::File { filename, .. } => Source::File(Stamp::read(&filename.canonicalize()?)?),
             Thumb::Memory { data, .. } => Source::Memory(Cow::Borrowed(data)),
+            Thumb::Pixbuf { .. } => Source::Pixbuf(PixbufSource(Arc::downgrade(
+                &thumb.pixbuf_preview().unwrap(),
+            ))),
             Thumb::Ipod { .. } => return Err(super::itunes_err("expected a pending image")),
         };
         let target = (width > 0 && height > 0).then_some((width as usize, height as usize));
@@ -753,13 +770,8 @@ impl ArtworkCache {
             cancelled,
             |max_rgb_bytes, _| {
                 let rgb = cache.load_in(&generation, &source, target, || {
-                    let pixels = GdkThumbnailProcessor::from_environment()?.preview(
-                        thumb,
-                        width,
-                        height,
-                        max_rgb_bytes,
-                    )?;
-                    Ok((Arc::new(pixels), cache.limit().is_none()))
+                    let pixels = thumb.pending_rgb_preview(width, height, max_rgb_bytes)?;
+                    Ok((pixels, cache.limit().is_none()))
                 })?;
                 if max_rgb_bytes.is_some_and(|max| rgb.pixels.len() > max) {
                     return Err(super::itunes_err("thumbnail exceeds batch RGB byte budget"));

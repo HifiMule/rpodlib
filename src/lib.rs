@@ -58,7 +58,7 @@ pub use hash::{
 };
 pub use image::{
     image_format_from_id, ipod_image_from_mhni, thumb_format_byte_order, thumb_format_is_rotated,
-    ByteOrder, IpodImageItem,
+    ByteOrder, IpodImageItem, ThumbnailPreviewContext,
 };
 pub use ipod_info::{
     ipod_info_from_model_number, ipod_info_from_serial, ipod_info_table, model_number_from_serial,

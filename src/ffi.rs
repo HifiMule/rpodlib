@@ -9346,6 +9346,24 @@ pub unsafe extern "C" fn rpodlib_thumb_new_from_data(
     })
 }
 
+/// Snapshot a borrowed GdkPixbuf into an owned thumbnail handle.
+///
+/// # Safety
+/// `pixbuf` must be null or a live 8-bit RGB or RGBA GdkPixbuf from the
+/// configured library pair. Its pixels must remain stable during this call.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_thumb_new_from_pixbuf(
+    pixbuf: *const std::ffi::c_void,
+) -> *mut RpodlibThumb {
+    catching_opt(std::ptr::null_mut(), || {
+        let pixbuf = std::ptr::NonNull::new(pixbuf.cast_mut())?;
+        let processor = crate::image::GdkThumbnailProcessor::from_environment().ok()?;
+        // SAFETY: the C caller supplies a matching GdkPixbuf with stable pixels.
+        let thumb = unsafe { processor.snapshot_pixbuf(pixbuf) }.ok()?;
+        Some(thumb_into_ptr(thumb))
+    })
+}
+
 /// Create an empty on-iPod thumbnail container.  Returns an owned handle or
 /// NULL on error.
 ///
@@ -9475,6 +9493,348 @@ pub struct RpodlibRgb {
     pub height: usize,
 }
 
+/// Owned, tightly packed 8-bit RGB or RGBA preview pixels.
+#[repr(C)]
+pub struct RpodlibEncodedPreview {
+    pub pixels: *mut u8,
+    pub width: usize,
+    pub height: usize,
+    pub channels: usize,
+}
+
+/// Owned list of full-size preview pixels.
+pub struct RpodlibPixbufList {
+    previews: Vec<Arc<crate::image::OwnedThumbnailPixels>>,
+}
+
+// Resolve only the resources used by the selected thumbnail storage form.
+// SAFETY: for an iPod thumbnail, mountpoint and sysinfo must be null or live
+// C string and SysInfo handles, respectively.
+unsafe fn with_thumb_preview_context<T>(
+    thumb: &Thumb,
+    mountpoint: *const c_char,
+    generation: i32,
+    sysinfo: *const RpodlibSysInfo,
+    size: (i32, i32),
+    operation: impl FnOnce(crate::ThumbnailPreviewContext<'_>) -> crate::Result<T>,
+) -> Option<T> {
+    use crate::{image::GdkThumbnailProcessor, ThumbnailPreviewContext};
+
+    if matches!(thumb, Thumb::Ipod { .. }) {
+        // SAFETY: the C caller supplies a valid mountpoint string and optional
+        // live SysInfo handle.
+        let mountpoint = std::path::Path::new(unsafe { cstr_to_str(mountpoint) }?);
+        let generation = IpodGeneration::from_libgpod_value(generation)?;
+        let caps = match unsafe { ptr_to_sysinfo(sysinfo) } {
+            Some(info) => DeviceCapabilities::with_sysinfo(generation, info),
+            None => DeviceCapabilities::new(generation),
+        };
+        return operation(ThumbnailPreviewContext {
+            device: Some((mountpoint, &caps)),
+            processor: None,
+        })
+        .ok();
+    }
+
+    let processor = match thumb {
+        Thumb::File { .. } | Thumb::Memory { .. } => {
+            Some(GdkThumbnailProcessor::from_environment().ok()?)
+        }
+        Thumb::Pixbuf { .. } if size.0 > 0 && size.1 > 0 => {
+            Some(GdkThumbnailProcessor::from_environment().ok()?)
+        }
+        _ => None,
+    };
+    operation(ThumbnailPreviewContext {
+        device: None,
+        processor: processor.as_ref(),
+    })
+    .ok()
+}
+
+/// Read a sized preview of any supported thumbnail storage form.
+///
+/// # Safety
+/// Handles must be null or live. A required mountpoint must be a valid C
+/// string. Non-null out must point to separate writable result storage.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_thumb_to_pixbuf_at_size(
+    thumb: *const RpodlibThumb,
+    mountpoint: *const c_char,
+    generation: i32,
+    sysinfo: *const RpodlibSysInfo,
+    width: i32,
+    height: i32,
+    out: *mut RpodlibEncodedPreview,
+) -> i32 {
+    catching_opt(0, || {
+        if out.is_null() {
+            return None;
+        }
+        // SAFETY: the C caller supplies a live handle or null.
+        let thumb = unsafe { ptr_to_thumb(thumb) }?;
+        // SAFETY: the C caller supplies the device resources required by thumb.
+        let pixels = unsafe {
+            with_thumb_preview_context(
+                thumb,
+                mountpoint,
+                generation,
+                sysinfo,
+                (width, height),
+                |context| thumb.to_pixbuf_at_size(context, width, height),
+            )
+        }?;
+        // SAFETY: out is non-null and the caller provides separate storage.
+        unsafe { out.write(owned_encoded_preview(Arc::unwrap_or_clone(pixels))) };
+        Some(1)
+    })
+}
+
+/// Read artwork through the unified thumbnail preview API. Returns 1 on
+/// success, 0 for absent artwork, and -1 for an invalid request or error.
+///
+/// # Safety
+/// Handles must be null or live. A required mountpoint must be a valid C
+/// string. Non-null out must point to separate writable result storage.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_artwork_get_pixbuf(
+    artwork: *const RpodlibArtwork,
+    mountpoint: *const c_char,
+    generation: i32,
+    sysinfo: *const RpodlibSysInfo,
+    width: i32,
+    height: i32,
+    out: *mut RpodlibEncodedPreview,
+) -> i32 {
+    catching_opt(-1, || {
+        if out.is_null() {
+            return None;
+        }
+        // SAFETY: the C caller supplies a live artwork handle or null.
+        let artwork = unsafe { ptr_to_artwork(artwork) }?;
+        let Some(thumb) = artwork.thumbnail.as_ref() else {
+            return Some(0);
+        };
+        // SAFETY: the C caller supplies the device resources required by thumb.
+        let pixels = unsafe {
+            with_thumb_preview_context(
+                thumb,
+                mountpoint,
+                generation,
+                sysinfo,
+                (width, height),
+                |context| artwork.get_pixbuf(context, width, height),
+            )
+        }??;
+        // SAFETY: out is non-null and the caller provides separate storage.
+        unsafe { out.write(owned_encoded_preview(Arc::unwrap_or_clone(pixels))) };
+        Some(1)
+    })
+}
+
+/// Read all full-size previews of a thumbnail. Free the resulting list with
+/// `rpodlib_pixbuf_list_free`.
+///
+/// # Safety
+/// Handles must be null or live. A required mountpoint must be a valid C
+/// string.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_thumb_to_pixbufs(
+    thumb: *const RpodlibThumb,
+    mountpoint: *const c_char,
+    generation: i32,
+    sysinfo: *const RpodlibSysInfo,
+) -> *mut RpodlibPixbufList {
+    catching_opt(std::ptr::null_mut(), || {
+        // SAFETY: the C caller supplies a live handle or null.
+        let thumb = unsafe { ptr_to_thumb(thumb) }?;
+        // SAFETY: the C caller supplies the device resources required by thumb.
+        let previews = unsafe {
+            with_thumb_preview_context(
+                thumb,
+                mountpoint,
+                generation,
+                sysinfo,
+                (-1, -1),
+                |context| thumb.to_pixbufs(context),
+            )
+        }?;
+        Some(Box::into_raw(Box::new(RpodlibPixbufList { previews })))
+    })
+}
+
+/// Return the number of images in the list.
+///
+/// # Safety
+/// list must be null or a live list handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_pixbuf_list_count(list: *const RpodlibPixbufList) -> usize {
+    catching(0, || {
+        // SAFETY: the caller supplies a live list handle or null.
+        unsafe { list.as_ref() }.map_or(0, |list| list.previews.len())
+    })
+}
+
+/// Copy the selected list entry into independent owned pixel storage.
+///
+/// # Safety
+/// list must be null or live. Non-null out must point to separate writable
+/// result storage. Release successful results before reusing it.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_pixbuf_list_at(
+    list: *const RpodlibPixbufList,
+    index: usize,
+    out: *mut RpodlibEncodedPreview,
+) -> i32 {
+    catching_opt(0, || {
+        if out.is_null() {
+            return None;
+        }
+        // SAFETY: the caller supplies a live list handle or null.
+        let pixels = unsafe { list.as_ref() }?.previews.get(index)?;
+        // SAFETY: the caller supplies separate writable storage.
+        unsafe { out.write(owned_encoded_preview(pixels.as_ref().clone())) };
+        Some(1)
+    })
+}
+
+/// Release a full-size preview list and its pixel references.
+///
+/// # Safety
+/// list must be null or a uniquely owned list returned by
+/// `rpodlib_thumb_to_pixbufs`.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_pixbuf_list_free(list: *mut RpodlibPixbufList) {
+    catching((), || {
+        if !list.is_null() {
+            // SAFETY: the caller transfers the unique list allocation.
+            unsafe { drop(Box::from_raw(list)) };
+        }
+    })
+}
+
+/// Read a full-size preview of a file, memory, or pixbuf-backed thumbnail.
+///
+/// # Safety
+/// `thumb` must be null or a live thumbnail handle. Non-null `out` must point
+/// to separate writable storage. Release successful results before reusing it.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_thumb_encoded_preview(
+    thumb: *const RpodlibThumb,
+    out: *mut RpodlibEncodedPreview,
+) -> i32 {
+    catching_opt(0, || {
+        if out.is_null() {
+            return None;
+        }
+        // SAFETY: the caller supplies a live handle or null.
+        let thumb = unsafe { ptr_to_thumb(thumb) }?;
+        let preview = if let Some(pixels) = thumb.pixbuf_preview() {
+            pixels.as_ref().clone()
+        } else {
+            let processor = crate::image::GdkThumbnailProcessor::from_environment().ok()?;
+            thumb.encoded_preview(&processor).ok()?
+        };
+        // SAFETY: the caller provides separate writable storage.
+        unsafe { out.write(owned_encoded_preview(preview)) };
+        Some(1)
+    })
+}
+
+/// Read a sized preview of a file- or memory-backed thumbnail.
+///
+/// # Safety
+/// `thumb` must be null or a live thumbnail handle. Non-null `out` must point
+/// to separate writable storage. Release successful results before reusing it.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_thumb_encoded_preview_at_size(
+    thumb: *const RpodlibThumb,
+    width: i32,
+    height: i32,
+    out: *mut RpodlibEncodedPreview,
+) -> i32 {
+    catching_opt(0, || {
+        if out.is_null() {
+            return None;
+        }
+        // SAFETY: the caller supplies a live handle or null.
+        let thumb = unsafe { ptr_to_thumb(thumb) }?;
+        let processor = crate::image::GdkThumbnailProcessor::from_environment().ok()?;
+        let pixels = thumb.encoded_preview_at_size(&processor, width, height).ok()?;
+        // SAFETY: the caller provides separate writable storage.
+        unsafe { out.write(owned_encoded_preview(pixels)) };
+        Some(1)
+    })
+}
+
+/// Read a pixbuf-backed preview, optionally scaling it to an exact size.
+///
+/// # Safety
+/// `thumb` must be null or a live thumbnail handle. Non-null `out` must point
+/// to separate writable storage. Release successful results before reusing it.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_thumb_pixbuf_preview_at_size(
+    thumb: *const RpodlibThumb,
+    width: i32,
+    height: i32,
+    out: *mut RpodlibEncodedPreview,
+) -> i32 {
+    catching_opt(0, || {
+        if out.is_null() {
+            return None;
+        }
+        // SAFETY: the caller supplies a live handle or null.
+        let thumb = unsafe { ptr_to_thumb(thumb) }?;
+        let pixels = thumb
+            .pixbuf_preview_at_size_with(width, height, |pixels, width, height| {
+                let processor = crate::image::GdkThumbnailProcessor::from_environment()?;
+                processor.scale_pixbuf(pixels, width, height)
+            })
+            .ok()?;
+        // SAFETY: the caller provides separate writable storage.
+        unsafe { out.write(owned_encoded_preview(Arc::unwrap_or_clone(pixels))) };
+        Some(1)
+    })
+}
+
+fn owned_encoded_preview(preview: crate::image::OwnedThumbnailPixels) -> RpodlibEncodedPreview {
+    let channels = match preview.layout {
+        crate::image::PixelLayout::Rgb => 3,
+        crate::image::PixelLayout::Rgba => 4,
+    };
+    RpodlibEncodedPreview {
+        pixels: Box::into_raw(preview.pixels.into_boxed_slice()).cast(),
+        width: preview.width,
+        height: preview.height,
+        channels,
+    }
+}
+
+/// Release an encoded preview's pixels and clear its fields.
+///
+/// # Safety
+/// `preview` must be null or point to a uniquely owned, unmodified result of
+/// a thumbnail preview function returning `RpodlibEncodedPreview`, or a
+/// cleared result.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_encoded_preview_free(preview: *mut RpodlibEncodedPreview) {
+    catching((), || {
+        // SAFETY: the caller provides unique access to the result or null.
+        if let Some(preview) = unsafe { preview.as_mut() } {
+            if !preview.pixels.is_null() {
+                let len = preview.width * preview.height * preview.channels;
+                let pixels = std::ptr::slice_from_raw_parts_mut(preview.pixels, len);
+                // SAFETY: the decoder boxed exactly this number of bytes.
+                unsafe { drop(Box::from_raw(pixels)) };
+                preview.pixels = std::ptr::null_mut();
+                preview.width = 0;
+                preview.height = 0;
+                preview.channels = 0;
+            }
+        }
+    })
+}
+
 fn owned_rgb(rgb: crate::image::OwnedThumbnailPixels) -> RpodlibRgb {
     assert_eq!(rgb.layout, crate::image::PixelLayout::Rgb);
     assert_eq!(rgb.pixels.len(), rgb.width * rgb.height * 3);
@@ -9545,6 +9905,39 @@ pub unsafe extern "C" fn rpodlib_thumb_ipod_preview(
             None => DeviceCapabilities::new(generation),
         };
         let rgb = thumb.ipod_preview(root, &caps, width, height).ok()?;
+        unsafe { out.write(owned_rgb(rgb)) };
+        Some(1)
+    })
+}
+
+/// Read an indexed thumbnail at its native cropped size from a mounted device.
+///
+/// # Safety
+/// Handles must be null or live, and mountpoint must be null or a valid C
+/// string. A non-null out must point to separate writable result storage.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_thumb_ipod_preview_at(
+    thumb: *const RpodlibThumb,
+    index: usize,
+    mountpoint: *const c_char,
+    generation: i32,
+    sysinfo: *const RpodlibSysInfo,
+    out: *mut RpodlibRgb,
+) -> i32 {
+    catching_opt(0, || {
+        if out.is_null() {
+            return None;
+        }
+        // SAFETY: the C caller supplies live handles and a valid string or null.
+        let thumb = unsafe { ptr_to_thumb(thumb) }?;
+        let root = std::path::Path::new(unsafe { cstr_to_str(mountpoint) }?);
+        let generation = IpodGeneration::from_libgpod_value(generation)?;
+        let caps = match unsafe { ptr_to_sysinfo(sysinfo) } {
+            Some(info) => DeviceCapabilities::with_sysinfo(generation, info),
+            None => DeviceCapabilities::new(generation),
+        };
+        let rgb = thumb.ipod_preview_at(root, &caps, index).ok()?;
+        // SAFETY: out is non-null and the caller provides separate writable storage.
         unsafe { out.write(owned_rgb(rgb)) };
         Some(1)
     })
@@ -9733,6 +10126,34 @@ pub unsafe extern "C" fn rpodlib_artwork_set_thumb_from_data(
     })
 }
 
+/// Snapshot a borrowed GdkPixbuf and replace the artwork's pending thumbnail,
+/// original byte size, creation time, and explicit rotation.
+///
+/// # Safety
+/// artwork must be null or a live, uniquely borrowed artwork handle. pixbuf
+/// must be null or a live GObject from the configured GdkPixbuf/GObject pair.
+/// Its pixels must remain stable during the copy.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_artwork_set_thumb_from_pixbuf(
+    artwork: *mut RpodlibArtwork,
+    pixbuf: *const std::ffi::c_void,
+    rotation: u32,
+) -> i32 {
+    catching_opt(0, || {
+        if !matches!(rotation, 0 | 90 | 180 | 270) {
+            return None;
+        }
+        let pixbuf = std::ptr::NonNull::new(pixbuf.cast_mut())?;
+        // SAFETY: the caller supplies a uniquely borrowed live artwork handle.
+        let artwork = unsafe { ptr_to_artwork_mut(artwork) }?;
+        let processor = crate::image::GdkThumbnailProcessor::from_environment().ok()?;
+        // SAFETY: the caller supplies a matching live GObject and stable pixels.
+        let thumbnail = unsafe { processor.snapshot_pixbuf(pixbuf) }.ok()?;
+        artwork.set_thumbnail_from_pixbuf(thumbnail, rotation).ok()?;
+        Some(1)
+    })
+}
+
 /// Transfer ownership of a [`RpodlibThumb`] handle into an artwork record as
 /// its thumbnail.  Any previous thumbnail is dropped.  The thumb handle is
 /// consumed and must not be used or freed by the caller afterwards.  NULL
@@ -9856,8 +10277,119 @@ mod tests_thumb_ffi {
             height: 2,
             ..Default::default()
         });
+        let caps = DeviceCapabilities::new(IpodGeneration::Touch1);
+        let context = crate::ThumbnailPreviewContext {
+            device: Some((&root, &caps)),
+            ..Default::default()
+        };
+        let mut incomplete = thumb.clone();
+        incomplete.ipod_add_item(IpodThumbItem {
+            format_id: 3006,
+            filename: ":Missing.ithmb".into(),
+            size: 56 * 56 * 2,
+            width: 3,
+            height: 3,
+            ..Default::default()
+        });
+        let all = incomplete.to_pixbufs(context).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!((all[0].width, all[0].height), (1, 1));
+        assert_eq!((all[1].width, all[1].height), (2, 2));
+        let selected = thumb.to_pixbuf_at_size(context, 4, 5).unwrap();
+        assert_eq!((selected.width, selected.height), (4, 4));
+        let artwork = Artwork {
+            thumbnail: Some(thumb.clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            *artwork.get_pixbuf(context, 4, 5).unwrap().unwrap(),
+            *selected
+        );
+        let artwork = artwork_into_ptr(artwork);
         let handle = thumb_into_ptr(thumb);
         let path = CString::new(root.to_str().unwrap()).unwrap();
+        unsafe {
+            let incomplete = thumb_into_ptr(incomplete);
+            let generation = IpodGeneration::Touch1.as_libgpod_value();
+            let mut artwork_out = std::mem::MaybeUninit::uninit();
+            assert_eq!(
+                rpodlib_artwork_get_pixbuf(
+                    artwork,
+                    path.as_ptr(),
+                    generation,
+                    std::ptr::null(),
+                    4,
+                    5,
+                    artwork_out.as_mut_ptr()
+                ),
+                1
+            );
+            let mut artwork_out = artwork_out.assume_init();
+            rpodlib_artwork_free(artwork);
+            assert_eq!(
+                (artwork_out.width, artwork_out.height, artwork_out.channels),
+                (4, 4, 3)
+            );
+            assert_eq!(
+                std::slice::from_raw_parts(artwork_out.pixels, selected.pixels.len()),
+                selected.pixels
+            );
+            rpodlib_encoded_preview_free(&mut artwork_out);
+            let list =
+                rpodlib_thumb_to_pixbufs(incomplete, path.as_ptr(), generation, std::ptr::null());
+            rpodlib_thumb_free(incomplete);
+            assert!(!list.is_null());
+            assert_eq!(rpodlib_pixbuf_list_count(list), 2);
+            let mut out = std::mem::MaybeUninit::uninit();
+            assert_eq!(rpodlib_pixbuf_list_at(list, 1, out.as_mut_ptr()), 1);
+            let mut out = out.assume_init();
+            assert_eq!((out.width, out.height, out.channels), (2, 2, 3));
+            let saved = out.pixels;
+            assert_eq!(rpodlib_pixbuf_list_at(list, 2, &mut out), 0);
+            assert_eq!(out.pixels, saved);
+            rpodlib_pixbuf_list_free(list);
+            assert_eq!(std::slice::from_raw_parts(out.pixels, 12), all[1].pixels);
+            rpodlib_encoded_preview_free(&mut out);
+            assert_eq!(
+                rpodlib_thumb_to_pixbuf_at_size(
+                    handle,
+                    path.as_ptr(),
+                    generation,
+                    std::ptr::null(),
+                    4,
+                    5,
+                    &mut out
+                ),
+                1
+            );
+            assert_eq!(
+                std::slice::from_raw_parts(out.pixels, selected.pixels.len()),
+                selected.pixels
+            );
+            assert_eq!((out.width, out.height, out.channels), (4, 4, 3));
+            let saved = out.pixels;
+            assert_eq!(
+                rpodlib_thumb_to_pixbuf_at_size(
+                    handle,
+                    std::ptr::null(),
+                    generation,
+                    std::ptr::null(),
+                    4,
+                    5,
+                    &mut out
+                ),
+                0
+            );
+            assert_eq!(out.pixels, saved);
+            rpodlib_encoded_preview_free(&mut out);
+            let empty = thumb_into_ptr(Thumb::ipod_new());
+            let empty_list =
+                rpodlib_thumb_to_pixbufs(empty, path.as_ptr(), generation, std::ptr::null());
+            assert!(!empty_list.is_null());
+            assert_eq!(rpodlib_pixbuf_list_count(empty_list), 0);
+            rpodlib_pixbuf_list_free(empty_list);
+            rpodlib_thumb_free(empty);
+        }
         let preview = |w, h, out| unsafe {
             rpodlib_thumb_ipod_preview(
                 handle,
@@ -9869,11 +10401,28 @@ mod tests_thumb_ffi {
                 out,
             )
         };
+        let preview_at = |index, out| unsafe {
+            rpodlib_thumb_ipod_preview_at(
+                handle,
+                index,
+                path.as_ptr(),
+                IpodGeneration::Touch1.as_libgpod_value(),
+                std::ptr::null(),
+                out,
+            )
+        };
         let mut out = std::mem::MaybeUninit::uninit();
         assert_eq!(preview(0, 0, out.as_mut_ptr()), 1);
         let mut rgb = unsafe { out.assume_init() };
         assert_eq!((rgb.width, rgb.height), (1, 1));
         assert_eq!(unsafe { *rgb.pixels }, 248);
+        unsafe { rpodlib_rgb_free(&mut rgb) };
+        assert_eq!(preview_at(1, &mut rgb), 1);
+        assert_eq!((rgb.width, rgb.height), (2, 2));
+        assert_eq!(unsafe { *rgb.pixels.add(2) }, 248);
+        let indexed_pixels = rgb.pixels;
+        assert_eq!(preview_at(2, &mut rgb), 0);
+        assert_eq!(rgb.pixels, indexed_pixels);
         unsafe { rpodlib_rgb_free(&mut rgb) };
         assert_eq!(preview(4, 5, &mut rgb), 1);
         assert_eq!((rgb.width, rgb.height), (4, 4));
@@ -10177,6 +10726,34 @@ pub unsafe extern "C" fn rpodlib_itunesdb_track_get_thumbnail(
     })
 }
 
+/// Retrieve the full-color preview associated with a track.
+///
+/// # Safety
+/// db must be null or a live database with shared access. Non-null out must
+/// point to separate writable result storage.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_itunesdb_track_get_thumbnail_pixbuf(
+    db: *const RpodlibItunesDb,
+    track_id: u32,
+    width: i32,
+    height: i32,
+    out: *mut RpodlibEncodedPreview,
+) -> i32 {
+    catching_opt(-1, || {
+        if out.is_null() {
+            return None;
+        }
+        // SAFETY: the C caller supplies a live database handle or null.
+        let db = unsafe { ptr_to_itunesdb(db) }?;
+        let Some(pixels) = db.track_get_thumbnail(track_id, width, height).ok()? else {
+            return Some(0);
+        };
+        // SAFETY: out is non-null and the caller provides separate storage.
+        unsafe { out.write(owned_encoded_preview(Arc::unwrap_or_clone(pixels))) };
+        Some(1)
+    })
+}
+
 /// One batch result. Status is 1 for an owned RGB buffer, 0 for absent
 /// artwork or track, and -1 for an invalid request or retrieval error.
 #[repr(C)]
@@ -10439,6 +11016,30 @@ pub unsafe extern "C" fn rpodlib_itunesdb_track_set_thumbnails_from_data(
         } else {
             0
         })
+    })
+}
+
+/// Associate a snapshot of a borrowed GdkPixbuf with a track for previews and writes.
+///
+/// # Safety
+/// db must be null or a live database with exclusive access. pixbuf must be
+/// null or a live 8-bit RGB/RGBA GdkPixbuf with stable pixels during the call.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_itunesdb_track_set_thumbnails_from_pixbuf(
+    db: *mut RpodlibItunesDb,
+    track_id: u32,
+    pixbuf: *const std::ffi::c_void,
+) -> i32 {
+    catching_opt(0, || {
+        let pixbuf = std::ptr::NonNull::new(pixbuf.cast_mut())?;
+        // SAFETY: the C caller supplies exclusive access to a live database.
+        let db = unsafe { ptr_to_itunesdb_mut(db) }?;
+        let track = db.tracks.iter_mut().find(|t| t.id == track_id)?;
+        let processor = crate::image::GdkThumbnailProcessor::from_environment().ok()?;
+        // SAFETY: the C caller supplies a matching GdkPixbuf with stable pixels.
+        let thumb = unsafe { processor.snapshot_pixbuf(pixbuf) }.ok()?;
+        track.set_pixbuf_thumbnail(thumb).ok()?;
+        Some(1)
     })
 }
 
@@ -11564,6 +12165,29 @@ pub unsafe extern "C" fn rpodlib_photodb_add_photo_from_data(
     })
 }
 
+/// Add a pending pixbuf-backed photo and return its index, or SIZE_MAX on error.
+///
+/// # Safety
+/// db must be null or a live database with unique access. pixbuf must be
+/// null or a live 8-bit RGB/RGBA GdkPixbuf with stable pixels during the call.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_photodb_add_photo_from_pixbuf(
+    db: *mut RpodlibPhotoDb,
+    pixbuf: *const std::ffi::c_void,
+    position: i32,
+    rotation: u32,
+) -> usize {
+    catching_opt(usize::MAX, || {
+        let pixbuf = std::ptr::NonNull::new(pixbuf.cast_mut())?;
+        // SAFETY: the C caller supplies unique access to a live DB or null.
+        let db = unsafe { ptr_to_photodb_mut(db) }?;
+        let processor = crate::image::GdkThumbnailProcessor::from_environment().ok()?;
+        // SAFETY: the C caller provides a matching pixbuf with stable pixels.
+        let mut thumb = unsafe { processor.snapshot_pixbuf(pixbuf) }.ok()?;
+        thumb.set_rotation(rotation);
+        db.add_pending_photo(thumb, position).ok()
+    })
+}
 /// Serialize a PhotoDB to a binary blob.
 ///
 /// On success writes the number of bytes to `*out_len` and returns a

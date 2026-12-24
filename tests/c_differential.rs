@@ -11,7 +11,10 @@ use rpodlib::image::{
     rotate_thumbnail_pixels, thumbnail_scale_plan, IthmbBuilder, IthmbKind, PixelLayout,
     ThumbnailPixels, ThumbnailRotation,
 };
-use rpodlib::{ArtworkFormat, DeviceCapabilities, IpodGeneration, ItunesDb, ThumbFormat, Track};
+use rpodlib::{
+    ArtworkFormat, DeviceCapabilities, IpodGeneration, IpodThumbItem, ItunesDb, Thumb, ThumbFormat,
+    Track,
+};
 
 fn oracle_path() -> &'static PathBuf {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
@@ -92,6 +95,37 @@ fn thumbnail_scale_geometry_matches_c() {
     assert_eq!(std::str::from_utf8(&c).unwrap().replace('\r', ""), expected);
 }
 
+#[test]
+fn stored_preview_order_matches_c() {
+    let caps = DeviceCapabilities::new(IpodGeneration::Touch1);
+    let record = [0; 6160];
+    for readable in [b"10101", b"00110", b"11111", b"00000"] {
+        let thumb = Thumb::Ipod {
+            items: readable
+                .iter()
+                .map(|&valid| IpodThumbItem {
+                    format_id: 3004,
+                    offset: if valid == b'1' {
+                        0
+                    } else {
+                        record.len() as u32
+                    },
+                    size: record.len() as u32,
+                    width: 1,
+                    height: 1,
+                    ..Default::default()
+                })
+                .collect(),
+            rotation: 0,
+        };
+        let indices: Vec<_> = thumb
+            .ipod_previews_with(&caps, |_| Ok(std::io::Cursor::new(&record)))
+            .map(|(index, _)| index as u8)
+            .collect();
+        assert_eq!(indices, run_oracle("stored_preview_order", readable));
+    }
+}
+
 fn run_oracle(mode: &str, input: &[u8]) -> Vec<u8> {
     run_oracle_with_glib(mode, input, None)
 }
@@ -105,7 +139,17 @@ fn run_oracle_with_glib(mode: &str, input: &[u8], glib: Option<&std::path::Path>
         .stderr(Stdio::piped());
     if let Some(path) = glib {
         command.env(
-            if mode.starts_with("rotate") || mode == "fit" || mode == "crop" {
+            if mode.starts_with("rotate")
+                || matches!(
+                    mode,
+                    "fit"
+                        | "crop"
+                        | "native_file"
+                        | "native_memory"
+                        | "sized_file"
+                        | "sized_memory"
+                )
+            {
                 "RPODLIB_GDK_PIXBUF_PATH"
             } else {
                 "RPODLIB_GLIB_PATH"
@@ -132,7 +176,773 @@ fn run_oracle_with_glib(mode: &str, input: &[u8], glib: Option<&std::path::Path>
         result.status.code(),
         String::from_utf8_lossy(&result.stderr)
     );
+    if mode == "sized_file" && result.stdout.is_empty() {
+        eprintln!("C sized_file: {}", String::from_utf8_lossy(&result.stderr));
+    }
     result.stdout
+}
+
+/// SAFETY: handle must be a live thumbnail. The expected pixels are owned.
+unsafe fn check_unified_c_preview(
+    handle: *const rpodlib::ffi::RpodlibThumb,
+    size: Option<(i32, i32)>,
+    expected: &rpodlib::image::OwnedThumbnailPixels,
+) {
+    use rpodlib::ffi::{
+        rpodlib_artwork_free, rpodlib_artwork_get_pixbuf, rpodlib_artwork_new,
+        rpodlib_artwork_set_thumb, rpodlib_encoded_preview_free, rpodlib_pixbuf_list_at,
+        rpodlib_pixbuf_list_count, rpodlib_pixbuf_list_free, rpodlib_thumb_duplicate,
+        rpodlib_thumb_to_pixbuf_at_size, rpodlib_thumb_to_pixbufs, RpodlibEncodedPreview,
+    };
+    let mut out = std::mem::MaybeUninit::<RpodlibEncodedPreview>::uninit();
+    // SAFETY: the live non-device thumbnail does not require device arguments;
+    // out is distinct writable storage. List entries own their copied pixels.
+    unsafe {
+        if let Some((width, height)) = size {
+            assert_eq!(
+                rpodlib_thumb_to_pixbuf_at_size(
+                    handle,
+                    std::ptr::null(),
+                    -99,
+                    std::ptr::null(),
+                    width,
+                    height,
+                    out.as_mut_ptr()
+                ),
+                1
+            );
+        } else {
+            let list = rpodlib_thumb_to_pixbufs(handle, std::ptr::null(), -99, std::ptr::null());
+            assert!(!list.is_null());
+            assert_eq!(rpodlib_pixbuf_list_count(list), 1);
+            assert_eq!(rpodlib_pixbuf_list_at(list, 0, out.as_mut_ptr()), 1);
+            rpodlib_pixbuf_list_free(list);
+        }
+        let mut out = out.assume_init();
+        let channels = if expected.layout == PixelLayout::Rgb {
+            3
+        } else {
+            4
+        };
+        assert_eq!(
+            (out.width, out.height, out.channels),
+            (expected.width, expected.height, channels)
+        );
+        assert_eq!(
+            std::slice::from_raw_parts(out.pixels, expected.pixels.len()),
+            expected.pixels
+        );
+        rpodlib_encoded_preview_free(&mut out);
+        let artwork = rpodlib_artwork_new();
+        assert_eq!(
+            rpodlib_artwork_get_pixbuf(
+                artwork,
+                std::ptr::null(),
+                -99,
+                std::ptr::null(),
+                -1,
+                -1,
+                &mut out
+            ),
+            0
+        );
+        rpodlib_artwork_set_thumb(artwork, rpodlib_thumb_duplicate(handle));
+        let (width, height) = size.unwrap_or((-1, -1));
+        assert_eq!(
+            rpodlib_artwork_get_pixbuf(
+                artwork,
+                std::ptr::null(),
+                -99,
+                std::ptr::null(),
+                width,
+                height,
+                &mut out
+            ),
+            1
+        );
+        rpodlib_artwork_free(artwork);
+        assert_eq!(
+            (out.width, out.height, out.channels),
+            (expected.width, expected.height, channels)
+        );
+        assert_eq!(
+            std::slice::from_raw_parts(out.pixels, expected.pixels.len()),
+            expected.pixels
+        );
+        rpodlib_encoded_preview_free(&mut out);
+    }
+}
+
+fn check_encoded_previews(
+    processor: &rpodlib::image::GdkThumbnailProcessor,
+    gdk: &std::path::Path,
+    png: &[u8],
+    expected_channels: usize,
+) {
+    use rpodlib::ffi::{
+        rpodlib_encoded_preview_free, rpodlib_thumb_encoded_preview,
+        rpodlib_thumb_encoded_preview_at_size, rpodlib_thumb_free, rpodlib_thumb_new_from_data,
+        rpodlib_thumb_new_from_file, rpodlib_thumb_to_pixbuf_at_size, rpodlib_thumb_to_pixbufs,
+        RpodlibEncodedPreview,
+    };
+    let context = rpodlib::ThumbnailPreviewContext {
+        processor: Some(processor),
+        ..Default::default()
+    };
+    let path = std::env::temp_dir().join(format!("rpod-preview-étude-{}.png", std::process::id()));
+    std::fs::write(&path, png).unwrap();
+    let mut file = Thumb::new_from_file(&path);
+    let mut memory = Thumb::new_from_data(png);
+    file.set_rotation(90);
+    memory.set_rotation(270);
+    for (thumb, mode, input) in [
+        (file, "native_file", path.to_str().unwrap().as_bytes()),
+        (memory, "native_memory", png),
+    ] {
+        let mut db = ItunesDb::new();
+        db.tracks.push(Track {
+            id: 1,
+            pending_artwork: Some(thumb.clone()),
+            ..Default::default()
+        });
+        let expected = run_oracle_with_glib(mode, input, Some(gdk));
+        let pixels = thumb.encoded_preview(processor).unwrap();
+        let channels = match pixels.layout {
+            PixelLayout::Rgb => 3,
+            PixelLayout::Rgba => 4,
+        };
+        assert_eq!(
+            [pixels.width, pixels.height, channels],
+            [
+                expected[0] as usize,
+                expected[1] as usize,
+                expected[2] as usize
+            ]
+        );
+        assert_eq!(channels, expected_channels);
+        assert_eq!(pixels.pixels, expected[3..]);
+        let all = thumb.to_pixbufs(context).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(*all[0], pixels);
+
+        let filename = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        let mut out = RpodlibEncodedPreview {
+            pixels: std::ptr::null_mut(),
+            width: 0,
+            height: 0,
+            channels: 0,
+        };
+        // SAFETY: the C inputs are live for each call and out has separate
+        // storage. Successful output owns its bytes independently of the thumb.
+        unsafe {
+            let handle = if mode == "native_file" {
+                rpodlib_thumb_new_from_file(filename.as_ptr())
+            } else {
+                rpodlib_thumb_new_from_data(png.as_ptr(), png.len())
+            };
+            assert!(!handle.is_null());
+            check_unified_c_preview(handle, None, &pixels);
+            let sized_mode = if mode == "native_file" {
+                "sized_file"
+            } else {
+                "sized_memory"
+            };
+            for (width, height) in [(5, 2), (1, 1), (12, 14), (0, 3), (3, -1), (-1, -2)] {
+                let mut request = format!("{width} {height}\n").into_bytes();
+                request.extend_from_slice(input);
+                let expected = run_oracle_with_glib(sized_mode, &request, Some(gdk));
+                assert!(
+                    !expected.is_empty(),
+                    "C {sized_mode} returned no preview for {width}x{height}"
+                );
+                let preview = thumb
+                    .encoded_preview_at_size(processor, width, height)
+                    .unwrap();
+                assert_eq!(
+                    *db.track_get_thumbnail(1, width, height).unwrap().unwrap(),
+                    preview
+                );
+                if width >= -1 && height >= -1 {
+                    let rgb = db.track_thumbnail(1, width, height).unwrap().unwrap();
+                    let expected_rgb: Vec<_> = preview
+                        .pixels
+                        .chunks_exact(channels)
+                        .flat_map(|pixel| pixel[..3].iter().copied())
+                        .collect();
+                    assert_eq!((rgb.width, rgb.height), (preview.width, preview.height));
+                    assert_eq!(rgb.pixels, expected_rgb);
+                }
+                assert_eq!(
+                    *thumb.to_pixbuf_at_size(context, width, height).unwrap(),
+                    preview
+                );
+                check_unified_c_preview(handle, Some((width, height)), &preview);
+                if (width, height) == (5, 2) && pixels.width == pixels.height {
+                    let expected_width = if mode == "native_file" { 2 } else { 5 };
+                    assert_eq!((preview.width, preview.height), (expected_width, 2));
+                }
+                assert_eq!(
+                    (preview.width, preview.height, preview.layout),
+                    (expected[0] as usize, expected[1] as usize, pixels.layout)
+                );
+                assert_eq!(channels, expected[2] as usize);
+                assert_eq!(preview.pixels, expected[3..]);
+                assert_eq!(
+                    rpodlib_thumb_encoded_preview_at_size(handle, width, height, &mut out),
+                    1
+                );
+                assert_eq!(
+                    (out.width, out.height, out.channels),
+                    (preview.width, preview.height, channels)
+                );
+                let saved = out.pixels;
+                assert_eq!(
+                    rpodlib_thumb_encoded_preview_at_size(handle, -2, 3, &mut out),
+                    0
+                );
+                assert_eq!(
+                    rpodlib_thumb_encoded_preview_at_size(handle, 4097, 4096, &mut out),
+                    0
+                );
+                assert_eq!(
+                    (out.pixels, out.width, out.height, out.channels),
+                    (saved, preview.width, preview.height, channels)
+                );
+                assert_eq!(
+                    std::slice::from_raw_parts(out.pixels, preview.pixels.len()),
+                    &expected[3..]
+                );
+                rpodlib_encoded_preview_free(&mut out);
+            }
+            assert_eq!(rpodlib_thumb_encoded_preview(handle, &mut out), 1);
+            rpodlib_thumb_free(handle);
+            assert_eq!(
+                [out.width, out.height, out.channels],
+                [pixels.width, pixels.height, channels]
+            );
+            assert_eq!(rpodlib_thumb_encoded_preview(std::ptr::null(), &mut out), 0);
+            let invalid = b"invalid image";
+            let handle = rpodlib_thumb_new_from_data(invalid.as_ptr(), invalid.len());
+            let original = out.pixels;
+            assert_eq!(rpodlib_thumb_encoded_preview(handle, &mut out), 0);
+            assert_eq!(
+                rpodlib_thumb_encoded_preview_at_size(handle, 5, 2, &mut out),
+                0
+            );
+            assert!(
+                rpodlib_thumb_to_pixbufs(handle, std::ptr::null(), -99, std::ptr::null()).is_null()
+            );
+            assert_eq!(
+                rpodlib_thumb_to_pixbuf_at_size(
+                    handle,
+                    std::ptr::null(),
+                    -99,
+                    std::ptr::null(),
+                    5,
+                    2,
+                    &mut out
+                ),
+                0
+            );
+            assert_eq!(out.pixels, original);
+            rpodlib_thumb_free(handle);
+            assert_eq!(
+                std::slice::from_raw_parts(out.pixels, pixels.pixels.len()),
+                pixels.pixels
+            );
+            rpodlib_encoded_preview_free(&mut out);
+            assert!(out.pixels.is_null());
+            assert_eq!([out.width, out.height, out.channels], [0, 0, 0]);
+            rpodlib_encoded_preview_free(&mut out);
+        }
+    }
+    std::fs::remove_file(&path).unwrap();
+    assert!(
+        run_oracle_with_glib("native_file", path.to_str().unwrap().as_bytes(), Some(gdk))
+            .is_empty()
+    );
+    assert!(run_oracle_with_glib("native_memory", b"invalid image", Some(gdk)).is_empty());
+    for thumb in [
+        Thumb::new_from_file(path),
+        Thumb::new_from_data(b"invalid image".as_slice()),
+        Thumb::Ipod {
+            items: Vec::new(),
+            rotation: 0,
+        },
+    ] {
+        assert!(thumb.encoded_preview(processor).is_err());
+        assert!(thumb.encoded_preview_at_size(processor, 5, 2).is_err());
+        assert!(thumb.to_pixbufs(context).is_err());
+        assert!(thumb.to_pixbuf_at_size(context, 5, 2).is_err());
+    }
+}
+
+fn check_pixbuf_previews(
+    processor: &rpodlib::image::GdkThumbnailProcessor,
+    gdk: &std::path::Path,
+    gobject: &std::path::Path,
+) {
+    use rpodlib::ffi::{
+        rpodlib_artwork_artwork_size, rpodlib_artwork_creation_date,
+        rpodlib_artwork_duplicate_thumb, rpodlib_artwork_free, rpodlib_artwork_get_pixbuf,
+        rpodlib_artwork_new, rpodlib_artwork_set_thumb_from_data,
+        rpodlib_artwork_set_thumb_from_pixbuf, rpodlib_encoded_preview_free,
+        rpodlib_itunesdb_add_track, rpodlib_itunesdb_free, rpodlib_itunesdb_new,
+        rpodlib_itunesdb_track_get_thumbnail, rpodlib_itunesdb_track_get_thumbnail_pixbuf,
+        rpodlib_itunesdb_track_set_thumbnails_from_pixbuf, rpodlib_photodb_add_photo_from_pixbuf,
+        rpodlib_photodb_free, rpodlib_photodb_parse_from_mountpoint,
+        rpodlib_photodb_write_to_mountpoint, rpodlib_rgb_free, rpodlib_thumb_duplicate,
+        rpodlib_thumb_encoded_preview, rpodlib_thumb_free, rpodlib_thumb_new_from_pixbuf,
+        rpodlib_thumb_pixbuf_preview_at_size, rpodlib_thumb_rotation, rpodlib_thumb_set_rotation,
+        rpodlib_track_new, RpodlibEncodedPreview,
+    };
+    use std::ffi::{c_int, c_void};
+    let context = rpodlib::ThumbnailPreviewContext {
+        processor: Some(processor),
+        ..Default::default()
+    };
+
+    type NewFromData = unsafe extern "C" fn(
+        *const u8,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        Option<unsafe extern "C" fn(*mut u8, *mut c_void)>,
+        *mut c_void,
+    ) -> *mut c_void;
+
+    // SAFETY: the paths identify the trusted libraries already loaded by the
+    // processor. The source buffer stays live until its GdkPixbuf is released.
+    unsafe {
+        let gdk_library = libloading::Library::new(gdk).unwrap();
+        let gobject_library = libloading::Library::new(gobject).unwrap();
+        let create = gdk_library
+            .get::<NewFromData>(b"gdk_pixbuf_new_from_data\0")
+            .unwrap();
+        let unref = gobject_library
+            .get::<unsafe extern "C" fn(*mut c_void)>(b"g_object_unref\0")
+            .unwrap();
+        let set_option = gdk_library
+            .get::<unsafe extern "C" fn(
+                *mut c_void,
+                *const std::ffi::c_char,
+                *const std::ffi::c_char,
+            ) -> c_int>(b"gdk_pixbuf_set_option\0")
+            .unwrap();
+        let loader_new = gdk_library
+            .get::<unsafe extern "C" fn() -> *mut c_void>(b"gdk_pixbuf_loader_new\0")
+            .unwrap();
+        let loader_close = gdk_library
+            .get::<unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> c_int>(
+                b"gdk_pixbuf_loader_close\0",
+            )
+            .unwrap();
+        assert!(rpodlib_thumb_new_from_pixbuf(std::ptr::null()).is_null());
+        for (channels, mode) in [(3, "rotate-native-rgb"), (4, "rotate-native")] {
+            let mut source = [
+                1, 0, 0, 11, 2, 0, 0, 12, 9, 9, 9, 9, 3, 0, 0, 13, 4, 0, 0, 14, 9, 9, 9, 9, 5, 0,
+                0, 15, 6, 0, 0, 16, 9, 9, 9, 9,
+            ];
+            let pixbuf = create(
+                source.as_ptr(),
+                0,
+                i32::from(channels == 4),
+                8,
+                2,
+                3,
+                12,
+                None,
+                std::ptr::null_mut(),
+            );
+            assert!(!pixbuf.is_null());
+            assert_ne!(
+                set_option(pixbuf, c"orientation".as_ptr(), c"6".as_ptr()),
+                0
+            );
+            let artwork = rpodlib_artwork_new();
+            assert!(!artwork.is_null());
+            assert_eq!(
+                rpodlib_artwork_set_thumb_from_data(artwork, [7u8].as_ptr(), 1),
+                1
+            );
+            let now = || {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+            };
+            let before = now();
+            let mode_metadata = if channels == 3 {
+                "rotate-artwork-metadata-rgb"
+            } else {
+                "rotate-artwork-metadata"
+            };
+            let metadata = run_oracle_with_glib(mode_metadata, &[], Some(gdk));
+            let values: Vec<i64> = std::str::from_utf8(&metadata)
+                .unwrap()
+                .split_whitespace()
+                .map(|value| value.parse().unwrap())
+                .collect();
+            assert_eq!(values.len(), 2);
+            for rotation in [0, 180, 270, 90] {
+                assert_eq!(
+                    rpodlib_artwork_set_thumb_from_pixbuf(artwork, pixbuf, rotation),
+                    1
+                );
+                let attached = rpodlib_artwork_duplicate_thumb(artwork);
+                assert!(!attached.is_null());
+                assert_eq!(rpodlib_thumb_rotation(attached), rotation);
+                rpodlib_thumb_free(attached);
+            }
+            let date = rpodlib_artwork_creation_date(artwork);
+            let size = rpodlib_artwork_artwork_size(artwork);
+            let after = now();
+            assert_eq!(i64::from(size), values[0]);
+            assert!((before..=after).contains(&values[1]));
+            assert!((before..=after).contains(&(date - 2_082_844_800)));
+            assert_eq!(
+                rpodlib_artwork_set_thumb_from_pixbuf(artwork, std::ptr::null(), 0),
+                0
+            );
+            assert_eq!(
+                rpodlib_artwork_set_thumb_from_pixbuf(artwork, pixbuf, 42),
+                0
+            );
+            let wrong_object = loader_new();
+            assert!(!wrong_object.is_null());
+            assert_eq!(
+                rpodlib_artwork_set_thumb_from_pixbuf(artwork, wrong_object, 0),
+                0
+            );
+            loader_close(wrong_object, std::ptr::null_mut());
+            unref(wrong_object);
+            assert_eq!(rpodlib_artwork_creation_date(artwork), date);
+            assert_eq!(rpodlib_artwork_artwork_size(artwork), size);
+            let attached = rpodlib_artwork_duplicate_thumb(artwork);
+            assert_eq!(rpodlib_thumb_rotation(attached), 90);
+            rpodlib_thumb_free(attached);
+            let thumb = rpodlib_thumb_new_from_pixbuf(pixbuf);
+            assert!(!thumb.is_null());
+            let db = rpodlib_itunesdb_new();
+            let track_id = rpodlib_itunesdb_add_track(db, rpodlib_track_new(), 0, -1);
+            assert_ne!(track_id, 0);
+            assert_eq!(
+                rpodlib_itunesdb_track_set_thumbnails_from_pixbuf(db, track_id, pixbuf),
+                1
+            );
+            let root = std::env::temp_dir().join(format!(
+                "rpod-pixbuf-photo-write-{}-{channels}",
+                std::process::id()
+            ));
+            let device = root.join("iPod_Control/Device");
+            let photos = root.join("Photos");
+            std::fs::create_dir_all(&device).unwrap();
+            std::fs::create_dir_all(photos.join("Thumbs")).unwrap();
+            std::fs::write(device.join("SysInfoExtended"), r#"<?xml version="1.0"?><plist version="1.0"><dict>
+              <key>ImageSpecifications</key><array><dict>
+              <key>FormatId</key><integer>10</integer><key>RenderWidth</key><integer>3</integer>
+              <key>RenderHeight</key><integer>2</integer><key>PixelFormat</key><string>4C353635</string>
+              </dict></array></dict></plist>"#).unwrap();
+            let path = std::ffi::CString::new(root.to_str().unwrap()).unwrap();
+            let photo_db = rpodlib_photodb_parse_from_mountpoint(path.as_ptr());
+            assert!(!photo_db.is_null());
+            assert_eq!(
+                rpodlib_photodb_add_photo_from_pixbuf(photo_db, pixbuf, -1, 0),
+                0
+            );
+            assert_eq!(
+                rpodlib_photodb_add_photo_from_pixbuf(photo_db, pixbuf, -1, 90),
+                1
+            );
+            assert_eq!(
+                rpodlib_photodb_add_photo_from_pixbuf(photo_db, pixbuf, -1, 42),
+                usize::MAX
+            );
+            unref(pixbuf);
+            source.fill(0);
+            let target = photos.join("Photo Database");
+            std::fs::create_dir(&target).unwrap();
+            assert_eq!(rpodlib_photodb_write_to_mountpoint(photo_db), 0);
+            std::fs::remove_dir(&target).unwrap();
+            assert_eq!(rpodlib_photodb_write_to_mountpoint(photo_db), 1);
+            rpodlib_photodb_free(photo_db);
+            let duplicate = rpodlib_thumb_duplicate(thumb);
+            assert!(!duplicate.is_null());
+            rpodlib_thumb_free(thumb);
+            rpodlib_thumb_set_rotation(duplicate, 90);
+            let mut out = std::mem::MaybeUninit::<RpodlibEncodedPreview>::uninit();
+            assert_eq!(
+                rpodlib_thumb_encoded_preview(duplicate, out.as_mut_ptr()),
+                1
+            );
+            let mut out = out.assume_init();
+            assert_eq!((out.width, out.height, out.channels), (2, 3, channels));
+            let expected = run_oracle_with_glib(mode, &[], Some(gdk));
+            let actual = std::slice::from_raw_parts(out.pixels, 2 * 3 * channels);
+            assert_eq!(actual, expected);
+            rpodlib_encoded_preview_free(&mut out);
+            assert_eq!(
+                rpodlib_artwork_get_pixbuf(
+                    artwork,
+                    std::ptr::null(),
+                    -99,
+                    std::ptr::null(),
+                    -1,
+                    -1,
+                    &mut out
+                ),
+                1
+            );
+            rpodlib_artwork_free(artwork);
+            assert_eq!((out.width, out.height, out.channels), (2, 3, channels));
+            assert_eq!(
+                std::slice::from_raw_parts(out.pixels, expected.len()),
+                expected
+            );
+            rpodlib_encoded_preview_free(&mut out);
+
+            let mut rust_thumb = Thumb::new_from_pixels(rpodlib::image::OwnedThumbnailPixels {
+                pixels: expected,
+                width: 2,
+                height: 3,
+                layout: if channels == 3 {
+                    PixelLayout::Rgb
+                } else {
+                    PixelLayout::Rgba
+                },
+            })
+            .unwrap();
+            rust_thumb.set_rotation(90);
+            let mut expected_writer = IthmbBuilder::new(
+                ArtworkFormat {
+                    format_id: 10,
+                    width: 3,
+                    height: 2,
+                    format: ThumbFormat::Rgb565Le,
+                    padding: 0,
+                    crop: false,
+                    rotation: 0,
+                    back_color: [0; 4],
+                    display_width: 0,
+                    interlaced: false,
+                    color_adjustment: 0,
+                    gamma: 1.0,
+                    associated_format: 0,
+                    row_bytes_alignment: 0,
+                },
+                1,
+                IthmbKind::Photo,
+            )
+            .unwrap();
+            let written = rpodlib::PhotoDb::parse_from_mountpoint(&root).unwrap();
+            assert_eq!(written.photos.len(), 2);
+            for (photo, rotation) in written.photos.iter().zip([270, 90]) {
+                assert_eq!(photo.artwork_size, 36);
+                rust_thumb.set_rotation(rotation);
+                let expected_item = expected_writer.push_thumb(processor, &rust_thumb).unwrap();
+                let actual = &photo.thumbnail.as_ref().unwrap().ipod_items()[0];
+                assert_eq!(
+                    (actual.width, actual.height, actual.size, actual.offset),
+                    (
+                        expected_item.width,
+                        expected_item.height,
+                        expected_item.size,
+                        expected_item.offset
+                    )
+                );
+            }
+            assert_eq!(
+                std::fs::read(photos.join("Thumbs/F10_1.ithmb")).unwrap(),
+                expected_writer.as_bytes()
+            );
+            std::fs::remove_dir_all(&root).unwrap();
+            rust_thumb.set_rotation(90);
+            let original = rust_thumb.pixbuf_preview().unwrap();
+            let all = rust_thumb.to_pixbufs(context).unwrap();
+            assert_eq!(all.len(), 1);
+            assert!(std::sync::Arc::ptr_eq(&all[0], &original));
+            check_unified_c_preview(duplicate, None, &original);
+            let sized_mode = if channels == 3 {
+                "rotate-pixbuf-size-rgb"
+            } else {
+                "rotate-pixbuf-size"
+            };
+            for (width, height) in [(5, 2), (1, 2), (2, 3), (0, 4), (4, -1), (-1, -2)] {
+                let dimensions = format!("{width} {height}");
+                let expected = run_oracle_with_glib(sized_mode, dimensions.as_bytes(), Some(gdk));
+                let expected_dims = (
+                    expected[0] as usize,
+                    expected[1] as usize,
+                    expected[2] as usize,
+                );
+                let pixels = rust_thumb
+                    .pixbuf_preview_at_size(processor, width, height)
+                    .unwrap();
+                assert_eq!(
+                    *rust_thumb
+                        .to_pixbuf_at_size(context, width, height)
+                        .unwrap(),
+                    *pixels
+                );
+                check_unified_c_preview(duplicate, Some((width, height)), &pixels);
+                assert_eq!((pixels.width, pixels.height, channels), expected_dims);
+                assert_eq!(pixels.pixels, expected[3..]);
+                let context_artwork = rpodlib::Artwork {
+                    thumbnail: Some(rust_thumb.clone()),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    *context_artwork
+                        .get_pixbuf(context, width, height)
+                        .unwrap()
+                        .unwrap(),
+                    *pixels
+                );
+                let mut color = std::mem::MaybeUninit::uninit();
+                assert_eq!(
+                    rpodlib_itunesdb_track_get_thumbnail_pixbuf(
+                        db,
+                        track_id,
+                        width,
+                        height,
+                        color.as_mut_ptr()
+                    ),
+                    1
+                );
+                let mut color = color.assume_init();
+                assert_eq!((color.width, color.height, color.channels), expected_dims);
+                assert_eq!(
+                    std::slice::from_raw_parts(color.pixels, pixels.pixels.len()),
+                    pixels.pixels
+                );
+                rpodlib_encoded_preview_free(&mut color);
+                if width >= -1 && height >= -1 {
+                    let mut rgb = std::mem::MaybeUninit::uninit();
+                    assert_eq!(
+                        rpodlib_itunesdb_track_get_thumbnail(
+                            db,
+                            track_id,
+                            width,
+                            height,
+                            rgb.as_mut_ptr()
+                        ),
+                        1
+                    );
+                    let mut rgb = rgb.assume_init();
+                    let expected_rgb: Vec<_> = pixels
+                        .pixels
+                        .chunks_exact(channels)
+                        .flat_map(|p| p[..3].iter().copied())
+                        .collect();
+                    assert_eq!((rgb.width, rgb.height), (pixels.width, pixels.height));
+                    assert_eq!(
+                        std::slice::from_raw_parts(rgb.pixels, expected_rgb.len()),
+                        expected_rgb
+                    );
+                    rpodlib_rgb_free(&mut rgb);
+                }
+                assert!(
+                    pixels.layout
+                        == if channels == 3 {
+                            PixelLayout::Rgb
+                        } else {
+                            PixelLayout::Rgba
+                        }
+                );
+                assert_eq!(
+                    rpodlib_thumb_pixbuf_preview_at_size(duplicate, width, height, &mut out),
+                    1
+                );
+                assert_eq!((out.width, out.height, out.channels), expected_dims);
+                let original = out.pixels;
+                assert_eq!(
+                    rpodlib_thumb_pixbuf_preview_at_size(duplicate, -2, 3, &mut out),
+                    0
+                );
+                assert_eq!(out.pixels, original);
+                assert_eq!(
+                    std::slice::from_raw_parts(out.pixels, pixels.pixels.len()),
+                    &expected[3..]
+                );
+                rpodlib_encoded_preview_free(&mut out);
+            }
+            rpodlib_thumb_free(duplicate);
+            rpodlib_itunesdb_free(db);
+        }
+    }
+}
+
+fn check_pixbuf_sparse_rotation(processor: &rpodlib::image::GdkThumbnailProcessor, png: &[u8]) {
+    let root = std::env::temp_dir().join(format!("rpod-pixbuf-sparse-{}", std::process::id()));
+    let control = root.join("iPod_Control");
+    for folder in ["iTunes", "Device", "Artwork"] {
+        std::fs::create_dir_all(control.join(folder)).unwrap();
+    }
+    std::fs::write(
+        control.join("Device/SysInfoExtended"),
+        r#"<?xml version="1.0"?><plist version="1.0"><dict>
+      <key>SQLiteDB</key><false/><key>DBVersion</key><integer>2</integer>
+      <key>SupportsSparseArtwork</key><true/>
+      <key>FireWireGUID</key><string>00112233445566778899aabbccddeeff00112233</string>
+      <key>AlbumArt</key><array><dict>
+      <key>FormatId</key><integer>1</integer><key>RenderWidth</key><integer>4</integer>
+      <key>RenderHeight</key><integer>4</integer><key>PixelFormat</key><string>4C353635</string>
+      <key>Crop</key><true/></dict></array></dict></plist>"#,
+    )
+    .unwrap();
+    let pixels = Thumb::new_from_data(png)
+        .encoded_preview(processor)
+        .unwrap();
+    let mut db = ItunesDb::new();
+    db.mountpoint = Some(root.clone());
+    db.playlists.push(rpodlib::Playlist {
+        id: 7,
+        name: "Device".into(),
+        is_master: true,
+        track_ids: vec![1, 2, 3, 4],
+        is_podcast: false,
+        sort_order: 0,
+        timestamp: 0,
+        is_spl: false,
+        spl_pref: None,
+        spl_rules: None,
+        mhsd5_type: None,
+    });
+    for id in 1..=4 {
+        let mut track = Track {
+            id,
+            dbid: u64::from(id) + 100,
+            album: Some(if id == 3 { "Other" } else { "Album" }.into()),
+            ..Default::default()
+        };
+        track.set_thumbnails_from_pixels(pixels.clone()).unwrap();
+        if id == 2 {
+            track.pending_artwork.as_mut().unwrap().set_rotation(90);
+        }
+        db.tracks.push(track);
+    }
+    db.write_to_mountpoint_and_refresh().unwrap();
+    assert!(db
+        .tracks
+        .iter()
+        .all(|track| track.pending_artwork.is_none()));
+    let loaded = ItunesDb::parse_from_mountpoint(&root).unwrap();
+    assert_eq!(
+        loaded
+            .tracks
+            .iter()
+            .map(|track| track.artwork_id)
+            .collect::<Vec<_>>(),
+        [64, 65, 66, 64]
+    );
+    let artwork =
+        rpodlib::parse_photo_db(&std::fs::read(control.join("Artwork/ArtworkDB")).unwrap())
+            .unwrap();
+    assert_eq!(artwork.photos.len(), 3);
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 #[test]
@@ -198,7 +1008,16 @@ fn decoded_and_scaled_pixels_match_c_gdk_pixbuf() {
     // SAFETY: both paths identify the GdkPixbuf and GObject libraries from
     // the same installed distribution (or explicitly configured test paths).
     let processor = unsafe { rpodlib::image::GdkThumbnailProcessor::load(&gdk, &gobject) }.unwrap();
+    check_pixbuf_previews(&processor, &gdk, &gobject);
     let png = include_bytes!("fixtures/thumbnail-tiny.png");
+    check_pixbuf_sparse_rotation(&processor, png);
+    check_encoded_previews(&processor, &gdk, png, 3);
+    check_encoded_previews(
+        &processor,
+        &gdk,
+        include_bytes!("fixtures/thumbnail-alpha.png"),
+        4,
+    );
     for (suffix, order) in [
         ("le", rpodlib::ByteOrder::Little),
         ("be", rpodlib::ByteOrder::Big),
@@ -314,8 +1133,16 @@ fn decoded_and_scaled_pixels_match_c_gdk_pixbuf() {
         assert_eq!(&first[32..], c_thumbnail);
         std::fs::write(thumbdir.join("F10_0.ithmb"), b"orphan during append").unwrap();
         std::fs::write(thumbdir.join("F99_1.ithmb"), b"unrelated").unwrap();
-        db.add_pending_photo(rpodlib::Thumb::new_from_data(png), -1)
-            .unwrap();
+        db.add_pending_photo(
+            Thumb::new_from_pixels(
+                Thumb::new_from_data(png)
+                    .encoded_preview(&processor)
+                    .unwrap(),
+            )
+            .unwrap(),
+            -1,
+        )
+        .unwrap();
         db.write_to_mountpoint().unwrap();
         assert!(!thumbdir.join("F10_0.ithmb").exists());
         assert_eq!(
@@ -696,7 +1523,50 @@ fn decoded_and_scaled_pixels_match_c_gdk_pixbuf() {
             data: png.to_vec(),
             rotation: 90,
         };
-        assert!(writer.push_thumb(&processor, &thumb).unwrap().size > 0);
+        let expected_item = writer.push_thumb(&processor, &thumb).unwrap();
+        assert!(expected_item.size > 0);
+        let mut pixbuf =
+            Thumb::new_from_pixels(thumb.encoded_preview(&processor).unwrap()).unwrap();
+        pixbuf.set_rotation(90);
+        let mut pixbuf_writer = IthmbBuilder::new(format.clone(), 1, IthmbKind::Artwork).unwrap();
+        assert_eq!(
+            pixbuf_writer.push_thumb(&processor, &pixbuf).unwrap(),
+            expected_item
+        );
+        assert_eq!(pixbuf_writer.as_bytes(), writer.as_bytes());
+        let pixbuf_record = rpodlib::Artwork {
+            id: 64,
+            dbid: 42,
+            thumbnail: Some(pixbuf),
+            ..Default::default()
+        };
+        let generated_pixbuf =
+            rpodlib::generate_artwork(&[pixbuf_record], &[format.clone()], &processor).unwrap();
+        assert_eq!(generated_pixbuf.files[0].bytes, writer.as_bytes());
+        let alpha = include_bytes!("fixtures/thumbnail-alpha.png");
+        let c_alpha = run_oracle_with_glib(mode, alpha, Some(&gdk));
+        let alpha_preview = rpodlib::image::OwnedThumbnailPixels {
+            width: c_alpha[0] as usize,
+            height: c_alpha[1] as usize,
+            layout: PixelLayout::Rgba,
+            pixels: c_alpha[3..].to_vec(),
+        };
+        assert_eq!(c_alpha[2], 4);
+        let mut expected_alpha = IthmbBuilder::new(format.clone(), 1, IthmbKind::Artwork).unwrap();
+        let expected_alpha_item = expected_alpha.push(&alpha_preview.as_view()).unwrap();
+        let mut native = Thumb::new_from_pixels(
+            Thumb::new_from_data(alpha)
+                .encoded_preview(&processor)
+                .unwrap(),
+        )
+        .unwrap();
+        native.set_rotation(90);
+        let mut actual_alpha = IthmbBuilder::new(format.clone(), 1, IthmbKind::Artwork).unwrap();
+        assert_eq!(
+            actual_alpha.push_thumb(&processor, &native).unwrap(),
+            expected_alpha_item
+        );
+        assert_eq!(actual_alpha.as_bytes(), expected_alpha.as_bytes());
         let record = rpodlib::Artwork {
             id: 64,
             dbid: 42,
@@ -813,7 +1683,13 @@ fn decoded_and_scaled_pixels_match_c_gdk_pixbuf() {
         title: Some("First".into()),
         ..Default::default()
     };
-    track.set_thumbnails_from_data(png);
+    track
+        .set_thumbnails_from_pixels(
+            Thumb::new_from_data(png)
+                .encoded_preview(&processor)
+                .unwrap(),
+        )
+        .unwrap();
     db.tracks.push(track);
     db.playlists.push(rpodlib::Playlist {
         id: 7,
@@ -1164,7 +2040,13 @@ fn decoded_and_scaled_pixels_match_c_gdk_pixbuf() {
         dbid: 42,
         ..Default::default()
     };
-    plain_track.set_thumbnails_from_data(png);
+    plain_track
+        .set_thumbnails_from_pixels(
+            Thumb::new_from_data(png)
+                .encoded_preview(&processor)
+                .unwrap(),
+        )
+        .unwrap();
     plain.tracks.push(plain_track);
     plain.write_to_mountpoint_and_refresh().unwrap();
     assert_eq!(plain.tracks[0].artwork_id, 64);
@@ -1427,7 +2309,17 @@ fn decoded_and_scaled_pixels_match_c_gdk_pixbuf() {
                 ..Default::default()
             };
             if index < 3 || index == 5 {
-                track.set_thumbnails_from_data(png);
+                if db_version == 2 {
+                    track.set_thumbnails_from_data(png);
+                } else {
+                    track
+                        .set_thumbnails_from_pixels(
+                            Thumb::new_from_data(png)
+                                .encoded_preview(&processor)
+                                .unwrap(),
+                        )
+                        .unwrap();
+                }
             } else {
                 assert!(track.set_thumbnails_from_file(image_path.to_str().unwrap()));
             }
@@ -1986,6 +2878,15 @@ fn decoded_and_scaled_pixels_match_c_gdk_pixbuf() {
             .unwrap();
         assert_eq!((item.width, item.height, item.size), (3, 3, 32));
         let bytes = builder.as_bytes().to_vec();
+        let native = Thumb::new_from_pixels(thumb.encoded_preview(&processor).unwrap()).unwrap();
+        let mut native_builder = IthmbBuilder::new(format.clone(), 1, IthmbKind::Artwork).unwrap();
+        assert_eq!(
+            native_builder
+                .push_thumb_logical_uyvy(&processor, &native, 3, 3)
+                .unwrap(),
+            item
+        );
+        assert_eq!(native_builder.as_bytes(), bytes);
         let record = rpodlib::Artwork {
             id: 64,
             dbid: 42,
@@ -2042,7 +2943,13 @@ fn decoded_and_scaled_pixels_match_c_gdk_pixbuf() {
             std::fs::read(control.join("Artwork/F1_1.ithmb")).unwrap(),
             bytes
         );
-        db.tracks[0].set_thumbnails_from_data(png);
+        db.tracks[0]
+            .set_thumbnails_from_pixels(
+                Thumb::new_from_data(png)
+                    .encoded_preview(&processor)
+                    .unwrap(),
+            )
+            .unwrap();
         db.uyvy_logical_sizes.insert(1, (5, 3));
         assert!(db.write_to_mountpoint_and_refresh().is_err());
         assert!(!control.join("Artwork/F1_2.ithmb").exists());

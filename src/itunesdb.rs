@@ -1574,6 +1574,13 @@ impl ItunesDb {
         enum SparseSource<'a> {
             File(&'a [u8]),
             Memory(&'a [u8]),
+            Pixbuf {
+                bytes: &'a [u8],
+                width: usize,
+                height: usize,
+                has_alpha: bool,
+                rotation: u32,
+            },
         }
         let mut sparse_ids = std::collections::HashMap::new();
         for (track, original) in snapshot.tracks.iter_mut().zip(&self.tracks) {
@@ -1588,6 +1595,19 @@ impl ItunesDb {
                         }
                         crate::artwork::Thumb::Memory { data, .. } => {
                             Some(SparseSource::Memory(data))
+                        }
+                        crate::artwork::Thumb::Pixbuf { pixels, rotation } => {
+                            Some(SparseSource::Pixbuf {
+                                bytes: &pixels.image.pixels,
+                                width: pixels.image.width,
+                                height: pixels.image.height,
+                                has_alpha: pixels.image.layout == crate::image::PixelLayout::Rgba,
+                                rotation: if *rotation == 0 {
+                                    pixels.exif_rotation
+                                } else {
+                                    *rotation
+                                },
+                            })
                         }
                         crate::artwork::Thumb::Ipod { .. } => None,
                     };
@@ -2037,6 +2057,41 @@ impl ItunesDb {
             .map(std::sync::Arc::unwrap_or_clone))
     }
 
+    /// Retrieve a full-color track thumbnail, preserving source alpha.
+    /// The stored-record path uses the normal cached RGB retrieval; pending
+    /// images use the unified thumbnail API directly.
+    pub fn track_get_thumbnail(
+        &self,
+        track_id: u32,
+        width: i32,
+        height: i32,
+    ) -> Result<Option<std::sync::Arc<crate::image::OwnedThumbnailPixels>>> {
+        let Some(source) = self.track_thumbnail_source(track_id)? else {
+            return Ok(None);
+        };
+        use crate::{image::GdkThumbnailProcessor, Thumb, ThumbnailPreviewContext};
+        let processor = match source.as_ref() {
+            Thumb::Ipod { .. } => return self.track_thumbnail_shared(track_id, width, height),
+            Thumb::File { .. } | Thumb::Memory { .. } => {
+                Some(GdkThumbnailProcessor::from_environment()?)
+            }
+            Thumb::Pixbuf { .. } if width > 0 && height > 0 => {
+                Some(GdkThumbnailProcessor::from_environment()?)
+            }
+            _ => None,
+        };
+        source
+            .to_pixbuf_at_size(
+                ThumbnailPreviewContext {
+                    processor: processor.as_ref(),
+                    ..Default::default()
+                },
+                width,
+                height,
+            )
+            .map(Some)
+    }
+
     /// Like [Self::track_thumbnail], but share cached RGB pixels without copying.
     /// The returned snapshot remains valid after eviction, removal or a remount.
     /// Each database retains up to 128 entries and 32 MiB of pixel and source
@@ -2129,7 +2184,20 @@ impl ItunesDb {
                 {
                     return Err(itunes_err("thumbnail request exceeds pixel limit"));
                 }
-                let size = if width > 0 && height > 0 {
+                let size = if let Some(pixels) = thumb.pixbuf_preview() {
+                    let (width, height) = if width > 0 && height > 0 {
+                        (width as usize, height as usize)
+                    } else {
+                        (pixels.width, pixels.height)
+                    };
+                    OutputSize::Native {
+                        output: width
+                            .checked_mul(height)
+                            .and_then(|area| area.checked_mul(3))
+                            .ok_or_else(|| itunes_err("thumbnail byte count overflow"))?,
+                        working: 0,
+                    }
+                } else if width > 0 && height > 0 {
                     OutputSize::AtMost(width as usize * height as usize * 3)
                 } else {
                     OutputSize::Unknown
@@ -4798,6 +4866,30 @@ impl Track {
         self.pending_artwork = Some(crate::artwork::Thumb::new_from_data(data));
         self.has_artwork = 0x01;
         true
+    }
+
+    /// Associate validated full-color pixels with the track for previews and writes.
+    pub fn set_thumbnails_from_pixels(
+        &mut self,
+        pixels: crate::image::OwnedThumbnailPixels,
+    ) -> Result<()> {
+        let thumb = crate::Thumb::new_from_pixels(pixels)?;
+        self.set_pixbuf_thumbnail(thumb)
+    }
+
+    pub(crate) fn set_pixbuf_thumbnail(&mut self, thumb: crate::Thumb) -> Result<()> {
+        let crate::Thumb::Pixbuf { pixels, .. } = &thumb else {
+            return Err(itunes_err("expected a pixbuf thumbnail"));
+        };
+        let size = u32::try_from(pixels.source_size)
+            .map_err(|_| itunes_err("pixbuf artwork size overflow"))?;
+        self.artwork_size = size;
+        self.artwork_count = 1;
+        self.artwork_id = 0;
+        self.mhii_link = 0;
+        self.pending_artwork = Some(thumb);
+        self.has_artwork = 0x01;
+        Ok(())
     }
 
     /// Return this track's full filename below `mountpoint`, if it exists.
@@ -7527,6 +7619,74 @@ mod tests {
         );
         db.set_thumbnail_memory_budget(None);
         assert!(db.track_thumbnail_shared(2, 3, 3).unwrap().is_some());
+    }
+
+    #[test]
+    fn track_pixbuf_preview_uses_cache_and_exact_rgb_budget() {
+        use crate::image::{OwnedThumbnailPixels, PixelLayout};
+        use std::{num::NonZeroUsize, sync::Arc};
+        let mut db = ItunesDb::new();
+        let pixels = OwnedThumbnailPixels {
+            pixels: vec![20, 40, 60, 128, 80, 100, 120, 0],
+            width: 2,
+            height: 1,
+            layout: PixelLayout::Rgba,
+        };
+        let mut track = Track {
+            id: 5,
+            ..Default::default()
+        };
+        track.set_thumbnails_from_pixels(pixels.clone()).unwrap();
+        db.tracks.push(track);
+        assert_eq!(db.tracks[0].artwork_size, 8);
+        assert_eq!(*db.track_get_thumbnail(5, 0, 0).unwrap().unwrap(), pixels);
+
+        db.set_thumbnail_memory_budget(NonZeroUsize::new(5));
+        assert!(db.track_thumbnail_shared(5, 0, 0).is_err());
+        db.set_thumbnail_memory_budget(NonZeroUsize::new(6));
+        let native = db.track_thumbnail_shared(5, 0, 0).unwrap().unwrap();
+        assert_eq!(native.pixels, [20, 40, 60, 80, 100, 120]);
+        assert!(Arc::ptr_eq(
+            &native,
+            &db.track_thumbnail_shared(5, -1, 0).unwrap().unwrap()
+        ));
+        assert!(db.thumbnail_memory_usage().cached_bytes <= 6);
+        let request = TrackThumbnailRequest {
+            track_id: 5,
+            width: 0,
+            height: 0,
+        };
+        assert_eq!(
+            db.stream_track_thumbnails(
+                &[request, request],
+                NonZeroUsize::MIN,
+                NonZeroUsize::new(6).unwrap(),
+                |_, result| {
+                    assert!(Arc::ptr_eq(
+                        &native,
+                        result.as_ref().unwrap().as_ref().unwrap()
+                    ));
+                    std::ops::ControlFlow::Continue(())
+                }
+            ),
+            2
+        );
+        db.tracks[0]
+            .set_thumbnails_from_pixels(OwnedThumbnailPixels {
+                pixels: vec![7, 8, 9, 10, 11, 12],
+                width: 2,
+                height: 1,
+                layout: PixelLayout::Rgb,
+            })
+            .unwrap();
+        assert_eq!(
+            db.track_thumbnail(5, 0, 0).unwrap().unwrap().pixels,
+            [7, 8, 9, 10, 11, 12]
+        );
+        assert_eq!(native.pixels, [20, 40, 60, 80, 100, 120]);
+        db.tracks[0].remove_thumbnails();
+        assert!(db.track_get_thumbnail(5, 0, 0).unwrap().is_none());
+        assert!(db.track_thumbnail(5, 0, 0).unwrap().is_none());
     }
 
     #[test]

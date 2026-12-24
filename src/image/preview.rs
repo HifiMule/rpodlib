@@ -1,12 +1,194 @@
 //! Automatic preview selection, record decoding and RGB resizing.
 use super::{
-    image_err, image_format_from_id, DeviceCapabilities, OwnedThumbnailPixels, PixelLayout,
+    image_err, image_format_from_id, DeviceCapabilities, GdkThumbnailProcessor,
+    OwnedThumbnailPixels, PixelLayout,
 };
 use crate::{IpodThumbItem, Result, Thumb};
+use std::fs::File;
 use std::io::{Read, Seek};
 use std::path::Path;
+use std::sync::Arc;
+
+const MAX_PREVIEW_PIXELS: usize = 16 * 1024 * 1024;
+
+/// Resources needed by the supported thumbnail storage forms. Supply the
+/// mounted device and its capabilities for stored records, and a GdkPixbuf
+/// processor for encoded inputs or pixbuf scaling. Native pixbuf reads need
+/// neither resource.
+#[derive(Clone, Copy, Default)]
+pub struct ThumbnailPreviewContext<'a> {
+    pub device: Option<(&'a Path, &'a DeviceCapabilities<'a>)>,
+    pub processor: Option<&'a GdkThumbnailProcessor>,
+}
+
+impl<'a> ThumbnailPreviewContext<'a> {
+    fn device(self) -> Result<(&'a Path, &'a DeviceCapabilities<'a>)> {
+        self.device
+            .ok_or_else(|| image_err("stored thumbnail requires a mounted device"))
+    }
+
+    fn processor(self) -> Result<&'a GdkThumbnailProcessor> {
+        self.processor
+            .ok_or_else(|| image_err("thumbnail requires a GdkPixbuf processor"))
+    }
+}
 
 impl Thumb {
+    /// Decode pending artwork into the RGB layout used by the track cache.
+    /// Apply the same decoder and pixbuf scaler as the full-color preview API.
+    pub(crate) fn pending_rgb_preview(
+        &self,
+        width: i32,
+        height: i32,
+        max_rgb_bytes: Option<usize>,
+    ) -> Result<Arc<OwnedThumbnailPixels>> {
+        if matches!(self, Self::Pixbuf { .. }) {
+            let result =
+                self.pixbuf_preview_at_size_with(width, height, |pixels, width, height| {
+                    GdkThumbnailProcessor::from_environment()?.scale_pixbuf_rgb(
+                        pixels,
+                        width,
+                        height,
+                        max_rgb_bytes,
+                    )
+                })?;
+            let bytes = result
+                .width
+                .checked_mul(result.height)
+                .and_then(|area| area.checked_mul(3))
+                .ok_or_else(|| image_err("thumbnail byte count overflow"))?;
+            if max_rgb_bytes.is_some_and(|max| bytes > max) {
+                return Err(image_err("thumbnail exceeds batch RGB byte budget"));
+            }
+            if result.layout == PixelLayout::Rgb {
+                return Ok(result);
+            }
+            let mut pixels = Vec::new();
+            pixels
+                .try_reserve_exact(bytes)
+                .map_err(|_| image_err("unable to allocate thumbnail pixels"))?;
+            for rgba in result.pixels.chunks_exact(4) {
+                pixels.extend_from_slice(&rgba[..3]);
+            }
+            return Ok(Arc::new(OwnedThumbnailPixels {
+                pixels,
+                width: result.width,
+                height: result.height,
+                layout: PixelLayout::Rgb,
+            }));
+        }
+        GdkThumbnailProcessor::from_environment()?
+            .preview_encoded(
+                self,
+                preview_scale_size(width, height)?,
+                true,
+                max_rgb_bytes,
+            )
+            .map(Arc::new)
+    }
+
+    /// Convert a thumbnail at the requested size, as in
+    /// `itdb_thumb_to_pixbuf_at_size`. Each storage form uses its own size
+    /// semantics. Returned pixels are owned and preserve alpha when present.
+    /// Native pixbuf results share the original pixel buffer.
+    pub fn to_pixbuf_at_size(
+        &self,
+        context: ThumbnailPreviewContext<'_>,
+        width: i32,
+        height: i32,
+    ) -> Result<Arc<OwnedThumbnailPixels>> {
+        match self {
+            Self::File { .. } | Self::Memory { .. } => self
+                .encoded_preview_at_size(context.processor()?, width, height)
+                .map(Arc::new),
+            Self::Pixbuf { .. } => {
+                self.pixbuf_preview_at_size_with(width, height, |pixels, width, height| {
+                    context.processor()?.scale_pixbuf(pixels, width, height)
+                })
+            }
+            Self::Ipod { .. } => {
+                let (root, caps) = context.device()?;
+                self.ipod_preview(root, caps, width, height).map(Arc::new)
+            }
+        }
+    }
+
+    /// Convert all readable variants in database order, or one full-size
+    /// preview for a file, memory, or pixbuf-backed thumbnail. This mirrors
+    /// `itdb_thumb_to_pixbufs`. Failed stored records are skipped; a failed
+    /// single-image decode or missing required resources returns an error.
+    pub fn to_pixbufs(
+        &self,
+        context: ThumbnailPreviewContext<'_>,
+    ) -> Result<Vec<Arc<OwnedThumbnailPixels>>> {
+        if matches!(self, Self::Ipod { .. }) {
+            let (root, caps) = context.device()?;
+            Ok(self
+                .ipod_previews(root, caps)
+                .map(|(_, pixels)| Arc::new(pixels))
+                .collect())
+        } else {
+            self.to_pixbuf_at_size(context, -1, -1)
+                .map(|pixels| vec![pixels])
+        }
+    }
+
+    /// Decode the single full-size preview of a file-backed or memory-backed
+    /// thumbnail. RGB and RGBA pixels retain their original orientation and
+    /// alpha. Files are read when called. Failed decodes or stored iPod
+    /// thumbnails return an error.
+    pub fn encoded_preview(
+        &self,
+        processor: &GdkThumbnailProcessor,
+    ) -> Result<OwnedThumbnailPixels> {
+        processor.preview_encoded(self, None, false, None)
+    }
+
+    /// Decode a file- or memory-backed thumbnail using the requested size.
+    /// Files fit within the bounds with their aspect ratio intact. For memory
+    /// thumbnails, the bounds are passed directly to the image loader as the
+    /// requested output size. Zero or -1 on either axis uses the original size.
+    /// Positive requests are limited to 16,777,216 pixels. The preview
+    /// preserves RGB or RGBA layout and ignores stored rotation.
+    pub fn encoded_preview_at_size(
+        &self,
+        processor: &GdkThumbnailProcessor,
+        width: i32,
+        height: i32,
+    ) -> Result<OwnedThumbnailPixels> {
+        processor.preview_encoded(self, preview_scale_size(width, height)?, false, None)
+    }
+
+    /// Scale a pixbuf-backed thumbnail bilinearly to the exact requested size.
+    /// A zero or -1 on either axis shares the original pixels. Positive sizes
+    /// may change the aspect ratio and are limited to 16,777,216 pixels.
+    /// The preview preserves RGB or RGBA layout and ignores stored rotation.
+    pub fn pixbuf_preview_at_size(
+        &self,
+        processor: &GdkThumbnailProcessor,
+        width: i32,
+        height: i32,
+    ) -> Result<Arc<OwnedThumbnailPixels>> {
+        self.pixbuf_preview_at_size_with(width, height, |pixels, width, height| {
+            processor.scale_pixbuf(pixels, width, height)
+        })
+    }
+
+    pub(crate) fn pixbuf_preview_at_size_with(
+        &self,
+        width: i32,
+        height: i32,
+        scale: impl FnOnce(&OwnedThumbnailPixels, i32, i32) -> Result<OwnedThumbnailPixels>,
+    ) -> Result<Arc<OwnedThumbnailPixels>> {
+        let pixels = self
+            .pixbuf_preview()
+            .ok_or_else(|| image_err("expected a pixbuf-backed thumbnail"))?;
+        match preview_scale_size(width, height)? {
+            Some((width, height)) => scale(&pixels, width, height).map(Arc::new),
+            None => Ok(pixels),
+        }
+    }
+
     /// Select and load a preview from a mounted device. Zero or -1 on either
     /// axis returns the selected image at its native, cropped size.
     pub fn ipod_preview(
@@ -16,9 +198,7 @@ impl Thumb {
         width: i32,
         height: i32,
     ) -> Result<OwnedThumbnailPixels> {
-        self.ipod_preview_with(caps, width, height, |item| {
-            Ok(std::fs::File::open(preview_path(mountpoint, item)?)?)
-        })
+        self.ipod_preview_with(caps, width, height, |item| open_preview(mountpoint, item))
     }
 
     /// Open just the selected .ithmb file. The callback supplies the complete
@@ -40,6 +220,51 @@ impl Thumb {
         }
     }
 
+    /// Read one on-device thumbnail at its native cropped size using its
+    /// index in [Self::ipod_items].
+    pub fn ipod_preview_at(
+        &self,
+        mountpoint: &Path,
+        caps: &DeviceCapabilities<'_>,
+        index: usize,
+    ) -> Result<OwnedThumbnailPixels> {
+        let item = self
+            .ipod_items()
+            .get(index)
+            .ok_or_else(|| image_err("thumbnail item index out of bounds"))?;
+        let record = preview_record(caps, item)?;
+        record.read_ithmb(&mut open_preview(mountpoint, item)?)
+    }
+
+    /// Yield each readable stored variant in database order as its item
+    /// index and native cropped RGB pixels. Files are opened on demand.
+    /// Failed records are skipped, as in libgpod's stored-thumbnail list.
+    /// Use [Self::ipod_preview_at] to inspect an individual error.
+    pub fn ipod_previews<'a>(
+        &'a self,
+        mountpoint: &'a Path,
+        caps: &'a DeviceCapabilities<'_>,
+    ) -> impl Iterator<Item = (usize, OwnedThumbnailPixels)> + 'a {
+        self.ipod_previews_with(caps, |item| open_preview(mountpoint, item))
+    }
+
+    /// Like [Self::ipod_previews], using a callback that opens the complete
+    /// seekable source for each applicable record.
+    pub fn ipod_previews_with<'a, R: Read + Seek>(
+        &'a self,
+        caps: &'a DeviceCapabilities<'_>,
+        mut open: impl FnMut(&IpodThumbItem) -> Result<R> + 'a,
+    ) -> impl Iterator<Item = (usize, OwnedThumbnailPixels)> + 'a {
+        self.ipod_items()
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, item)| {
+                let record = preview_record(caps, item).ok()?;
+                let pixels = record.read_ithmb(&mut open(item).ok()?).ok()?;
+                Some((index, pixels))
+            })
+    }
+
     pub(crate) fn preview_request(
         &self,
         caps: &DeviceCapabilities<'_>,
@@ -50,24 +275,68 @@ impl Thumb {
             .ipod_size_plan(width, height)
             .ok_or_else(|| image_err("no usable thumbnail preview"))?;
         let item = &self.ipod_items()[plan.index];
-        let format = image_format_from_id(caps, item.format_id)
-            .or_else(|| {
-                caps.chapter_image_formats()
-                    .into_iter()
-                    .find(|f| f.format_id == item.format_id)
-            })
-            .ok_or_else(|| image_err("unknown thumbnail format"))?;
+        let record = preview_record(caps, item)?;
         let scale = width > 0 && height > 0;
         let (w, h) = (plan.width as usize, plan.height as usize);
-        if scale && w.checked_mul(h).is_none_or(|n| n > 16 * 1024 * 1024) {
+        if scale && w.checked_mul(h).is_none_or(|n| n > MAX_PREVIEW_PIXELS) {
             return Err(image_err("preview exceeds 16 megapixel allocation limit"));
         }
         Ok(PreviewRequest {
             item,
-            record: item.image_item(&format)?,
+            record,
             target: scale.then_some((w, h)),
         })
     }
+}
+
+impl crate::Artwork {
+    /// Retrieve the thumbnail using the unified preview API. Missing artwork
+    /// returns None; a retrieval error remains distinguishable.
+    pub fn get_pixbuf(
+        &self,
+        context: ThumbnailPreviewContext<'_>,
+        width: i32,
+        height: i32,
+    ) -> Result<Option<Arc<OwnedThumbnailPixels>>> {
+        self.thumbnail
+            .as_ref()
+            .map(|thumb| thumb.to_pixbuf_at_size(context, width, height))
+            .transpose()
+    }
+}
+
+fn preview_scale_size(width: i32, height: i32) -> Result<Option<(i32, i32)>> {
+    if matches!(width, -1 | 0) || matches!(height, -1 | 0) {
+        return Ok(None);
+    }
+    if width < 0 || height < 0 {
+        return Err(image_err("invalid preview dimensions"));
+    }
+    if (width as usize)
+        .checked_mul(height as usize)
+        .is_none_or(|area| area > MAX_PREVIEW_PIXELS)
+    {
+        return Err(image_err("preview exceeds 16 megapixel allocation limit"));
+    }
+    Ok(Some((width, height)))
+}
+
+fn preview_record(
+    caps: &DeviceCapabilities<'_>,
+    item: &IpodThumbItem,
+) -> Result<super::IpodImageItem> {
+    let format = image_format_from_id(caps, item.format_id)
+        .or_else(|| {
+            caps.chapter_image_formats()
+                .into_iter()
+                .find(|f| f.format_id == item.format_id)
+        })
+        .ok_or_else(|| image_err("unknown thumbnail format"))?;
+    item.image_item(&format)
+}
+
+fn open_preview(mountpoint: &Path, item: &IpodThumbItem) -> Result<File> {
+    Ok(File::open(preview_path(mountpoint, item)?)?)
 }
 
 pub(crate) struct PreviewRequest<'a> {
@@ -230,6 +499,136 @@ pub(crate) fn resize(
 mod tests {
     use super::*;
     use crate::{IpodGeneration, IpodThumbItem};
+
+    #[test]
+    fn unified_pixbuf_previews_need_no_device_or_decoder_for_native_pixels() {
+        let thumb = Thumb::new_from_pixels(OwnedThumbnailPixels {
+            pixels: vec![20, 40, 60, 128, 80, 100, 120, 0],
+            width: 2,
+            height: 1,
+            layout: PixelLayout::Rgba,
+        })
+        .unwrap();
+        let context = ThumbnailPreviewContext::default();
+        let original = thumb.pixbuf_preview().unwrap();
+        let list = thumb.to_pixbufs(context).unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(Arc::ptr_eq(&original, &list[0]));
+        assert!(Arc::ptr_eq(
+            &original,
+            &thumb.to_pixbuf_at_size(context, -1, 200).unwrap()
+        ));
+        assert!(thumb.to_pixbuf_at_size(context, 4, 4).is_err());
+        assert!(Thumb::new_from_data([1]).to_pixbufs(context).is_err());
+        let stored = Thumb::ipod_new();
+        assert!(stored.to_pixbufs(context).is_err());
+        assert!(stored.to_pixbuf_at_size(context, 0, 0).is_err());
+    }
+
+    #[test]
+    fn pixbuf_preview_shares_full_size_pixels_after_thumbnail_is_dropped() {
+        let pixels = OwnedThumbnailPixels {
+            pixels: vec![20, 40, 60, 128, 80, 100, 120, 0],
+            width: 2,
+            height: 1,
+            layout: PixelLayout::Rgba,
+        };
+        let mut thumb = Thumb::new_from_pixels(pixels.clone()).unwrap();
+        thumb.set_rotation(90);
+        let duplicate = thumb.clone();
+        let preview = thumb.pixbuf_preview().unwrap();
+        let second = duplicate.pixbuf_preview().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&preview, &second));
+        drop(thumb);
+        drop(duplicate);
+        assert_eq!(*preview, pixels);
+        assert!(Thumb::new_from_data([1]).pixbuf_preview().is_none());
+    }
+
+    #[test]
+    fn pixbuf_thumbnail_rejects_empty_or_inconsistent_pixels() {
+        for (width, height) in [(0, 1), (2, 1), (usize::MAX, 2)] {
+            let pixels = OwnedThumbnailPixels {
+                pixels: vec![20, 40, 60],
+                width,
+                height,
+                layout: PixelLayout::Rgb,
+            };
+            assert!(Thumb::new_from_pixels(pixels).is_err());
+        }
+    }
+
+    #[test]
+    fn pixbuf_size_checks_run_before_the_scaler() {
+        let thumb = Thumb::new_from_pixels(OwnedThumbnailPixels {
+            pixels: vec![20, 40, 60],
+            width: 1,
+            height: 1,
+            layout: PixelLayout::Rgb,
+        })
+        .unwrap();
+        let original = thumb.pixbuf_preview().unwrap();
+        let unexpected_scale = |_: &OwnedThumbnailPixels, _, _| panic!("scaler called");
+        for (width, height) in [(0, 3), (3, 0), (3, -1), (-1, -2)] {
+            let preview = thumb
+                .pixbuf_preview_at_size_with(width, height, unexpected_scale)
+                .unwrap();
+            assert!(Arc::ptr_eq(&preview, &original));
+        }
+        for (width, height) in [(-2, 3), (4097, 4096), (i32::MAX, i32::MAX)] {
+            assert!(thumb
+                .pixbuf_preview_at_size_with(width, height, unexpected_scale)
+                .is_err());
+        }
+        assert!(Thumb::new_from_data([1])
+            .pixbuf_preview_at_size_with(0, 0, unexpected_scale)
+            .is_err());
+    }
+
+    #[test]
+    fn stored_previews_keep_item_order_and_skip_unreadable_records() {
+        let caps = DeviceCapabilities::new(IpodGeneration::Touch1);
+        let mut thumb = Thumb::ipod_new();
+        for (format_id, offset, width) in [
+            (3004, 0, 1),
+            (3004, 16384, 2),
+            (3004, 8192, 2),
+            (9999, 0, 1),
+        ] {
+            thumb.ipod_add_item(IpodThumbItem {
+                format_id,
+                offset,
+                size: 6160,
+                width,
+                height: 1,
+                ..Default::default()
+            });
+        }
+        let mut bytes = vec![0; 8192 + 6160];
+        bytes[..2].copy_from_slice(&0xfc00u16.to_le_bytes());
+        bytes[8192..8194].copy_from_slice(&0x801fu16.to_le_bytes());
+        let opened = std::cell::RefCell::new(Vec::new());
+        let mut previews = thumb.ipod_previews_with(&caps, |item| {
+            opened.borrow_mut().push(item.offset);
+            Ok(std::io::Cursor::new(&bytes))
+        });
+        assert!(opened.borrow().is_empty());
+        let (index, rgb) = previews.next().unwrap();
+        assert_eq!((index, rgb.width, rgb.height), (0, 1, 1));
+        assert_eq!(rgb.pixels, [248, 0, 0]);
+        assert_eq!(*opened.borrow(), [0]);
+        let (index, rgb) = previews.next().unwrap();
+        assert_eq!((index, rgb.width, rgb.height), (2, 2, 1));
+        assert_eq!(rgb.pixels, [0, 0, 248, 0, 0, 0]);
+        assert!(previews.next().is_none());
+        assert_eq!(*opened.borrow(), [0, 16384, 8192]);
+        assert!(Thumb::new_from_data([1])
+            .ipod_previews_with(&caps, |_| -> Result<std::fs::File> {
+                panic!("a pending thumbnail has no stored records")
+            })
+            .next()
+            .is_none());
+    }
 
     #[test]
     fn preview_matches_gdk_bilinear_samples() {

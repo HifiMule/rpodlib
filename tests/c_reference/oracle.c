@@ -356,10 +356,17 @@ static int gdk_rotation(const char *mode) {
     const char *path = getenv("RPODLIB_GDK_PIXBUF_PATH");
     void *(*make)(const unsigned char *, int, int, int, int, int, int, void *, void *);
     void *(*rotate)(const void *, int);
+    void *(*scale_simple)(const void *, int, int, int);
     unsigned char *(*get_pixels)(const void *);
     int (*get_width)(const void *), (*get_height)(const void *), (*get_stride)(const void *);
     void *src, *out;
     int width, height, stride, y, angle = atoi(mode + 6);
+    int native = strncmp(mode, "rotate-native", 13) == 0;
+    int sized = strncmp(mode, "rotate-pixbuf-size", 18) == 0;
+    int artwork = strncmp(mode, "rotate-artwork-metadata", 23) == 0;
+    int channels = strcmp(mode, "rotate-native-rgb") == 0 ||
+        strcmp(mode, "rotate-pixbuf-size-rgb") == 0 ||
+        strcmp(mode, "rotate-artwork-metadata-rgb") == 0 ? 3 : 4;
     if (!path) return 7;
 #ifdef _WIN32
     HMODULE lib = LoadLibraryExA(path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
@@ -377,13 +384,31 @@ static int gdk_rotation(const char *mode) {
     get_height = (int (*)(const void *))SYM("gdk_pixbuf_get_height");
     get_stride = (int (*)(const void *))SYM("gdk_pixbuf_get_rowstride");
     if (!make || !rotate || !get_pixels || !get_width || !get_height || !get_stride) return 8;
-    src = make(pixels, 0, 1, 8, 2, 3, 12, NULL, NULL);
+    src = make(pixels, 0, channels == 4, 8, 2, 3, 12, NULL, NULL);
     if (!src) return 8;
-    out = rotate(src, angle);
-    if (!out) return 8;
+    /* itdb_artwork_set_thumbnail_from_pixbuf records rowstride * height
+       and the current Unix time before it attaches the pixbuf. */
+    if (artwork) {
+        printf("%d %lld\n", get_stride(src) * get_height(src), (long long)time(NULL));
+        return 0;
+    }
+    /* For the pixbuf-backed list branch libgpod returns the original pixbuf. */
+    if (sized) {
+        int w, h;
+        if (scanf("%d %d", &w, &h) != 2) return 2;
+        scale_simple = (void *(*)(const void *, int, int, int))SYM("gdk_pixbuf_scale_simple");
+        if (!scale_simple) return 8;
+        /* itdb_thumb_to_pixbuf_at_size, ITDB_THUMB_TYPE_PIXBUF. */
+        out = w != -1 && h != -1 && w != 0 && h != 0
+            ? scale_simple(src, w, h, 2) : src;
+    } else {
+        out = native ? src : rotate(src, angle);
+    }
+    if (!out) return sized ? 0 : 8;
     width = get_width(out); height = get_height(out); stride = get_stride(out);
+    if (sized && (putchar(width) == EOF || putchar(height) == EOF || putchar(channels) == EOF)) return 6;
     for (y = 0; y < height; y++) {
-        if (fwrite(get_pixels(out) + y*stride, 1, width*4, stdout) != (size_t)(width*4)) return 6;
+        if (fwrite(get_pixels(out) + y*stride, 1, width*channels, stdout) != (size_t)(width*channels)) return 6;
     }
     return 0;
 }
@@ -400,8 +425,21 @@ static int gdk_decode_scale(const char *mode) {
     void (*fill)(void *, uint32_t), (*scale)(void *, void *, int, int, int, int, double, double, double, double, int);
     void *loader, *source, *turned, *result;
     int iw, ih, channels, width, height, stride, y, crop = strcmp(mode, "crop") == 0;
+    int file = strcmp(mode, "native_file") == 0 || strcmp(mode, "sized_file") == 0;
+    int memory = strcmp(mode, "native_memory") == 0 || strcmp(mode, "sized_memory") == 0;
+    int request_width, request_height, resize = 0;
+    const unsigned char *payload = input;
     double ws, hs, factor;
     if (!path || !len) return 7;
+    if (strncmp(mode, "sized_", 6) == 0) {
+        unsigned char *newline = memchr(input, '\n', len);
+        if (!newline) return 2;
+        *newline = '\0';
+        if (sscanf((const char *)input, "%d %d", &request_width, &request_height) != 2) return 2;
+        payload = newline + 1;
+        resize = request_width != -1 && request_height != -1 &&
+            request_width != 0 && request_height != 0;
+    }
 #ifdef _WIN32
     HMODULE lib = LoadLibraryExA(path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     if (!lib) return 8;
@@ -426,7 +464,47 @@ static int gdk_decode_scale(const char *mode) {
     fill = (void (*)(void *, uint32_t))GS("gdk_pixbuf_fill");
     scale = (void (*)(void *, void *, int, int, int, int, double, double, double, double, int))GS("gdk_pixbuf_scale");
     if (!loader_new || !loader_write || !loader_close || !get_pixbuf || !rotate || !get_width || !get_height || !get_channels || !get_stride || !get_pixels || !scale_simple || !pixbuf_new || !fill || !scale) return 8;
+    if (file) {
+        struct { uint32_t domain; int code; char *message; } *error = NULL;
+        if (len == sizeof(input)) return 8;
+        input[len] = '\0';
+        if (resize) {
+            void *(*load_at_size)(const char *, int, int, void **);
+#ifdef _WIN32
+            load_at_size = (void *(*)(const char *, int, int, void **))GS("gdk_pixbuf_new_from_file_at_size_utf8");
+            if (!load_at_size)
+#endif
+                load_at_size = (void *(*)(const char *, int, int, void **))GS("gdk_pixbuf_new_from_file_at_size");
+            if (!load_at_size) return 8;
+            result = load_at_size((const char *)payload, request_width, request_height, (void **)&error);
+            if (!result && error) fprintf(stderr, "%s\n", error->message);
+            goto output;
+        }
+        void *(*load_file)(const char *, void **);
+#ifdef _WIN32
+        load_file = (void *(*)(const char *, void **))GS("gdk_pixbuf_new_from_file_utf8");
+        if (!load_file)
+#endif
+            load_file = (void *(*)(const char *, void **))GS("gdk_pixbuf_new_from_file");
+        if (!load_file) return 8;
+        result = load_file((const char *)payload, (void **)&error);
+        if (!result && error) fprintf(stderr, "%s\n", error->message);
+        goto output;
+    }
     loader = loader_new();
+    if (memory) {
+        if (!loader) return 8;
+        if (resize) {
+            void (*set_size)(void *, int, int) =
+                (void (*)(void *, int, int))GS("gdk_pixbuf_loader_set_size");
+            if (!set_size) return 8;
+            set_size(loader, request_width, request_height);
+        }
+        loader_write(loader, payload, len - (size_t)(payload - input), NULL);
+        loader_close(loader, NULL);
+        result = get_pixbuf(loader);
+        goto output;
+    }
     if (!loader || !loader_write(loader, input, len, NULL) || !loader_close(loader, NULL)) return 8;
     source = get_pixbuf(loader);
     turned = rotate(source, 90);
@@ -445,7 +523,9 @@ static int gdk_decode_scale(const char *mode) {
         fill(result, 0xffffffff);
         scale(turned, result, 0, 0, width, height, round((width - iw*factor)/2), round((height - ih*factor)/2), factor, factor, 2);
     }
-    if (!result) return 8;
+output:
+    if (!result) return file || memory ? 0 : 8;
+    width = get_width(result); height = get_height(result); channels = get_channels(result);
     stride = get_stride(result);
     header[0] = (unsigned char)width; header[1] = (unsigned char)height; header[2] = (unsigned char)channels;
     if (fwrite(header, 1, 3, stdout) != 3) return 6;
@@ -1063,9 +1143,25 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(argv[1], "collate") == 0) return glib_collation();
+    /* itdb_thumb_ipod_to_pixbufs walks the parser's prepended list, then
+       prepends each successful decode to the returned list. */
+    if (strcmp(argv[1], "stored_preview_order") == 0) {
+        char readable[65];
+        unsigned char previews[64];
+        size_t i, first = sizeof(previews);
+        if (scanf("%64s", readable) != 1) return 2;
+        for (i = strlen(readable); i > 0; --i) {
+            if (readable[i - 1] == '1') previews[--first] = (unsigned char)(i - 1);
+        }
+        return fwrite(previews + first, 1, sizeof(previews) - first, stdout)
+            == sizeof(previews) - first ? 0 : 6;
+    }
     if (strncmp(argv[1], "i420", 4) == 0 || strncmp(argv[1], "uyvy", 4) == 0) return yuv_pixels(argv[1]);
     if (strncmp(argv[1], "888", 3) == 0) return rgb888_pixels(argv[1]);
-    if (strcmp(argv[1], "fit") == 0 || strcmp(argv[1], "crop") == 0) return gdk_decode_scale(argv[1]);
+    if (strcmp(argv[1], "fit") == 0 || strcmp(argv[1], "crop") == 0 ||
+        strcmp(argv[1], "native_file") == 0 || strcmp(argv[1], "native_memory") == 0 ||
+        strcmp(argv[1], "sized_file") == 0 || strcmp(argv[1], "sized_memory") == 0)
+        return gdk_decode_scale(argv[1]);
     if (strcmp(argv[1], "geometry") == 0) { scale_plan(400,100,100,100,0); scale_plan(400,100,100,100,1); scale_plan(3,2,2,2,1); return 0; }
     if (strncmp(argv[1], "rotate", 6) == 0) return gdk_rotation(argv[1]);
     if (strncmp(argv[1], "rec555", 6) == 0) return recursive_pixels(argv[1]);
