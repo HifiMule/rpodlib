@@ -10126,6 +10126,55 @@ pub unsafe extern "C" fn rpodlib_artwork_set_thumb_from_data(
     })
 }
 
+/// Set a file-backed thumbnail, recording its size, modification time and rotation.
+/// Returns 1 on success or 0 on failure without changing the artwork.
+///
+/// # Safety
+/// `artwork` must be null or a live, uniquely borrowed artwork handle.
+/// `filename` must be null or a readable NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_artwork_set_thumb_from_file_with_rotation(
+    artwork: *mut RpodlibArtwork,
+    filename: *const c_char,
+    rotation: u32,
+) -> i32 {
+    catching_opt(0, || {
+        // SAFETY: the caller provides a uniquely borrowed handle and a valid C string or null.
+        let artwork = unsafe { ptr_to_artwork_mut(artwork) }?;
+        // SAFETY: the caller keeps the NUL-terminated string readable during the call.
+        let filename = unsafe { cstr_to_str(filename) }?;
+        artwork.set_thumbnail_from_file(filename, rotation).ok()?;
+        Some(1)
+    })
+}
+
+/// Copy a memory-backed thumbnail, recording its size, creation time and rotation.
+/// Returns 1 on success or 0 on failure without changing the artwork.
+///
+/// # Safety
+/// `artwork` must be null or a live, uniquely borrowed artwork handle.
+/// `data` must be null or point to `len` readable bytes in a single allocation.
+/// Those bytes must remain stable and must not alias the artwork during the call.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_artwork_set_thumb_from_data_with_rotation(
+    artwork: *mut RpodlibArtwork,
+    data: *const u8,
+    len: usize,
+    rotation: u32,
+) -> i32 {
+    catching_opt(0, || {
+        if data.is_null() || len > isize::MAX as usize || u32::try_from(len).is_err() {
+            return None;
+        }
+        // SAFETY: the caller provides a uniquely borrowed artwork handle or null.
+        let artwork = unsafe { ptr_to_artwork_mut(artwork) }?;
+        // SAFETY: the caller provides readable bytes in one allocation and the length is bounded.
+        let bytes = unsafe { bytes_from_raw(data, len) }?;
+        artwork.set_thumbnail_from_data(bytes, rotation).ok()?;
+        Some(1)
+    })
+}
+
 /// Snapshot a borrowed GdkPixbuf and replace the artwork's pending thumbnail,
 /// original byte size, creation time, and explicit rotation.
 ///
@@ -10567,6 +10616,50 @@ mod tests_thumb_ffi {
         assert_eq!(rc, 1);
         assert_eq!(unsafe { rpodlib_artwork_has_thumbnail(a) }, 1);
         unsafe { rpodlib_artwork_free(a) };
+    }
+
+    #[test]
+    fn artwork_source_setters_with_rotation_report_metadata_and_errors() {
+        let filename = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let file = CString::new(filename).unwrap();
+        let size = std::fs::metadata(filename).unwrap().len() as u32;
+        let artwork = rpodlib_artwork_new();
+        let input = [7u8];
+
+        // SAFETY: artwork and each duplicate are live and uniquely accessed.
+        // All non-null input pointers refer to live local buffers.
+        unsafe {
+            assert_eq!(
+                rpodlib_artwork_set_thumb_from_file_with_rotation(artwork, file.as_ptr(), 270),
+                1
+            );
+            assert_eq!(rpodlib_artwork_artwork_size(artwork), size);
+            let creation = rpodlib_artwork_creation_date(artwork);
+            let thumb = rpodlib_artwork_duplicate_thumb(artwork);
+            assert_eq!(rpodlib_thumb_rotation(thumb), 270);
+            rpodlib_thumb_free(thumb);
+
+            assert_eq!(
+                rpodlib_artwork_set_thumb_from_file_with_rotation(artwork, std::ptr::null(), 0),
+                0
+            );
+            assert_eq!(
+                rpodlib_artwork_set_thumb_from_data_with_rotation(artwork, std::ptr::null(), 0, 0),
+                0
+            );
+            assert_eq!(rpodlib_artwork_creation_date(artwork), creation);
+            assert_eq!(rpodlib_artwork_artwork_size(artwork), size);
+
+            assert_eq!(
+                rpodlib_artwork_set_thumb_from_data_with_rotation(artwork, input.as_ptr(), 0, 90),
+                1
+            );
+            assert_eq!(rpodlib_artwork_artwork_size(artwork), 0);
+            let thumb = rpodlib_artwork_duplicate_thumb(artwork);
+            assert_eq!(rpodlib_thumb_rotation(thumb), 90);
+            rpodlib_thumb_free(thumb);
+            rpodlib_artwork_free(artwork);
+        }
     }
 
     #[test]

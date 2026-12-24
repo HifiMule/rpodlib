@@ -2419,6 +2419,29 @@ int rpodlib_artwork_set_thumb_from_file(RpodlibArtwork *artwork,
 int rpodlib_artwork_set_thumb_from_data(RpodlibArtwork *artwork,
                                          const uint8_t *data, size_t len);
 
+/**
+ * Replace a thumbnail from a UTF-8 path and record the file size and modification
+ * time. The path is copied and the file is read later, when the image is needed.
+ * Creation time uses the provisional UTC Mac-epoch representation. Rotation
+ * is stored for device writes in degrees counterclockwise (0, 90, 180 or 270).
+ * Zero allows EXIF orientation. Returns 1 on success, 0 on failure without
+ * changing the artwork. Mirrors itdb_artwork_set_thumbnail().
+ */
+int32_t rpodlib_artwork_set_thumb_from_file_with_rotation(RpodlibArtwork *artwork,
+                                                          const char *filename,
+                                                          uint32_t rotation);
+
+/**
+ * Replace a thumbnail with a copy of len encoded bytes and record the byte size
+ * and current time. data must be non-NULL even when len is zero. Decoding is
+ * deferred. Date and rotation use the same conventions as the file setter above.
+ * Returns 1 on success, 0 on failure without changing the artwork.
+ * Mirrors itdb_artwork_set_thumbnail_from_data().
+ */
+int32_t rpodlib_artwork_set_thumb_from_data_with_rotation(RpodlibArtwork *artwork,
+                                                          const uint8_t *data, size_t len,
+                                                          uint32_t rotation);
+
 /* Snapshot a live GdkPixbuf from the configured matching libraries, replacing
  * the artwork thumbnail and recording its source row-stride byte size and
  * provisional UTC Mac-epoch creation date. Rotation is 0, 90, 180 or 270

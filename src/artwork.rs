@@ -451,6 +451,44 @@ impl Artwork {
         Self::default()
     }
 
+    /// Replace the thumbnail with a file-backed source. The file's size and
+    /// modification time are recorded now. Its contents are read when needed.
+    /// The creation date uses the provisional UTC Mac-epoch representation.
+    /// Rotation is stored for device generation, in degrees counterclockwise
+    /// (0, 90, 180 or 270). Zero allows EXIF orientation to apply at write time.
+    /// On error the artwork is unchanged.
+    ///
+    /// Mirrors `itdb_artwork_set_thumbnail()`.
+    pub fn set_thumbnail_from_file(
+        &mut self,
+        filename: impl AsRef<Path>,
+        rotation: u32,
+    ) -> crate::Result<()> {
+        let filename = filename.as_ref();
+        let metadata = std::fs::metadata(filename)?;
+        let size = u32::try_from(metadata.len()).map_err(|_| {
+            crate::Error::parse(crate::ErrorKind::Image, "file artwork size overflow")
+        })?;
+        let timestamp = PendingPhotoTimestamp::from_system_time(metadata.modified()?, 0)?;
+        self.replace_pending_thumbnail(Thumb::new_from_file(filename), size, timestamp, rotation);
+        Ok(())
+    }
+
+    /// Replace the thumbnail with an owned copy of the encoded source bytes.
+    /// Records their length and the current time without decoding the image.
+    /// Time and rotation use the same conventions as [`Self::set_thumbnail_from_file`].
+    /// On error the artwork is unchanged.
+    ///
+    /// Mirrors `itdb_artwork_set_thumbnail_from_data()`.
+    pub fn set_thumbnail_from_data(&mut self, data: &[u8], rotation: u32) -> crate::Result<()> {
+        let size = u32::try_from(data.len()).map_err(|_| {
+            crate::Error::parse(crate::ErrorKind::Image, "data artwork size overflow")
+        })?;
+        let timestamp = PendingPhotoTimestamp::from_system_time(std::time::SystemTime::now(), 0)?;
+        self.replace_pending_thumbnail(Thumb::new_from_data(data), size, timestamp, rotation);
+        Ok(())
+    }
+
     /// Replace the thumbnail with a pixbuf-backed source, preserving the
     /// original source size and recording the current creation time.
     /// Rotation is deferred until device generation. The creation date uses
@@ -459,7 +497,7 @@ impl Artwork {
     /// this artwork unchanged.
     pub fn set_thumbnail_from_pixbuf(
         &mut self,
-        mut thumbnail: Thumb,
+        thumbnail: Thumb,
         rotation: u32,
     ) -> crate::Result<()> {
         let Thumb::Pixbuf { pixels, .. } = &thumbnail else {
@@ -478,12 +516,22 @@ impl Artwork {
             crate::Error::parse(crate::ErrorKind::Image, "pixbuf artwork size overflow")
         })?;
         let timestamp = PendingPhotoTimestamp::from_system_time(std::time::SystemTime::now(), 0)?;
+        self.replace_pending_thumbnail(thumbnail, size, timestamp, rotation);
+        Ok(())
+    }
+
+    fn replace_pending_thumbnail(
+        &mut self,
+        mut thumbnail: Thumb,
+        size: u32,
+        timestamp: PendingPhotoTimestamp,
+        rotation: u32,
+    ) {
         thumbnail.set_rotation(rotation);
         self.artwork_size = size;
         self.creation_date = timestamp.initial_creation_date;
         self.pending_photo_timestamp = Some(timestamp);
         self.thumbnail = Some(thumbnail);
-        Ok(())
     }
 
     /// Replace the thumbnail from owned, tightly packed RGB or RGBA pixels.

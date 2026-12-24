@@ -71,6 +71,7 @@ Remaining out of scope:
 | `gtkpod-libgpod/src/db-image-parser.c` `ipod_image_new_from_mhni`, image format lookup | `src/image.rs` |
 | `gtkpod-libgpod/src/itdb_thumb.c` `itdb_thumb_get_byteorder` | `src/image.rs` |
 | `gtkpod-libgpod/src/itdb_artwork.c` `itdb_artwork_new`, `itdb_artwork_free`, `itdb_artwork_duplicate`, `itdb_artwork_remove_thumbnails` | `src/artwork.rs` |
+| `gtkpod-libgpod/src/itdb_artwork.c` `itdb_artwork_set_thumbnail`, `itdb_artwork_set_thumbnail_from_data` | `src/artwork.rs`, `src/ffi.rs` |
 | `gtkpod-libgpod/src/itdb_thumb.h` `Itdb_Thumb`, `Itdb_Thumb_Ipod_Item` | `src/artwork.rs` |
 | `gtkpod-libgpod/src/itdb_thumb.c` `itdb_thumb_new_from_file`, `itdb_thumb_new_from_data`, `itdb_thumb_ipod_new`, `itdb_thumb_free`, `itdb_thumb_duplicate`, `itdb_thumb_get_rotation`, `itdb_thumb_set_rotation`, `itdb_thumb_ipod_add`, `itdb_thumb_ipod_get_item_by_type`, `itdb_thumb_ipod_get_thumbs`, `itdb_thumb_ipod_get_filename`, `itdb_thumb_new_item_from_ipod` | `src/artwork.rs` |
 | `gtkpod-libgpod/src/rijndael.c` AES-128 CBC encrypt/decrypt | `src/aes.rs` |
@@ -1237,10 +1238,6 @@ chapter data duplication.
       freeing.  Rust `Drop` handles all cleanup automatically; the
       explicit `remove_thumbnails` step is only exposed as a public
       operation.
-    - `itdb_artwork_set_thumbnail*` and `itdb_artwork_get_pixbuf` require
-      GdkPixbuf and are not ported (pixel processing is out of scope).
-    - `Itdb_Thumb_Pixbuf` is not modelled; callers that need pixbuf-based
-      thumbnails must use the C library directly.
     - `IpodThumbItem::filename` is added beyond `Itdb_Thumb_Ipod_Item`
       because the on-disk item has no self-contained filename; the parent
       `mhii` record supplies it.  This makes the type self-contained for
@@ -1867,6 +1864,23 @@ A Windows release benchmark generated and packed 1,000 56×56 RGB565
 thumbnails from the same 9×9 RGB PNG. Median times over five trials were
 849 ms for the memory-backed source and 842 ms for the pixbuf-backed
 source.
+
+## File and data artwork setters
+
+`Artwork::set_thumbnail_from_file` records the size and modification time
+from file metadata. `Artwork::set_thumbnail_from_data` copies the encoded
+bytes and records their size and the current time. Both replace the pending
+source and preserve the artwork ID, owner, rating and digitized date. Source
+times are stored in the provisional UTC Mac-epoch representation and retained
+for PhotoDB to apply the destination timezone on write. Source sizes above
+the 32-bit artwork size limit are rejected. A failure leaves the artwork intact.
+
+The setters defer decoding and preserve the supplied rotation as libgpod
+does. Device writes accept 0, 90, 180 or 270 degrees counterclockwise, with
+EXIF orientation used when the supplied rotation is zero. The C ABI exposes
+the metadata-aware setters as `rpodlib_artwork_set_thumb_from_file_with_rotation`
+and `rpodlib_artwork_set_thumb_from_data_with_rotation`. The existing C setters
+without the rotation argument attach a source directly.
 
 ## Pixbuf artwork setter
 

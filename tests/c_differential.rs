@@ -96,6 +96,101 @@ fn thumbnail_scale_geometry_matches_c() {
 }
 
 #[test]
+fn artwork_source_setters_match_c() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let path = oracle_path().with_file_name("artwork-source.img");
+    let mut source = [9, 8, 7];
+    std::fs::write(&path, source).unwrap();
+    let file_time = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_123);
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(file_time)
+        .unwrap();
+    let metadata = |mode, input: &[u8]| {
+        let output = run_oracle(mode, input);
+        let numbers: Vec<i64> = std::str::from_utf8(&output)
+            .unwrap()
+            .split_whitespace()
+            .map(|field| field.parse().unwrap())
+            .collect();
+        numbers
+    };
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    };
+    let mut artwork = rpodlib::Artwork {
+        id: 64,
+        dbid: 42,
+        rating: 80,
+        digitized_date: 19,
+        ..Default::default()
+    };
+
+    let file = metadata("artwork_file_metadata", path.to_str().unwrap().as_bytes());
+    artwork.set_thumbnail_from_file(&path, 270).unwrap();
+    assert_eq!(i64::from(artwork.artwork_size), file[0]);
+    assert_eq!(artwork.creation_date, file[1] + 2_082_844_800);
+    assert!(artwork.pending_photo_timestamp.is_some());
+    assert_eq!(
+        artwork.thumbnail,
+        Some(Thumb::File {
+            filename: path.clone(),
+            rotation: 270
+        })
+    );
+
+    std::fs::remove_file(&path).unwrap();
+    let original = artwork.clone();
+    assert!(artwork.set_thumbnail_from_file(&path, 180).is_err());
+    assert_eq!(artwork, original);
+
+    let before = now();
+    let memory = metadata("artwork_data_metadata", &source);
+    artwork.set_thumbnail_from_data(&source, 90).unwrap();
+    source.fill(0);
+    let time = artwork.creation_date - 2_082_844_800;
+    assert!((before..=now()).contains(&time));
+    assert!((before..=now()).contains(&memory[1]));
+    assert_eq!(i64::from(artwork.artwork_size), memory[0]);
+    assert_ne!(
+        artwork.pending_photo_timestamp,
+        original.pending_photo_timestamp
+    );
+    assert_eq!(
+        artwork.thumbnail,
+        Some(Thumb::Memory {
+            data: vec![9, 8, 7],
+            rotation: 90
+        })
+    );
+    assert_eq!(
+        (
+            artwork.id,
+            artwork.dbid,
+            artwork.rating,
+            artwork.digitized_date
+        ),
+        (64, 42, 80, 19)
+    );
+
+    artwork.set_thumbnail_from_data(&[], 45).unwrap();
+    assert_eq!(artwork.artwork_size, 0);
+    assert_eq!(
+        artwork.thumbnail,
+        Some(Thumb::Memory {
+            data: vec![],
+            rotation: 45
+        })
+    );
+}
+
+#[test]
 fn stored_preview_order_matches_c() {
     let caps = DeviceCapabilities::new(IpodGeneration::Touch1);
     let record = [0; 6160];

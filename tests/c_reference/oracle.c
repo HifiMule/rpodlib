@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
+#include <sys/stat.h>
 #include <time.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -630,6 +631,32 @@ int main(int argc, char **argv) {
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
     if (argc != 2) return 1;
+    /* Metadata assignments in itdb_artwork_set_thumbnail and _from_data. */
+    if (strcmp(argv[1], "artwork_file_metadata") == 0) {
+        char path[4096];
+        size_t len = fread(path, 1, sizeof(path) - 1, stdin);
+#ifdef _WIN32
+        struct _stat64 source;
+        wchar_t wide_path[4096];
+#else
+        struct stat source;
+#endif
+        path[len] = '\0';
+#ifdef _WIN32
+        if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide_path, 4096)) return 2;
+        if (_wstat64(wide_path, &source) != 0) return 2;
+#else
+        if (stat(path, &source) != 0) return 2;
+#endif
+        printf("%u %lld\n", (unsigned int)(uint32_t)source.st_size, (long long)source.st_mtime);
+        return 0;
+    }
+    if (strcmp(argv[1], "artwork_data_metadata") == 0) {
+        uint32_t len = 0;
+        while (getchar() != EOF) ++len;
+        printf("%u %lld\n", (unsigned int)len, (long long)time(NULL));
+        return 0;
+    }
     if (strcmp(argv[1], "ipod_preview") == 0) return ipod_preview();
     if (strcmp(argv[1], "decode_i420") == 0) return decode_yuv(1);
     if (strcmp(argv[1], "decode_uyvy") == 0) return decode_yuv(0);
