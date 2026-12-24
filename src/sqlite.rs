@@ -374,23 +374,6 @@ pub(crate) struct ArtworkInstall<'a> {
     pub retired: &'a [crate::artworkdb::reclaim::RetiredThumbnail],
 }
 
-/// Render a path for error messages, stripping the extended-length (`\\?\`)
-/// prefix that `canonicalize()` produces on Windows so messages match the
-/// paths callers actually supplied.
-fn display_path(path: &std::path::Path) -> String {
-    let text = path.display().to_string();
-    #[cfg(windows)]
-    {
-        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-            return format!(r"\\{rest}");
-        }
-        if let Some(rest) = text.strip_prefix(r"\\?\") {
-            return rest.to_string();
-        }
-    }
-    text
-}
-
 /// A retained backup directory marks a device write that still needs recovery.
 pub(crate) fn reject_pending_device_recovery(
     itunes_directory: &std::path::Path,
@@ -415,7 +398,7 @@ pub(crate) fn reject_pending_device_recovery(
     if let Some(backup) = pending {
         return Err(sqlite_error(format!(
             "device write recovery required before retrying (backup: {})",
-            display_path(&backup)
+            backup.display()
         )));
     }
     Ok(())

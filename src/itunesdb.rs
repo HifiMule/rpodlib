@@ -5333,8 +5333,14 @@ impl Track {
         let mountpoint = mountpoint.as_ref();
 
         let fs_path = filename_ipod_to_fs(ipod_path);
-        let relative = fs_path.trim_start_matches('/');
-        let direct = mountpoint.join(relative);
+        // Join component-wise so the result uses platform separators even
+        // when the converted path contains '/' (Windows accepts both).
+        let mut direct = mountpoint.to_path_buf();
+        for component in fs_path.trim_start_matches('/').split('/') {
+            if !component.is_empty() {
+                direct.push(component);
+            }
+        }
         if direct.exists() {
             return Some(direct);
         }
@@ -7352,7 +7358,14 @@ mod tests {
                 let assert_recovery_error = |error: crate::Error| {
                     let error = error.to_string();
                     assert!(error.contains("recovery required"), "{error}");
-                    assert!(error.contains(&backup.display().to_string()), "{error}");
+                    // Call sites report the backup path either as supplied or
+                    // canonicalized (on Windows that expands short names like
+                    // RUNNER~1 and adds the \\?\ prefix), so accept either form.
+                    let canonical = backup.canonicalize().unwrap().display().to_string();
+                    assert!(
+                        error.contains(&backup.display().to_string()) || error.contains(&canonical),
+                        "{error}"
+                    );
                 };
                 assert_recovery_error(db.write_to_mountpoint().unwrap_err());
                 assert_recovery_error(db.write_shuffle_to_mountpoint(false).unwrap_err());
