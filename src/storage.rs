@@ -78,6 +78,30 @@ pub fn storage_info(_mountpoint: impl AsRef<Path>) -> std::io::Result<StorageInf
     ))
 }
 
+/// Query capacity and free space of one numbered music directory
+/// (`iPod_Control/Music/F<index>`) on a mounted device, in the spirit of
+/// libgpod's per-directory storage accounting. `index` is zero-based and
+/// must be below [`crate::paths::musicdirs_number_by_mountpoint`].
+pub fn music_dir_storage_info(
+    mountpoint: impl AsRef<Path>,
+    index: usize,
+) -> std::io::Result<StorageInfo> {
+    let mountpoint = mountpoint.as_ref();
+    let music_dir = crate::paths::get_music_dir(mountpoint).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "music directory not found on mountpoint",
+        )
+    })?;
+    if index >= crate::paths::musicdirs_number_by_mountpoint(mountpoint) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("music directory F{index:02} does not exist"),
+        ));
+    }
+    storage_info(music_dir.join(format!("F{index:02}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,5 +117,19 @@ mod tests {
                 .join("missing")
         )
         .is_err());
+    }
+
+    #[test]
+    fn music_dir_storage_info_rejects_missing_music_dir_and_bad_index() {
+        let root = std::env::temp_dir();
+        assert!(music_dir_storage_info(&root, 0).is_err());
+
+        let device = std::env::temp_dir().join(format!("rpodlib-storage-{}", std::process::id()));
+        let music = device.join("iPod_Control").join("Music");
+        std::fs::create_dir_all(music.join("F00")).unwrap();
+        let info = music_dir_storage_info(&device, 0).unwrap();
+        assert!(info.capacity > 0);
+        assert!(music_dir_storage_info(&device, 1).is_err());
+        let _ = std::fs::remove_dir_all(&device);
     }
 }

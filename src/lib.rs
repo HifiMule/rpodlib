@@ -23,6 +23,7 @@ pub mod image;
 #[cfg(feature = "iphone")]
 #[allow(unsafe_code)]
 pub mod iphone;
+pub mod ipod;
 pub mod ipod_info;
 pub mod itunesdb;
 pub mod paths;
@@ -48,7 +49,7 @@ pub use artworkdb::{
     generate_artwork, generate_artwork_with_limit, merge_existing_artwork, parse_photo_db,
     serialize_artwork_db, serialize_photo_db, GeneratedArtwork, GeneratedIthmb, MergedArtwork,
 };
-pub use chapterdata::{Chapter, ChapterData};
+pub use chapterdata::{build_chapter_blob, Chapter, ChapterData};
 pub use device::{ChecksumType, DeviceCapabilities, FlatSysInfo, IpodGeneration, ShadowDbVersion};
 pub use error::{Error, ErrorKind, Result};
 pub use hash::{
@@ -56,6 +57,7 @@ pub use hash::{
     hash72_generate, hash72_itunesdb_sha1, hash_ab_generate, hash_ab_itunesdb_sha1,
     hash_ab_random_bytes, hex_uuid_from_str, write_hash58, write_hash72, write_hash_ab,
 };
+pub use ipod::{ArtworkLinkUpdate, ArtworkSyncReport, IpodDevice};
 pub use image::{
     image_format_from_id, ipod_image_from_mhni, thumb_format_byte_order, thumb_format_is_rotated,
     ByteOrder, IpodImageItem, ThumbnailPreviewContext,
@@ -88,6 +90,6 @@ pub use playcounts::{
     PlayCountsSource,
 };
 pub use sysinfo::{ArtworkFormat, SysInfoProperties, ThumbFormat};
-pub use storage::{storage_info, StorageInfo};
+pub use storage::{music_dir_storage_info, storage_info, StorageInfo};
 pub use tzinfo::read_prefs_timezone;
 pub use zlib::compress_itunescdb;

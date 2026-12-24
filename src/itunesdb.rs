@@ -51,7 +51,7 @@ fn mac_to_unix(t: u32, timezone_shift: i32) -> i64 {
     }
 }
 
-fn unix_to_mac(t: i64, timezone_shift: i32) -> u32 {
+pub(crate) fn unix_to_mac(t: i64, timezone_shift: i32) -> u32 {
     if t == 0 {
         0
     } else {
@@ -4025,6 +4025,64 @@ impl ItunesDb {
         self.playlists.iter().find(|p| p.is_podcast)
     }
 
+    /// The Audiobooks special playlist: the first non-podcast playlist whose
+    /// members are all audiobook tracks, if any. Complements
+    /// [`Self::playlist_is_audiobooks`].
+    pub fn audiobooks_playlist(&self) -> Option<&Playlist> {
+        self.playlists
+            .iter()
+            .find(|p| !p.is_podcast && self.playlist_is_audiobooks(p))
+    }
+
+    /// Add a podcast episode to the database and the Podcasts playlist,
+    /// creating the playlist when missing. The track is tagged with
+    /// [`MEDIA_TYPE_PODCAST`] and its `id` is returned.
+    ///
+    /// Mirrors the episode-add half of libgpod's podcast sync path
+    /// (`itdb_playlist_podcasts()` + `itdb_playlist_add_track()`).
+    pub fn add_podcast_episode(&mut self, mut track: Track, device_supports_video: bool) -> u32 {
+        track.media_type |= MEDIA_TYPE_PODCAST;
+        self.add_track(track, None, device_supports_video);
+        let id = self.tracks.last().expect("track was just added").id;
+        if self.podcasts_playlist().is_none() {
+            let mut playlist = Playlist::new("Podcasts", false);
+            playlist.is_podcast = true;
+            self.add_playlist(playlist, None);
+        }
+        if let Some(playlist) = self.playlists.iter_mut().find(|p| p.is_podcast) {
+            if !playlist.track_ids.contains(&id) {
+                playlist.add_track(id, None);
+            }
+        }
+        id
+    }
+
+    /// Add an audiobook episode to the database and the Audiobooks playlist,
+    /// creating the playlist when missing. The track is tagged with
+    /// [`MEDIA_TYPE_AUDIOBOOK`] and its `id` is returned.
+    pub fn add_audiobook_episode(&mut self, mut track: Track, device_supports_video: bool) -> u32 {
+        track.media_type |= MEDIA_TYPE_AUDIOBOOK;
+        self.add_track(track, None, device_supports_video);
+        let id = self.tracks.last().expect("track was just added").id;
+        // `playlist_is_audiobooks` is false for an empty playlist, so also
+        // match a previously created but still empty "Audiobooks" playlist.
+        let index = self.playlists.iter().position(|p| {
+            !p.is_podcast && (p.name == "Audiobooks" || self.playlist_is_audiobooks(p))
+        });
+        let index = match index {
+            Some(index) => index,
+            None => {
+                self.add_playlist(Playlist::new("Audiobooks", false), None);
+                self.playlists.len() - 1
+            }
+        };
+        let playlist = &mut self.playlists[index];
+        if !playlist.track_ids.contains(&id) {
+            playlist.add_track(id, None);
+        }
+        id
+    }
+
     /// Return `true` when `track_id` is present in `playlist`.
     ///
     /// Passing `None` uses the master playlist, matching
@@ -4503,6 +4561,45 @@ impl Playlist {
             spl_rules,
             mhsd5_type: None,
         }
+    }
+
+    /// Build a smart playlist matching tracks added within the last `days`
+    /// days, optionally limited to the `limit` most recently added songs.
+    ///
+    /// This is the convenience equivalent of libgpod's hand-built
+    /// "Recently Added" SPL: one `IS_IN_THE_LAST` rule on the date-added
+    /// field with a song-count limit sorted most-recently-added first.
+    pub fn smart_recently_added(title: impl Into<String>, days: u32, limit: Option<u32>) -> Self {
+        let mut playlist = Self::new(title, true);
+        playlist.spl_rules = Some(SplRules {
+            unk004: 0,
+            match_operator: SplMatch::And,
+            rules: vec![SplRule {
+                field: SplField(FIELD_DATE_ADDED),
+                action: SplAction(ACTION_IS_IN_THE_LAST),
+                value: SplRuleValue::Numeric {
+                    // ITDB_SPL_DATE_IDENTIFIER sentinel, as stored on disk.
+                    fromvalue: DATE_IDENTIFIER,
+                    fromdate: -i64::from(days),
+                    fromunits: 86_400, // seconds per day
+                    tovalue: DATE_IDENTIFIER,
+                    todate: 0,
+                    tounits: 0,
+                    unk052: 0,
+                    unk056: 0,
+                    unk060: 0,
+                    unk064: 0,
+                    unk068: 0,
+                },
+            }],
+        });
+        if let Some(pref) = playlist.spl_pref.as_mut() {
+            pref.check_limits = limit.is_some();
+            pref.limit_type = LimitType::Songs;
+            pref.limit_sort = LimitSort::MostRecentlyAdded;
+            pref.limit_value = limit.unwrap_or(0);
+        }
+        playlist
     }
 
     /// Duplicate this playlist for later insertion into a database.

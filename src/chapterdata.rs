@@ -52,6 +52,16 @@ impl ChapterData {
     }
 }
 
+/// Build the chapter blob stored alongside audiobook tracks, equivalent to
+/// libgpod's `itdb_chapterdata_build_chapter_blob_internal`.
+///
+/// The blob is a big-endian QuickTime `sean` atom with one `chap` child per
+/// chapter and a trailing `hedr` sentinel, without the surrounding MHOD
+/// header (the writer prepends that when serializing MHOD type 17).
+pub fn build_chapter_blob(chapters: &ChapterData) -> Vec<u8> {
+    crate::itunesdb::sqlite_chapter_blob(chapters)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,5 +105,28 @@ mod tests {
         cd.add_chapter(1000, "A");
         let dup = cd.clone();
         assert_eq!(cd, dup);
+    }
+
+    #[test]
+    fn build_chapter_blob_emits_sean_atom_with_chap_and_hedr() {
+        let mut cd = ChapterData::new();
+        cd.add_chapter(0, "Intro");
+        cd.add_chapter(60_000, "Chapter 1");
+        let blob = build_chapter_blob(&cd);
+        // Payload starts after the drained 24-byte MHOD header: three LE zero
+        // words, then the big-endian sean atom.
+        assert_eq!(&blob[..12], &[0; 12]);
+        let total = u32::from_be_bytes(blob[12..16].try_into().unwrap());
+        assert_eq!(total as usize, blob.len() - 12);
+        assert_eq!(&blob[16..20], b"sean");
+        // Two chapters plus the hedr sentinel.
+        let children = u32::from_be_bytes(blob[24..28].try_into().unwrap());
+        assert_eq!(children, 3);
+        assert!(blob.windows(4).any(|w| w == b"chap"));
+        assert!(blob.windows(4).any(|w| w == b"hedr"));
+        // startpos=0 was coerced to 1, stored big-endian inside the chap atom
+        // (chap total_len at +0x20, "chap" at +0x24, startpos at +0x28).
+        let startpos = u32::from_be_bytes(blob[40..44].try_into().unwrap());
+        assert_eq!(startpos, 1);
     }
 }
