@@ -2,7 +2,11 @@
 //!
 //! This module covers the bounded, format-level part of `db-image-parser.c`
 //! and `itdb_thumb.c`: resolving `mhni` records to known device image formats
-//! and exposing byte-order semantics for `ItdbThumbFormat`.
+//! and exposing byte-order semantics for `ItdbThumbFormat`. The ithmb decoder
+//! reads packed records and applies the visible crop from `itdb_artwork.c`.
+
+mod ithmb;
+pub(crate) mod preview;
 
 use crate::device::DeviceCapabilities;
 pub use crate::gdk_pixbuf::GdkThumbnailProcessor;
@@ -510,6 +514,20 @@ pub fn pack_rgb888_thumbnail(
     Ok(output)
 }
 
+fn check_i420_chroma(width: usize, height: usize, area: usize, size: usize) -> Result<()> {
+    let last = ((height - 1) / 2)
+        .checked_mul(width / 2)
+        .and_then(|n| n.checked_add((width - 1) / 2))
+        .and_then(|n| n.checked_add(area + area / 4));
+    if last.is_none_or(|n| n >= size) {
+        return Err(crate::Error::parse(
+            ErrorKind::Image,
+            "I420 chroma exceeds thumbnail buffer",
+        ));
+    }
+    Ok(())
+}
+
 /// Pack an already-scaled image in libgpod's UYVY or I420 layout.
 /// UYVY requires an even width. Odd sizes follow libgpod's overlapping plane
 /// or field offsets, which can lose color data. Padding is black and I420's
@@ -575,16 +593,7 @@ pub fn pack_yuv_thumbnail(
         .filter(|n| *n < u32::MAX as usize)
         .ok_or_else(|| crate::Error::parse(ErrorKind::Image, "YUV size overflow"))?;
     if planar {
-        let last = ((height - 1) / 2)
-            .checked_mul(width / 2)
-            .and_then(|n| n.checked_add((width - 1) / 2))
-            .and_then(|n| n.checked_add(area + area / 4));
-        if last.is_none_or(|n| n >= size) {
-            return Err(crate::Error::parse(
-                ErrorKind::Image,
-                "I420 chroma exceeds thumbnail buffer",
-            ));
-        }
+        check_i420_chroma(width, height, area, size)?;
     }
     let mut output = Vec::new();
     output
@@ -1247,6 +1256,126 @@ mod tests {
             gamma: 1.0,
             associated_format: 0,
             row_bytes_alignment: 8,
+        }
+    }
+
+    #[test]
+    fn ithmb_padded_slots_crop_and_seek() {
+        let mut format = packing_format(ThumbFormat::Rgb565Be);
+        format.height = 3;
+        format.padding = 32;
+        let mut file = IthmbBuilder::new(format.clone(), 1, IthmbKind::Photo).unwrap();
+        let mut source = OwnedThumbnailPixels {
+            pixels: vec![0, 0, 0],
+            width: 1,
+            height: 1,
+            layout: PixelLayout::Rgb,
+        };
+        file.push(&source.as_view()).unwrap();
+        source.pixels = vec![255, 131, 7];
+        let item = file.push(&source.as_view()).unwrap();
+        assert_eq!((item.offset, item.size), (32, 24));
+        let image = item.image_item(&format).unwrap();
+        let decoded = image.decode_ithmb(file.as_bytes()).unwrap();
+        assert_eq!((decoded.width, decoded.height), (1, 1));
+        assert_eq!(decoded.pixels, [248, 128, 0]);
+        assert_eq!(
+            image
+                .read_ithmb(&mut std::io::Cursor::new(file.as_bytes()))
+                .unwrap(),
+            decoded
+        );
+        assert!(image.decode_ithmb(&file.as_bytes()[..55]).is_err());
+        format.format_id += 1;
+        assert!(item.image_item(&format).is_err());
+    }
+
+    #[test]
+    fn ithmb_signed_crop_and_invalid_records() {
+        let mut item = IpodImageItem {
+            format: packing_format(ThumbFormat::Rgb555Le90),
+            width: 5,
+            height: 3,
+            horizontal_padding: -2,
+            vertical_padding: 1,
+            offset: 0,
+            size: 16,
+        };
+        let mut data = [0; 16];
+        data[8..14].copy_from_slice(&[0, 252, 224, 131, 31, 128]);
+        let decoded = item.decode_ithmb(&data).unwrap();
+        assert_eq!((decoded.width, decoded.height), (3, 1));
+        assert_eq!(
+            item.decoded_rgb_dimensions().unwrap(),
+            (decoded.width, decoded.height)
+        );
+        assert_eq!(decoded.pixels, [248, 0, 0, 0, 248, 0, 0, 0, 248]);
+        item.horizontal_padding = i16::MIN;
+        assert!(item.decoded_rgb_dimensions().is_err());
+        assert!(item.decode_ithmb(&data).is_err());
+        item.horizontal_padding = 0;
+        item.offset = u32::MAX;
+        assert!(item.decode_ithmb(&data).is_err());
+        item.offset = 0;
+        item.size = 15;
+        assert!(item.decode_ithmb(&data).is_err());
+        item.format.width = i32::MAX;
+        item.format.height = i32::MAX;
+        assert!(item.decode_ithmb(&data).is_err());
+    }
+
+    #[test]
+    fn ithmb_rejects_invalid_layouts_before_reading_pixels() {
+        for (encoding, w, h) in [
+            (ThumbFormat::UyvyBe, 3, 2),
+            (ThumbFormat::RecRgb555Le, 3, 3),
+            (ThumbFormat::RecRgb555Be, 4, 2),
+            (ThumbFormat::ExperimentalLe, 2, 2),
+        ] {
+            let mut format = packing_format(encoding);
+            format.width = w;
+            format.height = h;
+            format.row_bytes_alignment = 0;
+            let item = IpodImageItem {
+                format,
+                offset: 1,
+                size: (w * h * 2) as u32,
+                width: w as i16,
+                height: h as i16,
+                horizontal_padding: 0,
+                vertical_padding: 0,
+            };
+            let mut input = std::io::Cursor::new([0u8; 32]);
+            assert!(item.read_ithmb(&mut input).is_err(), "{encoding:?}");
+            assert_eq!(input.position(), 0);
+        }
+    }
+
+    #[test]
+    fn ithmb_recursive_quadrants_and_rgb888_byte_order() {
+        let mut item = IpodImageItem {
+            format: packing_format(ThumbFormat::RecRgb555Be),
+            width: 2,
+            height: 2,
+            horizontal_padding: 0,
+            vertical_padding: 0,
+            offset: 0,
+            size: 8,
+        };
+        item.format.width = 2;
+        item.format.row_bytes_alignment = 0;
+        let rgb = item
+            .decode_ithmb(&[124, 0, 0, 31, 3, 224, 127, 255])
+            .unwrap();
+        assert_eq!(rgb.pixels, [248, 0, 0, 0, 248, 0, 0, 0, 248, 248, 248, 248]);
+        item.format.height = 1;
+        item.height = 1;
+        for (format, data) in [
+            (ThumbFormat::Rgb888Be, [255, 1, 2, 3, 0, 4, 5, 6]),
+            (ThumbFormat::Rgb888Le90, [3, 2, 1, 255, 6, 5, 4, 0]),
+        ] {
+            item.format.format = format;
+            assert_eq!(item.decode_ithmb(&data).unwrap().pixels, [1, 2, 3, 4, 5, 6]);
         }
     }
 

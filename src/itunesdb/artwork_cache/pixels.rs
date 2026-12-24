@@ -1,0 +1,1396 @@
+//! Bounded LRU shared by decoded track images and their scaled previews.
+use super::{ArtworkCache, Stamp, ThumbnailMemoryUsage};
+use crate::image::preview::{preview_path, resize, PreviewRequest};
+use crate::image::{GdkThumbnailProcessor, IpodImageItem, OwnedThumbnailPixels};
+use crate::itunesdb::thumbnail_stream::OutputSize;
+use crate::{Result, Thumb};
+use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::num::NonZeroUsize;
+use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex, Weak};
+
+const MAX_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ENTRIES: usize = 128;
+type Pixels = Arc<OwnedThumbnailPixels>;
+type Target = Option<(usize, usize)>;
+
+#[derive(PartialEq)]
+enum Source<'a> {
+    Stored(Stamp, IpodImageItem),
+    File(Stamp),
+    Memory(Cow<'a, [u8]>),
+}
+
+impl Source<'_> {
+    fn stamp(&self) -> Option<&Stamp> {
+        match self {
+            Self::Stored(stamp, _) | Self::File(stamp) => Some(stamp),
+            Self::Memory(_) => None,
+        }
+    }
+
+    fn key(&self) -> Arc<Source<'static>> {
+        Arc::new(match self {
+            Self::Stored(s, record) => Source::Stored(s.clone(), record.clone()),
+            Self::File(s) => Source::File(s.clone()),
+            Self::Memory(data) => Source::Memory(Cow::Owned(data.to_vec())),
+        })
+    }
+
+    fn cost(&self) -> usize {
+        match self {
+            Self::Memory(data) => data.len(),
+            Self::Stored(s, _) | Self::File(s) => s.path.as_os_str().len(),
+        }
+    }
+}
+
+struct Entry {
+    source: Arc<Source<'static>>,
+    target: Target,
+    pixels: Pixels,
+}
+
+// Only active callers own a flight. A completed or unwound flight leaves no
+// retained source or pixel buffer in the registry.
+struct Flight {
+    source: Arc<Source<'static>>,
+    target: Target,
+    result: Mutex<Option<Pixels>>,
+}
+
+#[derive(Default)]
+pub(super) struct PixelCache {
+    limit: Option<NonZeroUsize>,
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    generation: Arc<()>,
+    active: usize,
+    claims: Vec<Claim>,
+    flights: Vec<Weak<Flight>>,
+    entries: VecDeque<Entry>,
+    bytes: usize,
+}
+
+// A single database charge for an admitted output (or its cold working
+// peak). The leader publishes pixels; all consumers own a reference to the
+// claim until delivery. Generation is part of the key, even after clear.
+struct Claim {
+    id: Arc<()>,
+    generation: Arc<()>,
+    source: Arc<Source<'static>>,
+    target: Target,
+    charge: usize,
+    users: usize,
+    pixels: Option<Pixels>,
+}
+
+/// Retain an admitted shared result until the final delivery finishes.
+pub(in crate::itunesdb) struct SharedOutputPermit<'a> {
+    cache: &'a PixelCache,
+    id: Arc<()>,
+    leader: bool,
+}
+
+impl Drop for SharedOutputPermit<'_> {
+    fn drop(&mut self) {
+        let mut state = self.cache.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pos) = state
+            .claims
+            .iter()
+            .position(|c| Arc::ptr_eq(&c.id, &self.id))
+        else {
+            return; // the failed leader already removed this claim
+        };
+        let claim = &mut state.claims[pos];
+        claim.users -= 1;
+        if claim.users == 0 || (self.leader && claim.pixels.is_none()) {
+            let claim = state.claims.swap_remove(pos);
+            state.active -= claim.charge;
+            if Arc::ptr_eq(&claim.generation, &state.generation) {
+                if let Some(pixels) = claim.pixels {
+                    let cap = (self.cache.limit.unwrap().get() - state.active).min(MAX_BYTES);
+                    state.insert(&claim.source, claim.target, &pixels, cap);
+                }
+            }
+        }
+        self.cache.changed.notify_all();
+    }
+}
+
+pub(in crate::itunesdb) type LeasedPixels<'a> = (Pixels, Option<SharedOutputPermit<'a>>);
+
+impl State {
+    fn take(&mut self, source: &Source<'_>, target: Target) -> Option<Entry> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.target == target && e.source.as_ref() == source)?;
+        let entry = self.entries.remove(pos)?;
+        self.bytes -= entry.source.cost() + entry.pixels.pixels.capacity();
+        Some(entry)
+    }
+
+    fn get(&mut self, source: &Source<'_>, target: Target) -> Option<Pixels> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.target == target && e.source.as_ref() == source)?;
+        let entry = self.entries.remove(pos)?;
+        let result = Arc::clone(&entry.pixels);
+        self.entries.push_front(entry);
+        Some(result)
+    }
+
+    fn evict_one(&mut self) {
+        let evicted = self
+            .entries
+            .pop_back()
+            .expect("nonempty cache over capacity");
+        self.bytes -= evicted.source.cost() + evicted.pixels.pixels.capacity();
+    }
+
+    fn evict_to(&mut self, max_bytes: usize) {
+        while self.bytes > max_bytes {
+            self.evict_one();
+        }
+    }
+
+    fn insert(
+        &mut self,
+        source: &Arc<Source<'static>>,
+        target: Target,
+        pixels: &Pixels,
+        cap: usize,
+    ) {
+        let cost = source.cost().saturating_add(pixels.pixels.capacity());
+        if cost > cap || source.stamp().is_some_and(|s| s.modified.is_none()) {
+            return;
+        }
+        // An intermediate native flight can have retained the same key.
+        self.take(source, target);
+        self.evict_to(cap - cost);
+        while self.entries.len() >= MAX_ENTRIES {
+            self.evict_one();
+        }
+        self.entries.push_front(Entry {
+            source: Arc::clone(source),
+            target,
+            pixels: Arc::clone(pixels),
+        });
+        self.bytes += cost;
+    }
+}
+
+impl PixelCache {
+    pub(super) fn with_limit(limit: Option<NonZeroUsize>) -> Self {
+        Self {
+            limit,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn limit(&self) -> Option<NonZeroUsize> {
+        self.limit
+    }
+
+    pub(super) fn set_limit(&mut self, limit: Option<NonZeroUsize>) {
+        self.limit = limit;
+        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        // Exclusive access excludes outstanding retrieval permits.
+        debug_assert_eq!(state.active, 0);
+        state.evict_to(limit.map_or(MAX_BYTES, |limit| limit.get().min(MAX_BYTES)));
+    }
+
+    pub(super) fn usage(&self) -> ThumbnailMemoryUsage {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        ThumbnailMemoryUsage {
+            limit_bytes: self.limit,
+            active_rgb_bytes: state.active,
+            cached_bytes: state.bytes,
+        }
+    }
+
+    fn allocation(
+        size: OutputSize,
+        local_cap: Option<usize>,
+        limit: usize,
+    ) -> Result<(usize, usize)> {
+        let cap = limit.min(local_cap.unwrap_or(usize::MAX));
+        let bytes = match size {
+            OutputSize::Native { output: bytes, .. } if bytes > cap => {
+                return Err(super::itunes_err(
+                    "thumbnail exceeds database RGB byte budget",
+                ));
+            }
+            OutputSize::Native { output: bytes, .. } => bytes,
+            OutputSize::AtMost(bytes) => bytes.min(cap),
+            OutputSize::Unknown => cap,
+        };
+        let working = match size {
+            OutputSize::Native { working, .. } => working,
+            _ => 0,
+        };
+        bytes
+            .checked_add(working)
+            .filter(|&total| total <= limit)
+            .ok_or_else(|| super::itunes_err("thumbnail exceeds database working byte budget"))?;
+        Ok((bytes, working))
+    }
+
+    /// Cache hits transfer retained bytes into an active claim under the
+    /// same mutex. Matching active requests join the original charge, even
+    /// while the leader is decoding. Only a cold leader needs the peak.
+    fn load_leased<'a>(
+        &'a self,
+        generation: &Arc<()>,
+        source: &Source<'_>,
+        target: Target,
+        size: OutputSize,
+        local_cap: Option<usize>,
+        wait: bool,
+        cancelled: &dyn Fn() -> bool,
+        decode: impl FnOnce(Option<usize>, Option<Pixels>) -> Result<Pixels>,
+    ) -> Result<LeasedPixels<'a>> {
+        let Some(limit) = self.limit.map(NonZeroUsize::get) else {
+            return Ok((decode(local_cap, None)?, None));
+        };
+        let output_cap = local_cap.unwrap_or(usize::MAX).min(limit);
+        loop {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if cancelled() {
+                return Err(super::itunes_err("thumbnail batch cancelled"));
+            }
+            if let Some(claim) = state.claims.iter_mut().find(|c| {
+                Arc::ptr_eq(generation, &c.generation)
+                    && c.target == target
+                    && c.source.as_ref() == source
+            }) {
+                claim.users += 1;
+                let permit = SharedOutputPermit {
+                    cache: self,
+                    id: claim.id.clone(),
+                    leader: false,
+                };
+                // Hold a claim reference before waiting, so even an uncached
+                // oversized result cannot disappear before followers see it.
+                loop {
+                    if cancelled() {
+                        drop(state);
+                        drop(permit);
+                        return Err(super::itunes_err("thumbnail batch cancelled"));
+                    }
+                    match state.claims.iter().find(|c| Arc::ptr_eq(&c.id, &permit.id)) {
+                        Some(c) if c.pixels.is_some() => {
+                            let pixels = c.pixels.as_ref().unwrap().clone();
+                            drop(state);
+                            if pixels.pixels.len() > output_cap {
+                                return Err(super::itunes_err(
+                                    "thumbnail exceeds batch RGB byte budget",
+                                ));
+                            }
+                            return Ok((pixels, Some(permit)));
+                        }
+                        None => break, // failed leader: retry normal admission
+                        _ => state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner()),
+                    }
+                }
+                drop(state);
+                drop(permit);
+                continue;
+            }
+
+            // Do not pin a cache hit until local output admission succeeds.
+            // Transfer its cost rather than evicting and decoding it again.
+            if Arc::ptr_eq(generation, &state.generation) {
+                if let Some(hit) = state
+                    .entries
+                    .iter()
+                    .find(|e| e.target == target && e.source.as_ref() == source)
+                {
+                    if hit.pixels.pixels.len() > output_cap {
+                        return Err(super::itunes_err("thumbnail exceeds batch RGB byte budget"));
+                    }
+                    let hit = state.take(source, target).unwrap();
+                    let charge = hit.pixels.pixels.len();
+                    let pixels = hit.pixels.clone();
+                    let id = Arc::new(());
+                    state.active += charge;
+                    state.claims.push(Claim {
+                        id: id.clone(),
+                        generation: generation.clone(),
+                        source: hit.source,
+                        target,
+                        charge,
+                        users: 1,
+                        pixels: Some(hit.pixels),
+                    });
+                    return Ok((
+                        pixels,
+                        Some(SharedOutputPermit {
+                            cache: self,
+                            id,
+                            leader: false,
+                        }),
+                    ));
+                }
+            }
+
+            // A resize can skip packed-record decoding if the native image
+            // is already available. Borrow it only under the admission lock;
+            // clone it after capacity is granted, before LRU eviction.
+            let native = if target.is_some() && matches!(source, Source::Stored(..)) {
+                state
+                    .claims
+                    .iter()
+                    .find(|c| {
+                        Arc::ptr_eq(generation, &c.generation)
+                            && c.target.is_none()
+                            && c.source.as_ref() == source
+                            && c.pixels.is_some()
+                    })
+                    .and_then(|c| c.pixels.as_ref())
+                    .or_else(|| {
+                        if !Arc::ptr_eq(generation, &state.generation) {
+                            return None;
+                        }
+                        state
+                            .entries
+                            .iter()
+                            .find(|e| e.target.is_none() && e.source.as_ref() == source)
+                            .map(|e| &e.pixels)
+                    })
+            } else {
+                None
+            };
+            let plan = match (size, native) {
+                (OutputSize::Native { output, .. }, Some(pixels)) => OutputSize::Native {
+                    output,
+                    working: pixels.pixels.len(),
+                },
+                _ => size,
+            };
+            let (output, working) = Self::allocation(plan, local_cap, limit)?;
+            let charge = output + working;
+            if state.active > limit - charge {
+                if !wait {
+                    return Err(super::itunes_err(
+                        "database thumbnail RGB byte budget is occupied; use streaming retrieval",
+                    ));
+                }
+                state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+                drop(state);
+                continue;
+            }
+            let native = native.cloned();
+            let cache_cap = limit - state.active - charge;
+            state.evict_to(cache_cap);
+            let id = Arc::new(());
+            state.active += charge;
+            state.claims.push(Claim {
+                id: id.clone(),
+                generation: generation.clone(),
+                source: source.key(),
+                target,
+                charge,
+                users: 1,
+                pixels: None,
+            });
+            let permit = SharedOutputPermit {
+                cache: self,
+                id,
+                leader: true,
+            };
+            drop(state);
+            let pixels = decode(Some(output), native)?;
+            let actual = pixels.pixels.len();
+            if actual > output {
+                return Err(super::itunes_err("thumbnail exceeds batch RGB byte budget"));
+            }
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            // The leader keeps its own claim live even across cache clearing.
+            if Arc::ptr_eq(generation, &state.generation) {
+                state.take(source, target);
+            }
+            let claim = state
+                .claims
+                .iter_mut()
+                .find(|c| Arc::ptr_eq(&c.id, &permit.id))
+                .unwrap();
+            claim.pixels = Some(pixels.clone());
+            claim.charge = actual;
+            state.active -= charge - actual;
+            self.changed.notify_all();
+            drop(state);
+            return Ok((pixels, Some(permit)));
+        }
+    }
+
+    pub(super) fn wake_waiters(&self) {
+        // Pair cancellation notification with the same mutex used by admission.
+        let _state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.changed.notify_all();
+    }
+
+    fn generation(&self) -> Arc<()> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
+            .clone()
+    }
+
+    fn clear(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.generation = Arc::new(());
+        state.entries.clear();
+        state.bytes = 0;
+        state.flights.clear();
+        // Keep active reservations charged even if their cache was cleared.
+    }
+
+    #[cfg(test)]
+    fn load(
+        &self,
+        source: &Source<'_>,
+        target: Target,
+        decode: impl FnOnce() -> Result<(Pixels, bool)>,
+    ) -> Result<Pixels> {
+        self.load_in(&self.generation(), source, target, decode)
+    }
+
+    // The global mutex protects just LRU bookkeeping and flight registration.
+    // Wait for this key, not unrelated thumbnails; work never holds state.
+    // The loader returns whether to retain the result (false for a native alias).
+    fn load_in(
+        &self,
+        generation: &Arc<()>,
+        source: &Source<'_>,
+        target: Target,
+        decode: impl FnOnce() -> Result<(Pixels, bool)>,
+    ) -> Result<Pixels> {
+        let flight = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let current = Arc::ptr_eq(generation, &state.generation);
+            // A scaled request has already reserved its own intermediate
+            // peak, so it can safely borrow an active native result.
+            if let Some(hit) = state
+                .claims
+                .iter()
+                .find(|c| {
+                    Arc::ptr_eq(generation, &c.generation)
+                        && c.target == target
+                        && c.source.as_ref() == source
+                })
+                .and_then(|c| c.pixels.as_ref())
+            {
+                return Ok(hit.clone());
+            }
+            if current {
+                if let Some(hit) = state.get(source, target) {
+                    return Ok(hit);
+                }
+            }
+            let mut matching = None;
+            state.flights.retain(|weak| {
+                let Some(flight) = weak.upgrade() else {
+                    return false;
+                };
+                if current && flight.target == target && flight.source.as_ref() == source {
+                    matching = Some(flight);
+                }
+                true
+            });
+            matching.unwrap_or_else(|| {
+                let flight = Arc::new(Flight {
+                    source: source.key(),
+                    target,
+                    result: Mutex::default(),
+                });
+                if current {
+                    state.flights.push(Arc::downgrade(&flight));
+                }
+                flight
+            })
+        };
+        // A failure or panic leaves the slot empty, so a waiter can retry.
+        let mut result = flight.result.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = result.as_ref() {
+            return Ok(Arc::clone(hit));
+        }
+        let (pixels, retain) = decode()?;
+        if let Some(stamp) = source.stamp() {
+            if Stamp::read(&stamp.path)? != *stamp {
+                return Err(super::itunes_err("thumbnail source changed while decoding"));
+            }
+        }
+        if retain {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if Arc::ptr_eq(generation, &state.generation) {
+                let cap = self.limit.map_or(MAX_BYTES, |limit| {
+                    (limit.get() - state.active).min(MAX_BYTES)
+                });
+                state.insert(&flight.source, target, &pixels, cap);
+            }
+        }
+        *result = Some(Arc::clone(&pixels));
+        Ok(pixels)
+    }
+}
+
+impl ArtworkCache {
+    #[cfg(test)]
+    pub(in crate::itunesdb) fn test_reservation(
+        &self,
+        key: u8,
+        size: OutputSize,
+        local_cap: Option<usize>,
+        wait: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<SharedOutputPermit<'_>>> {
+        let source = Source::Memory(Cow::Owned(vec![key]));
+        self.pixels
+            .load_leased(
+                &self.pixels.generation(),
+                &source,
+                None,
+                size,
+                local_cap,
+                wait,
+                cancelled,
+                |allowed, _| {
+                    let bytes = allowed.unwrap();
+                    Ok(Arc::new(OwnedThumbnailPixels {
+                        width: bytes / 3,
+                        height: 1,
+                        pixels: vec![0; bytes],
+                        layout: crate::image::PixelLayout::Rgb,
+                    }))
+                },
+            )
+            .map(|(_, permit)| permit)
+    }
+
+    pub(super) fn clear_pixels(&self) {
+        self.pixels.clear();
+    }
+
+    pub(in crate::itunesdb) fn stored_preview(
+        &self,
+        root: &Path,
+        request: PreviewRequest<'_>,
+        local_cap: Option<usize>,
+        wait: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<LeasedPixels<'_>> {
+        let cache = &self.pixels;
+        let generation = cache.generation();
+        let path = preview_path(root, request.item)?;
+        let source = Source::Stored(Stamp::read(&path)?, request.record.clone());
+        let (output, working) = request.memory_plan()?;
+        let native_dims = request.record.decoded_rgb_dimensions()?;
+        let target = request.target.filter(|&target| target != native_dims);
+        let budgeted = cache.limit().is_some();
+        let native = || {
+            cache.load_in(&generation, &source, None, || {
+                let pixels = request
+                    .record
+                    .read_ithmb(&mut std::fs::File::open(&path)?)?;
+                Ok((Arc::new(pixels), !budgeted || target.is_some()))
+            })
+        };
+        cache.load_leased(
+            &generation,
+            &source,
+            target,
+            OutputSize::Native { output, working },
+            local_cap,
+            wait,
+            cancelled,
+            |_, pinned| {
+                let Some((w, h)) = target else {
+                    return native();
+                };
+                cache.load_in(&generation, &source, target, || {
+                    let decoded = match pinned {
+                        Some(pixels) => pixels,
+                        None => native()?,
+                    };
+                    Ok((Arc::new(resize(&decoded, w, h)?), !budgeted))
+                })
+            },
+        )
+    }
+
+    pub(in crate::itunesdb) fn pending_preview(
+        &self,
+        thumb: &Thumb,
+        width: i32,
+        height: i32,
+        size: OutputSize,
+        local_cap: Option<usize>,
+        wait: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<LeasedPixels<'_>> {
+        let cache = &self.pixels;
+        let generation = cache.generation();
+        let source = match thumb {
+            Thumb::File { filename, .. } => Source::File(Stamp::read(&filename.canonicalize()?)?),
+            Thumb::Memory { data, .. } => Source::Memory(Cow::Borrowed(data)),
+            Thumb::Ipod { .. } => return Err(super::itunes_err("expected a pending image")),
+        };
+        let target = (width > 0 && height > 0).then_some((width as usize, height as usize));
+        cache.load_leased(
+            &generation,
+            &source,
+            target,
+            size,
+            local_cap,
+            wait,
+            cancelled,
+            |max_rgb_bytes, _| {
+                let rgb = cache.load_in(&generation, &source, target, || {
+                    let pixels = GdkThumbnailProcessor::from_environment()?.preview(
+                        thumb,
+                        width,
+                        height,
+                        max_rgb_bytes,
+                    )?;
+                    Ok((Arc::new(pixels), cache.limit().is_none()))
+                })?;
+                if max_rgb_bytes.is_some_and(|max| rgb.pixels.len() > max) {
+                    return Err(super::itunes_err("thumbnail exceeds batch RGB byte budget"));
+                }
+                Ok(rgb)
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image::PixelLayout;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn pixel(value: u8) -> Pixels {
+        Arc::new(OwnedThumbnailPixels {
+            width: 1,
+            height: 1,
+            layout: PixelLayout::Rgb,
+            pixels: vec![value; 3],
+        })
+    }
+
+    #[test]
+    fn database_thumbnail_budget_cache_transfer_and_shared_claim() {
+        let cache = PixelCache::with_limit(NonZeroUsize::new(12));
+        let source = Source::Memory(Cow::Borrowed(&[1]));
+        let gen = cache.generation();
+        let size = OutputSize::Native {
+            output: 3,
+            working: 9,
+        };
+        let (first, lease) = cache
+            .load_leased(
+                &gen,
+                &source,
+                None,
+                size,
+                Some(3),
+                false,
+                &|| false,
+                |_, _| Ok(pixel(1)),
+            )
+            .unwrap();
+        assert_eq!(cache.usage().active_rgb_bytes, 3);
+        assert_eq!(cache.usage().cached_bytes, 0);
+        let (second, other) = cache
+            .load_leased(
+                &gen,
+                &source,
+                None,
+                size,
+                Some(3),
+                false,
+                &|| false,
+                |_, _| panic!("duplicate decode"),
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(cache.usage().active_rgb_bytes, 3);
+        drop(lease);
+        assert_eq!(cache.usage().active_rgb_bytes, 3);
+        drop(other);
+        assert_eq!(cache.usage().active_rgb_bytes, 0);
+        assert_eq!(cache.usage().cached_bytes, 4);
+        // Even a cold peak larger than the database may hit this key.
+        let impossible = OutputSize::Native {
+            output: 3,
+            working: 100,
+        };
+        let (warm, permit) = cache
+            .load_leased(
+                &gen,
+                &source,
+                None,
+                impossible,
+                Some(3),
+                false,
+                &|| false,
+                |_, _| panic!("warm decode"),
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &warm));
+        assert_eq!(cache.usage().cached_bytes, 0);
+        assert_eq!(cache.usage().active_rgb_bytes, 3);
+        assert!(cache
+            .load_leased(
+                &gen,
+                &source,
+                None,
+                size,
+                Some(2),
+                false,
+                &|| false,
+                |_, _| panic!("oversized local result")
+            )
+            .is_err());
+        cache.clear();
+        assert_eq!(cache.usage().active_rgb_bytes, 3);
+        drop(permit);
+        assert_eq!(cache.usage().cached_bytes, 0);
+        assert_eq!(cache.usage().active_rgb_bytes, 0);
+    }
+
+    #[test]
+    fn database_thumbnail_budget_joins_pending_work_and_cancels_follower() {
+        use std::sync::atomic::AtomicBool;
+        let cache = PixelCache::with_limit(NonZeroUsize::new(12));
+        let source = Source::Memory(Cow::Borrowed(&[1]));
+        let gen = cache.generation();
+        let size = OutputSize::Native {
+            output: 3,
+            working: 9,
+        };
+        let (started, ready) = mpsc::channel();
+        let (finish, proceed) = mpsc::channel();
+        let (joining, joined) = mpsc::channel();
+        let (cancelling, waiting) = mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let cache = &cache;
+            let source = &source;
+            let gen = &gen;
+            let leader = scope.spawn(move || {
+                cache
+                    .load_leased(gen, source, None, size, None, true, &|| false, |_, _| {
+                        started.send(()).unwrap();
+                        proceed.recv_timeout(TIMEOUT).unwrap();
+                        Ok(pixel(7))
+                    })
+                    .unwrap()
+            });
+            ready.recv_timeout(TIMEOUT).unwrap();
+            let follower = scope.spawn(move || {
+                cache
+                    .load_leased(
+                        gen,
+                        source,
+                        None,
+                        size,
+                        Some(3),
+                        false,
+                        &|| {
+                            let _ = joining.send(());
+                            false
+                        },
+                        |_, _| panic!("second decode"),
+                    )
+                    .unwrap()
+            });
+            // Cancellation predicates run under the claim mutex, first at
+            // entry and again after joining the pending claim.
+            joined.recv_timeout(TIMEOUT).unwrap();
+            joined.recv_timeout(TIMEOUT).unwrap();
+            let cancel = &cancel;
+            let cancelled = scope.spawn(move || {
+                cache
+                    .load_leased(
+                        gen,
+                        source,
+                        None,
+                        size,
+                        None,
+                        true,
+                        &|| {
+                            let _ = cancelling.send(());
+                            cancel.load(Ordering::SeqCst)
+                        },
+                        |_, _| panic!("cancelled follower decoded"),
+                    )
+                    .is_err()
+            });
+            waiting.recv_timeout(TIMEOUT).unwrap();
+            waiting.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(cache.usage().active_rgb_bytes, 12);
+            cancel.store(true, Ordering::SeqCst);
+            cache.wake_waiters();
+            assert!(cancelled.join().unwrap());
+            assert_eq!(cache.usage().active_rgb_bytes, 12);
+            finish.send(()).unwrap();
+            let (a, pa) = leader.join().unwrap();
+            let (b, pb) = follower.join().unwrap();
+            assert!(Arc::ptr_eq(&a, &b));
+            assert_eq!(cache.usage().active_rgb_bytes, 3);
+            drop(pa);
+            assert_eq!(cache.usage().active_rgb_bytes, 3);
+            drop(pb);
+        });
+        assert_eq!(cache.usage().active_rgb_bytes, 0);
+        assert_eq!(cache.usage().cached_bytes, 4);
+    }
+
+    #[test]
+    fn database_thumbnail_budget_failed_leader_allows_joiner_retry() {
+        let cache = PixelCache::with_limit(NonZeroUsize::new(12));
+        let source = Source::Memory(Cow::Borrowed(&[1]));
+        let gen = cache.generation();
+        let size = OutputSize::Native {
+            output: 3,
+            working: 9,
+        };
+        let (entered, ready) = mpsc::channel();
+        let (fail, proceed) = mpsc::channel();
+        let (joining, joined) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let cache = &cache;
+            let source = &source;
+            let gen = &gen;
+            let leader = scope.spawn(move || {
+                cache
+                    .load_leased(gen, source, None, size, None, true, &|| false, |_, _| {
+                        entered.send(()).unwrap();
+                        proceed.recv_timeout(TIMEOUT).unwrap();
+                        Err(super::super::itunes_err("failed decode"))
+                    })
+                    .is_err()
+            });
+            ready.recv_timeout(TIMEOUT).unwrap();
+            let follower = scope.spawn(move || {
+                cache
+                    .load_leased(
+                        gen,
+                        source,
+                        None,
+                        size,
+                        None,
+                        false,
+                        &|| {
+                            let _ = joining.send(());
+                            false
+                        },
+                        |_, _| Ok(pixel(8)),
+                    )
+                    .unwrap()
+            });
+            joined.recv_timeout(TIMEOUT).unwrap();
+            joined.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(cache.usage().active_rgb_bytes, 12);
+            fail.send(()).unwrap();
+            assert!(leader.join().unwrap());
+            let (rgb, lease) = follower.join().unwrap();
+            assert_eq!(rgb.pixels, [8; 3]);
+            assert_eq!(cache.usage().active_rgb_bytes, 3);
+            drop(lease);
+        });
+        assert_eq!(cache.usage().active_rgb_bytes, 0);
+        assert_eq!(cache.usage().cached_bytes, 4);
+    }
+
+    #[test]
+    fn database_thumbnail_budget_failed_claim_releases_peak() {
+        let cache = PixelCache::with_limit(NonZeroUsize::new(12));
+        let source = Source::Memory(Cow::Borrowed(&[1]));
+        let gen = cache.generation();
+        let size = OutputSize::Native {
+            output: 3,
+            working: 9,
+        };
+        assert!(cache
+            .load_leased(&gen, &source, None, size, None, false, &|| false, |_, _| {
+                Err(super::super::itunes_err("failed decode"))
+            })
+            .is_err());
+        assert_eq!(cache.usage().active_rgb_bytes, 0);
+        let unwind = std::panic::catch_unwind(|| {
+            cache.load_leased(&gen, &source, None, size, None, false, &|| false, |_, _| {
+                panic!("decode panic")
+            })
+        });
+        assert!(unwind.is_err());
+        assert_eq!(cache.usage().active_rgb_bytes, 0);
+        assert!(cache.state.lock().unwrap().claims.is_empty());
+        let (result, permit) = cache
+            .load_leased(&gen, &source, None, size, None, false, &|| false, |_, _| {
+                Ok(pixel(9))
+            })
+            .unwrap();
+        assert_eq!(result.pixels, [9; 3]);
+        drop(permit);
+    }
+
+    #[test]
+    fn database_thumbnail_budget_reserves_native_peak_atomically() {
+        let cache = PixelCache::with_limit(NonZeroUsize::new(20));
+        let gen = cache.generation();
+        let key = |n| Source::Memory(Cow::Owned(vec![n]));
+        cache.load(&key(0), None, || Ok((pixel(0), true))).unwrap();
+        let size = OutputSize::Native {
+            output: 3,
+            working: 15,
+        };
+        let (_, lease) = cache
+            .load_leased(
+                &gen,
+                &key(1),
+                None,
+                size,
+                Some(3),
+                true,
+                &|| false,
+                |cap, _| {
+                    assert_eq!(cap, Some(3));
+                    assert_eq!(cache.usage().active_rgb_bytes, 18);
+                    assert_eq!(cache.usage().cached_bytes, 0);
+                    assert!(cache
+                        .load_leased(
+                            &gen,
+                            &key(2),
+                            None,
+                            size,
+                            Some(3),
+                            false,
+                            &|| false,
+                            |_, _| panic!("occupied budget admitted")
+                        )
+                        .is_err());
+                    Ok(pixel(1))
+                },
+            )
+            .unwrap();
+        assert_eq!(cache.usage().active_rgb_bytes, 3);
+        assert!(cache
+            .load_leased(
+                &gen,
+                &key(2),
+                None,
+                OutputSize::Native {
+                    output: 3,
+                    working: 18
+                },
+                Some(3),
+                true,
+                &|| false,
+                |_, _| panic!("oversized peak")
+            )
+            .is_err());
+        let (_, other) = cache
+            .load_leased(
+                &gen,
+                &key(2),
+                None,
+                OutputSize::Native {
+                    output: 3,
+                    working: 14,
+                },
+                Some(3),
+                false,
+                &|| false,
+                |_, _| Ok(pixel(2)),
+            )
+            .unwrap();
+        assert_eq!(cache.usage().active_rgb_bytes, 6);
+        cache.clear();
+        assert_eq!(cache.usage().active_rgb_bytes, 6);
+        drop((lease, other));
+        assert_eq!(cache.usage().active_rgb_bytes, 0);
+    }
+
+    #[test]
+    fn database_thumbnail_budget_evicts_lru_and_preserves_active_charge_on_clear() {
+        let cache = PixelCache::with_limit(NonZeroUsize::new(12));
+        let gen = cache.generation();
+        let key = |i| Source::Memory(Cow::Owned(vec![i]));
+        for i in 0..3 {
+            cache.load(&key(i), None, || Ok((pixel(i), true))).unwrap();
+        }
+        let hot = cache.load(&key(0), None, || panic!("cache miss")).unwrap();
+        let (_, lease) = cache
+            .load_leased(
+                &gen,
+                &key(3),
+                None,
+                OutputSize::Native {
+                    output: 8,
+                    working: 0,
+                },
+                None,
+                true,
+                &|| false,
+                |_, _| {
+                    assert_eq!(cache.usage().active_rgb_bytes, 8);
+                    assert_eq!(cache.usage().cached_bytes, 4);
+                    assert!(Arc::ptr_eq(
+                        &hot,
+                        &cache
+                            .load(&key(0), None, || panic!("evicted hot entry"))
+                            .unwrap()
+                    ));
+                    assert!(cache
+                        .load_leased(
+                            &gen,
+                            &key(4),
+                            None,
+                            OutputSize::Native {
+                                output: 5,
+                                working: 0
+                            },
+                            None,
+                            false,
+                            &|| false,
+                            |_, _| panic!("busy budget")
+                        )
+                        .is_err());
+                    Ok(pixel(3))
+                },
+            )
+            .unwrap();
+        cache.clear();
+        assert_eq!(cache.usage().cached_bytes, 0);
+        assert_eq!(cache.usage().active_rgb_bytes, 3);
+        drop(lease);
+        assert_eq!(cache.usage().active_rgb_bytes, 0);
+        assert_eq!(hot.pixels, [0; 3]);
+    }
+
+    #[test]
+    fn database_thumbnail_budget_waits_for_other_calls_and_respects_local_cap() {
+        let cache = PixelCache::with_limit(NonZeroUsize::new(12));
+        let gen = cache.generation();
+        let key = |i| Source::Memory(Cow::Owned(vec![i]));
+        let (_, held) = cache
+            .load_leased(
+                &gen,
+                &key(1),
+                None,
+                OutputSize::Native {
+                    output: 10,
+                    working: 0,
+                },
+                None,
+                true,
+                &|| false,
+                |_, _| {
+                    Ok(Arc::new(OwnedThumbnailPixels {
+                        width: 10,
+                        height: 1,
+                        layout: PixelLayout::Rgb,
+                        pixels: vec![0; 10],
+                    }))
+                },
+            )
+            .unwrap();
+        let (waiting, arrived) = mpsc::channel();
+        let (admitted, result) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| {
+                let (_, permit) = cache
+                    .load_leased(
+                        &gen,
+                        &key(2),
+                        None,
+                        OutputSize::Unknown,
+                        Some(4),
+                        true,
+                        &|| {
+                            waiting.send(()).unwrap();
+                            false
+                        },
+                        |cap, _| {
+                            admitted.send(cap.unwrap()).unwrap();
+                            Ok(pixel(2))
+                        },
+                    )
+                    .unwrap();
+                drop(permit);
+            });
+            arrived.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(cache.usage().active_rgb_bytes, 10);
+            assert!(result.try_recv().is_err());
+            drop(held);
+            assert_eq!(result.recv_timeout(TIMEOUT).unwrap(), 4);
+            job.join().unwrap();
+        });
+        assert_eq!(cache.usage().active_rgb_bytes, 0);
+    }
+
+    #[test]
+    fn pixel_cache_distinct_decoders_do_not_block_each_other_or_hits() {
+        let cache = PixelCache::default();
+        let hot = Source::Memory(Cow::Borrowed(&[0]));
+        let expected = cache.load(&hot, None, || Ok((pixel(0), true))).unwrap();
+        let (ready, received) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = [1, 2]
+                .into_iter()
+                .map(|id| {
+                    let (release, proceed) = mpsc::channel();
+                    let ready = ready.clone();
+                    let cache = &cache;
+                    let job = scope.spawn(move || {
+                        let source = Source::Memory(Cow::Owned(vec![id]));
+                        cache
+                            .load(&source, None, || {
+                                ready.send(id).unwrap();
+                                proceed.recv_timeout(TIMEOUT).unwrap();
+                                Ok((pixel(id), true))
+                            })
+                            .unwrap()
+                    });
+                    (release, job)
+                })
+                .collect();
+            let mut started = [
+                received.recv_timeout(TIMEOUT).unwrap(),
+                received.recv_timeout(TIMEOUT).unwrap(),
+            ];
+            started.sort_unstable();
+            assert_eq!(started, [1, 2]);
+            assert!(Arc::ptr_eq(
+                &expected,
+                &cache
+                    .load(&hot, None, || panic!("missed hot entry"))
+                    .unwrap()
+            ));
+            for (release, _) in &jobs {
+                release.send(()).unwrap();
+            }
+            for ((_, job), id) in jobs.into_iter().zip([1, 2]) {
+                assert_eq!(job.join().unwrap().pixels, [id; 3]);
+            }
+        });
+    }
+
+    #[test]
+    fn pixel_cache_distinct_sources_and_targets_run_concurrently() {
+        let cache = PixelCache::default();
+        let decodes = AtomicUsize::new(0);
+        let (ready, received) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = [(1, 2), (1, 3), (2, 2)]
+                .into_iter()
+                .map(|(id, size)| {
+                    let (release, proceed) = mpsc::channel();
+                    let ready = ready.clone();
+                    let cache = &cache;
+                    let decodes = &decodes;
+                    let job = scope.spawn(move || {
+                        let source = Source::Memory(Cow::Owned(vec![id]));
+                        cache
+                            .load(&source, Some((size, size)), || {
+                                let native = cache.load(&source, None, || {
+                                    decodes.fetch_add(1, Ordering::Relaxed);
+                                    Ok((pixel(id), true))
+                                })?;
+                                ready.send((id, size)).unwrap();
+                                proceed.recv_timeout(TIMEOUT).unwrap();
+                                Ok((Arc::new(resize(&native, size, size)?), true))
+                            })
+                            .unwrap()
+                    });
+                    (release, job)
+                })
+                .collect();
+            // All three resize closures must enter before any can finish.
+            let mut started = Vec::new();
+            for _ in 0..jobs.len() {
+                started.push(received.recv_timeout(TIMEOUT).unwrap());
+            }
+            started.sort_unstable();
+            assert_eq!(started, [(1, 2), (1, 3), (2, 2)]);
+            assert_eq!(decodes.load(Ordering::Relaxed), 2);
+            for (release, _) in &jobs {
+                release.send(()).unwrap();
+            }
+            for ((_, job), (id, size)) in jobs.into_iter().zip([(1, 2), (1, 3), (2, 2)]) {
+                let rgb = job.join().unwrap();
+                assert_eq!((rgb.width, rgb.height), (size, size));
+                assert_eq!(rgb.pixels, vec![id; size * size * 3]);
+            }
+        });
+    }
+
+    #[test]
+    fn pixel_cache_coalesces_overlapping_uncached_requests() {
+        let cache = PixelCache::default();
+        let source = Source::Memory(Cow::Borrowed(&[7]));
+        let (ready, received) = mpsc::channel();
+        let (release, proceed) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                cache
+                    .load(&source, None, move || {
+                        ready.send(()).unwrap();
+                        proceed.recv_timeout(TIMEOUT).unwrap();
+                        // Simulate a result too large for the persistent LRU.
+                        Ok((pixel(7), false))
+                    })
+                    .unwrap()
+            });
+            received.recv_timeout(TIMEOUT).unwrap();
+            let second = scope.spawn(|| {
+                cache
+                    .load(&source, None, || panic!("duplicate decode"))
+                    .unwrap()
+            });
+            // Wait until the second caller has actually joined the flight.
+            let deadline = Instant::now() + TIMEOUT;
+            loop {
+                let joined = cache.state.lock().unwrap().flights[0].strong_count() == 2;
+                if joined {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "waiter did not join flight");
+                std::thread::yield_now();
+            }
+            release.send(()).unwrap();
+            assert!(Arc::ptr_eq(&first.join().unwrap(), &second.join().unwrap()));
+        });
+        assert!(cache.state.lock().unwrap().entries.is_empty());
+        assert_eq!(cache.state.lock().unwrap().flights[0].strong_count(), 0);
+        assert_eq!(
+            cache
+                .load(&source, None, || Ok((pixel(8), true)))
+                .unwrap()
+                .pixels,
+            [8; 3]
+        );
+    }
+
+    #[test]
+    fn pixel_cache_clear_detaches_in_flight_work() {
+        let artwork = ArtworkCache::default();
+        let cache = &artwork.pixels;
+        let old = cache.generation();
+        let source = Source::Memory(Cow::Borrowed(&[1]));
+        let target = Some((2, 2));
+        let (ready, received) = mpsc::channel();
+        let (release, proceed) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| {
+                cache
+                    .load_in(&old, &source, target, move || {
+                        ready.send(()).unwrap();
+                        proceed.recv_timeout(TIMEOUT).unwrap();
+                        Ok((pixel(1), true))
+                    })
+                    .unwrap()
+            });
+            received.recv_timeout(TIMEOUT).unwrap();
+            artwork.clear();
+            let fresh = cache.generation();
+            let new = cache
+                .load_in(&fresh, &source, target, || Ok((pixel(2), true)))
+                .unwrap();
+            release.send(()).unwrap();
+            let finished = job.join().unwrap();
+            assert_eq!(finished.pixels, [1; 3]);
+            assert_eq!(new.pixels, [2; 3]);
+            assert!(Arc::ptr_eq(
+                &new,
+                &cache
+                    .load_in(&fresh, &source, target, || panic!("lost fresh entry"))
+                    .unwrap()
+            ));
+        });
+    }
+
+    #[test]
+    fn pixel_cache_retries_after_panicking_loader() {
+        let cache = PixelCache::default();
+        let source = Source::Memory(Cow::Borrowed(&[1]));
+        let failure = std::panic::catch_unwind(|| {
+            let _ = cache.load(&source, None, || panic!("decoder panicked"));
+        });
+        assert!(failure.is_err());
+        assert_eq!(
+            cache
+                .load(&source, None, || Ok((pixel(2), true)))
+                .unwrap()
+                .pixels,
+            [2; 3]
+        );
+    }
+
+    #[test]
+    fn pixel_cache_evicts_least_recently_used_and_bypasses_oversized_results() {
+        let mut cache = State::default();
+        let key = |i: u8| Arc::new(Source::Memory(Cow::Owned(vec![i])));
+        for i in 0..MAX_ENTRIES as u8 {
+            cache.insert(&key(i), None, &pixel(i), MAX_BYTES);
+        }
+        let held = cache.get(&key(0), None).unwrap();
+        cache.insert(&key(255), None, &pixel(255), MAX_BYTES);
+        assert!(cache.get(&key(1), None).is_none());
+        assert!(Arc::ptr_eq(&held, &cache.get(&key(0), None).unwrap()));
+        assert_eq!(cache.bytes, MAX_ENTRIES * 4);
+
+        // Reserve capacity without filling it. Accounting includes the allocation
+        // and the retained encoded source, even for a short visible buffer.
+        let mut large = pixel(10);
+        Arc::get_mut(&mut large)
+            .unwrap()
+            .pixels
+            .reserve_exact(MAX_BYTES - 4);
+        cache.insert(&key(5), Some((2, 2)), &large, MAX_BYTES);
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.bytes, MAX_BYTES);
+        assert_eq!(held.pixels, [0; 3]);
+        let oversized = Arc::new(Source::Memory(Cow::Borrowed(&[1, 2])));
+        cache.insert(&oversized, None, &large, MAX_BYTES);
+        assert!(cache.get(&oversized, None).is_none());
+        assert_eq!(cache.entries.len(), 1);
+        cache.insert(&key(0), None, &held, MAX_BYTES);
+        assert_eq!(cache.bytes, 4);
+    }
+
+    #[test]
+    fn pixel_cache_compares_source_bytes_and_retries_failed_decodes() {
+        let cache = PixelCache::default();
+        let mut bytes = [1, 2, 3];
+        let first = Source::Memory(Cow::Borrowed(&bytes));
+        let result = cache.load(&first, None, || Ok((pixel(7), true))).unwrap();
+        let hit = cache
+            .load(&first, None, || panic!("decoded a second time"))
+            .unwrap();
+        assert!(Arc::ptr_eq(&result, &hit));
+        bytes[1] = 0;
+        let changed = Source::Memory(Cow::Borrowed(&bytes));
+        assert!(cache
+            .load(&changed, None, || Err(super::super::itunes_err("bad data")))
+            .is_err());
+        let next = cache.load(&changed, None, || Ok((pixel(9), true))).unwrap();
+        assert_eq!(next.pixels, [9; 3]);
+        assert_eq!(result.pixels, [7; 3]);
+    }
+}

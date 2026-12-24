@@ -2714,11 +2714,23 @@ fn bounded_odd_yuv_layouts_match_c_offsets() {
             associated_format: 0,
             row_bytes_alignment: 0,
         };
+        let packed = run_oracle(mode, &[]);
         assert_eq!(
             pack_yuv_thumbnail(&image, &format, 0, 0).unwrap(),
-            run_oracle(mode, &[]),
+            packed,
             "{mode}"
         );
+        let record = rpodlib::IpodImageItem {
+            format,
+            offset: 0,
+            size: packed.len() as u32,
+            width: width as i16,
+            height: height as i16,
+            horizontal_padding: 0,
+            vertical_padding: 0,
+        };
+        let rgb = record.decode_ithmb(&packed).unwrap();
+        assert_eq!(rgb.pixels.len(), width * height * 3);
     }
 }
 
@@ -6421,5 +6433,62 @@ fn queued_sysinfo_survives_failures_and_refreshes_detached_album() {
         std::fs::remove_file(database).unwrap();
         std::fs::remove_dir(root.join("Photos")).unwrap();
         std::fs::remove_dir(root).unwrap();
+    }
+}
+
+#[test]
+fn ipod_preview_selection_and_scaling_match_c() {
+    use rpodlib::{IpodThumbItem, Thumb};
+    use std::fmt::Write as _;
+
+    let sizes = [(80, 80), (160, 90), (90, 160), (80, 80), (320, 240)];
+    let mut input = format!("{}\n", sizes.len());
+    let mut items = Vec::new();
+    for (width, height) in sizes {
+        writeln!(input, "{width} {height}").unwrap();
+        items.push(IpodThumbItem {
+            width,
+            height,
+            ..Default::default()
+        });
+    }
+    let thumb = Thumb::Ipod { items, rotation: 0 };
+    let bounds = [-1, 0, 40, 79, 80, 81, 90, 129, 160, 241, 400];
+    let mut expected = String::new();
+    for width in bounds {
+        for height in bounds {
+            writeln!(input, "{width} {height}").unwrap();
+            let p = thumb.ipod_size_plan(width, height).unwrap();
+            writeln!(expected, "{},{},{}", p.index, p.width, p.height).unwrap();
+        }
+    }
+    let c = run_oracle("ipod_preview", input.as_bytes());
+    assert_eq!(std::str::from_utf8(&c).unwrap().replace('\r', ""), expected);
+}
+
+#[test]
+fn ithmb_yuv_pixels_match_c() {
+    let data: Vec<u8> = (0..32).map(|i| (i * 73 + 19) as u8).collect();
+    let caps = DeviceCapabilities::new(IpodGeneration::Touch1);
+    let mut format = caps.photo_formats().remove(0);
+    format.width = 4;
+    format.height = 4;
+    let item = rpodlib::IpodThumbItem {
+        format_id: format.format_id,
+        width: 4,
+        height: 4,
+        size: 32,
+        ..Default::default()
+    };
+    for (mode, formats) in [
+        ("decode_uyvy", [ThumbFormat::UyvyLe, ThumbFormat::UyvyBe]),
+        ("decode_i420", [ThumbFormat::I420Le, ThumbFormat::I420Be]),
+    ] {
+        let expected = run_oracle(mode, &data);
+        for encoding in formats {
+            format.format = encoding;
+            let image = item.image_item(&format).unwrap();
+            assert_eq!(image.decode_ithmb(&data).unwrap().pixels, expected);
+        }
     }
 }

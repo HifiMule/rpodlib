@@ -41,8 +41,8 @@ mod error;
 mod zlib;
 
 pub use artwork::{
-    Artwork, BigEndianFilenameTag, BigEndianStringTag, IpodThumbItem, PhotoDbStringTag,
-    PhotoDbStringTail, Thumb,
+    Artwork, BigEndianFilenameTag, BigEndianStringTag, IpodThumbItem, IpodThumbnailPlan,
+    PhotoDbStringTag, PhotoDbStringTail, Thumb,
 };
 pub use artworkdb::{
     generate_artwork, generate_artwork_with_limit, merge_existing_artwork, parse_photo_db,
@@ -67,7 +67,8 @@ pub use ipod_info::{
 pub use itunesdb::{
     cp_file, init_ipod, time_get_mac_time, time_host_to_mac, time_mac_to_host, ItunesDb, ItunesDbImport, PlayCountsImportStatus, OtgImportStatus, OtgImportFailure, LimitSort,
     LimitType, Playlist, SortOrder, SplAction, SplActionType, SplField, SplFieldType, SplMatch,
-    SplPref, SplRule, SplRuleValue, SplRules, Track, MEDIA_TYPE_AUDIOBOOK, MEDIA_TYPE_PODCAST,
+    SplPref, SplRule, SplRuleValue, SplRules, Track, TrackThumbnailRequest, TrackThumbnailResult, ThumbnailMemoryUsage,
+    MEDIA_TYPE_AUDIOBOOK, MEDIA_TYPE_PODCAST,
 };
 pub use paths::{
     filename_fs_to_ipod, filename_ipod_to_fs, get_artwork_dir, get_artworkdb_path, get_control_dir,

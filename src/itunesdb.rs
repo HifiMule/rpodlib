@@ -6,6 +6,12 @@
 //! Artwork thumbnail item helpers and hash primitives live in `image` and `hash`.
 //! Full ArtworkDB parse/write and hash72/hashAB device signing are still separate slices.
 
+mod artwork_cache;
+mod thumbnail_batch;
+mod thumbnail_stream;
+pub use artwork_cache::{ArtworkCache, ThumbnailMemoryUsage};
+pub use thumbnail_batch::{TrackThumbnailRequest, TrackThumbnailResult};
+
 use crate::paths::{
     filename_fs_to_ipod, filename_ipod_to_fs, get_itunes_dir, get_itunesdb_path, get_music_dir,
     musicdirs_number_by_mountpoint, resolve_path,
@@ -1318,6 +1324,8 @@ pub struct ItunesDb {
     /// `SysInfo` file is absent. Also refreshed by [`set_mountpoint`][Self::set_mountpoint].
     /// Mirrors `Itdb_Device::sysinfo` in libgpod.
     pub sysinfo: Option<crate::device::FlatSysInfo>,
+    /// Runtime-only artwork index and pixel cache. Initialize with Default::default().
+    pub artwork_cache: ArtworkCache,
     /// Explicit logical dimensions for UYVY format IDs with known even
     /// physical device canvases. This runtime configuration is not serialized.
     pub uyvy_logical_sizes: std::collections::BTreeMap<i32, (u32, u32)>,
@@ -1404,6 +1412,7 @@ impl ItunesDb {
             mhsd5_playlists: self.mhsd5_playlists.clone(),
             mountpoint: self.mountpoint.clone(),
             sysinfo: self.sysinfo.clone(),
+            artwork_cache: ArtworkCache::default(),
             uyvy_logical_sizes: self.uyvy_logical_sizes.clone(),
             #[cfg(feature = "iphone")]
             iphone_sync_context: None,
@@ -1803,6 +1812,7 @@ impl ItunesDb {
             mhsd5_playlists: Vec::new(),
             mountpoint: None,
             sysinfo: None,
+            artwork_cache: ArtworkCache::default(),
             uyvy_logical_sizes: std::collections::BTreeMap::new(),
             #[cfg(feature = "iphone")]
             iphone_sync_context: None,
@@ -1900,9 +1910,8 @@ impl ItunesDb {
         let mut itdb = Self::parse_with_timezone(&std::fs::read(&db_path)?, timezone)?;
         itdb.mountpoint = Some(mountpoint.to_owned());
         itdb.sysinfo = crate::device::FlatSysInfo::read(mountpoint);
-        if let Some(path) = crate::paths::get_artworkdb_path(mountpoint) {
-            let artwork = crate::artworkdb::parse_photo_db(&std::fs::read(path)?)?;
-            itdb.associate_artwork_ids(&artwork.photos);
+        if let Some(index) = itdb.artwork_cache.load(mountpoint)? {
+            itdb.associate_artwork_ids(&index.photos);
         }
         let itunes_dir = get_itunes_dir(mountpoint);
         let playcounts = if let Some(itunes_dir) = itunes_dir.as_ref() {
@@ -1933,6 +1942,201 @@ impl ItunesDb {
             playcounts,
             otg,
         })
+    }
+
+    fn artwork_device_info(
+        &self,
+        mountpoint: &Path,
+    ) -> Result<(
+        Option<crate::device::FlatSysInfo>,
+        crate::IpodGeneration,
+        Option<crate::SysInfoProperties>,
+    )> {
+        let flat = self
+            .sysinfo
+            .clone()
+            .or_else(|| crate::device::FlatSysInfo::read(mountpoint));
+        let info = crate::ipod_info::resolve_ipod_info(
+            flat.as_ref().and_then(|s| s.get("SerialNumber")),
+            flat.as_ref().and_then(|s| s.get("ModelNumStr")),
+        );
+        let extended_path = crate::paths::get_device_dir(mountpoint)
+            .and_then(|dir| crate::resolve_path(&dir, ["SysInfoExtended"]));
+        let extended = extended_path
+            .as_ref()
+            .map(crate::sysinfo::SysInfoProperties::from_file)
+            .transpose()?;
+        Ok((flat, info.generation, extended))
+    }
+
+    /// Set an optional database-wide limit for active thumbnail RGB output,
+    /// native packed-record and resize working buffers, and retained LRU
+    /// pixel buffers and source keys.
+    /// None preserves the previous unbudgeted retrieval behavior and 32 MiB LRU.
+    /// Changing the limit requires exclusive access and trims the LRU immediately.
+    /// The limit is runtime-only; clones inherit it with independent accounting.
+    /// It excludes external decoder allocations, metadata and caller-owned snapshots.
+    pub fn set_thumbnail_memory_budget(&mut self, limit: Option<std::num::NonZeroUsize>) {
+        self.artwork_cache.set_memory_limit(limit);
+    }
+
+    /// Atomically sample configured limit, active reservations and retained LRU bytes.
+    pub fn thumbnail_memory_usage(&self) -> ThumbnailMemoryUsage {
+        self.artwork_cache.memory_usage()
+    }
+
+    /// Drop the mounted artwork index, decoded pixels and resized previews.
+    /// Use after external changes on filesystems where a same-size rewrite
+    /// can preserve all available timestamps. In-flight pixel work can finish
+    /// but cannot populate the replacement cache.
+    pub fn clear_artwork_cache(&self) {
+        self.artwork_cache.clear();
+    }
+
+    /// Borrow pending artwork or copy the indexed thumbnail from ArtworkDB.
+    /// A dangling explicit link never falls back to the owner.
+    pub fn track_thumbnail_source(
+        &self,
+        track_id: u32,
+    ) -> Result<Option<std::borrow::Cow<'_, crate::Thumb>>> {
+        use std::borrow::Cow;
+        let Some(track) = self.track_by_id(track_id) else {
+            return Ok(None);
+        };
+        if let Some(thumb) = &track.pending_artwork {
+            return Ok(Some(Cow::Borrowed(thumb)));
+        }
+        let id = if track.mhii_link != 0 {
+            track.mhii_link
+        } else {
+            track.artwork_id
+        };
+        if track.has_artwork == 2 || (id == 0 && (track.dbid == 0 || !track.has_thumbnails())) {
+            return Ok(None);
+        }
+        let Some(root) = self.mountpoint.as_deref() else {
+            return Ok(None);
+        };
+        let Some(index) = self.artwork_cache.load(root)? else {
+            return Ok(None);
+        };
+        Ok(index.thumbnail(id, track.dbid)?.cloned().map(Cow::Owned))
+    }
+
+    /// Retrieve a track preview by track ID, mirroring itdb_track_get_thumbnail.
+    /// Missing tracks and absent artwork return None. Decode and I/O errors
+    /// propagate. Positive bounds resize, while zero or -1 keeps native size.
+    pub fn track_thumbnail(
+        &self,
+        track_id: u32,
+        width: i32,
+        height: i32,
+    ) -> Result<Option<crate::image::OwnedThumbnailPixels>> {
+        Ok(self
+            .track_thumbnail_shared(track_id, width, height)?
+            .map(std::sync::Arc::unwrap_or_clone))
+    }
+
+    /// Like [Self::track_thumbnail], but share cached RGB pixels without copying.
+    /// The returned snapshot remains valid after eviction, removal or a remount.
+    /// Each database retains up to 128 entries and 32 MiB of pixel and source
+    /// buffers. Larger results are returned without being retained.
+    /// Concurrent callers can decode different records or resize different
+    /// targets independently; matching in-flight work shares its result.
+    /// A configured database memory budget transfers exact cache hits into a
+    /// shared active charge and coalesces matching in-flight requests. Cold
+    /// work may evict retained entries or wait for busy capacity; a result
+    /// or necessary working peak exceeding the limit fails without decoding.
+    pub fn track_thumbnail_shared(
+        &self,
+        track_id: u32,
+        width: i32,
+        height: i32,
+    ) -> Result<Option<std::sync::Arc<crate::image::OwnedThumbnailPixels>>> {
+        self.track_thumbnail_shared_reserved(track_id, width, height, true).0
+    }
+
+    fn track_thumbnail_shared_reserved(
+        &self,
+        track_id: u32,
+        width: i32,
+        height: i32,
+        wait: bool,
+    ) -> (
+        TrackThumbnailResult,
+        Option<artwork_cache::SharedOutputPermit<'_>>,
+    ) {
+        Self::split_leased(self.track_thumbnail_shared_budgeted(
+            track_id, width, height, None, wait, &|| false,
+        ))
+    }
+
+    fn split_leased(result: Result<Option<artwork_cache::LeasedPixels<'_>>>) -> (
+        TrackThumbnailResult, Option<artwork_cache::SharedOutputPermit<'_>>,
+    ) {
+        match result {
+            Ok(Some((pixels, permit))) => (Ok(Some(pixels)), permit),
+            Ok(None) => (Ok(None), None),
+            Err(error) => (Err(error), None),
+        }
+    }
+
+    fn track_thumbnail_shared_budgeted(
+        &self,
+        track_id: u32,
+        width: i32,
+        height: i32,
+        reserve: Option<&mut dyn FnMut(thumbnail_stream::OutputSize) -> Result<usize>>,
+        wait: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<artwork_cache::LeasedPixels<'_>>> {
+        use thumbnail_stream::OutputSize;
+        let Some(source) = self.track_thumbnail_source(track_id)? else {
+            return Ok(None);
+        };
+        if width < -1 || height < -1 {
+            return Err(itunes_err("invalid thumbnail bounds"));
+        }
+        let rgb = match source.as_ref() {
+            crate::Thumb::Ipod { .. } => {
+                let root = self
+                    .mountpoint
+                    .as_deref()
+                    .ok_or_else(|| itunes_err("thumbnail requires a mountpoint"))?;
+                let (_, generation, extended) = self.artwork_device_info(root)?;
+                let caps = match extended.as_ref() {
+                    Some(props) => {
+                        crate::device::DeviceCapabilities::with_sysinfo(generation, props)
+                    }
+                    None => crate::device::DeviceCapabilities::new(generation),
+                };
+                let request = source.preview_request(&caps, width, height)?;
+                let local_cap = if let Some(reserve) = reserve {
+                    let (output, working) = request.memory_plan()?;
+                    Some(reserve(OutputSize::Native { output, working })?)
+                } else {
+                    None
+                };
+                self.artwork_cache.stored_preview(root, request, local_cap, wait, cancelled)?
+            }
+            thumb => {
+                if width > 0
+                    && height > 0
+                    && i64::from(width) * i64::from(height) > 16 * 1024 * 1024
+                {
+                    return Err(itunes_err("thumbnail request exceeds pixel limit"));
+                }
+                let size = if width > 0 && height > 0 {
+                    OutputSize::AtMost(width as usize * height as usize * 3)
+                } else {
+                    OutputSize::Unknown
+                };
+                let local_cap = reserve.map(|reserve| reserve(size)).transpose()?;
+                self.artwork_cache
+                    .pending_preview(thumb, width, height, size, local_cap, wait, cancelled)?
+            }
+        };
+        Ok(Some(rgb))
     }
 
     /// Associate ArtworkDB IDs with tracks, using the sparse `mhii_link`
@@ -2600,23 +2804,10 @@ impl ItunesDb {
                 ),
             ))
         })?;
-        let flat = self
-            .sysinfo
-            .clone()
-            .or_else(|| crate::device::FlatSysInfo::read(mountpoint));
-        let info = crate::ipod_info::resolve_ipod_info(
-            flat.as_ref().and_then(|s| s.get("SerialNumber")),
-            flat.as_ref().and_then(|s| s.get("ModelNumStr")),
-        );
-        let extended_path = crate::paths::get_device_dir(mountpoint)
-            .and_then(|dir| crate::resolve_path(&dir, ["SysInfoExtended"]));
-        let extended = extended_path
-            .as_ref()
-            .map(crate::sysinfo::SysInfoProperties::from_file)
-            .transpose()?;
+        let (flat, generation, extended) = self.artwork_device_info(mountpoint)?;
         let caps = match extended.as_ref() {
-            Some(props) => crate::device::DeviceCapabilities::with_sysinfo(info.generation, props),
-            None => crate::device::DeviceCapabilities::new(info.generation),
+            Some(props) => crate::device::DeviceCapabilities::with_sysinfo(generation, props),
+            None => crate::device::DeviceCapabilities::new(generation),
         };
         if caps.supports_sqlite() {
             if caps.is_iphone_family() {
@@ -2705,7 +2896,7 @@ impl ItunesDb {
                     .iter()
                     .map(|file| file.filename.clone())
                     .collect();
-                crate::sqlite::install_staged_uncompressed_with_artwork(
+                let installed = crate::sqlite::install_staged_uncompressed_with_artwork(
                     &staging,
                     &itunes_dir,
                     shuffle.is_some(),
@@ -2714,7 +2905,9 @@ impl ItunesDb {
                         filenames: &names,
                         expected_database: artwork.previous_database.as_deref(),
                     },
-                )?;
+                );
+                self.clear_artwork_cache();
+                installed?;
                 Self::rename_post_write_files(mountpoint)
             })();
             if !staging.join(".rpodlib-backup").exists() {
@@ -2794,6 +2987,9 @@ impl ItunesDb {
                 }
             }
         }
+        let limit = self.artwork_cache.memory_limit();
+        self.artwork_cache = updated.artwork_cache;
+        self.artwork_cache.set_memory_limit(limit);
         Ok(())
     }
 
@@ -2870,7 +3066,7 @@ impl ItunesDb {
                     .iter()
                     .map(|file| file.filename.clone())
                     .collect();
-                crate::sqlite::install_staged_device_write_with_artwork(
+                let installed = crate::sqlite::install_staged_device_write_with_artwork(
                     &staging,
                     itunes_dir,
                     crate::sqlite::ArtworkInstall {
@@ -2878,7 +3074,9 @@ impl ItunesDb {
                         filenames: &names,
                         expected_database: artwork.previous_database.as_deref(),
                     },
-                )?;
+                );
+                self.clear_artwork_cache();
+                installed?;
             } else {
                 crate::sqlite::install_staged_device_write(&staging, itunes_dir)?;
             }
@@ -3990,6 +4188,7 @@ impl ItunesDb {
     /// of the same path. Clearing the mountpoint retains the current SysInfo,
     /// matching `itdb_device_set_mountpoint()`.
     pub fn set_mountpoint(&mut self, mp: Option<PathBuf>) {
+        self.clear_artwork_cache();
         if let Some(path) = mp.as_deref() {
             self.sysinfo = crate::device::FlatSysInfo::read(path);
         }
@@ -5163,6 +5362,7 @@ fn parse_mhbd(r: &Reader<'_>) -> Result<ItunesDb> {
         mhsd5_playlists,
         mountpoint: None,
         sysinfo: None,
+        artwork_cache: ArtworkCache::default(),
         uyvy_logical_sizes: std::collections::BTreeMap::new(),
         #[cfg(feature = "iphone")]
         iphone_sync_context: None,
@@ -6738,6 +6938,657 @@ mod tests {
         db.add_track(t, Some(0), false);
         assert_eq!(db.tracks[0].id, 2);
         assert_eq!(db.tracks[1].id, 1);
+    }
+
+    #[test]
+    fn artwork_cache_concurrent_reads_share_one_index_and_reject_ambiguous_keys() {
+        use crate::{Artwork, Thumb};
+        use std::sync::Arc;
+        let root = tempdir_fixture();
+        let dir = root.path().join("iPod_Control/Artwork");
+        std::fs::create_dir_all(&dir).unwrap();
+        let records = [(64, 1), (64, 2), (65, 2)].map(|(id, dbid)| Artwork {
+            id,
+            dbid,
+            thumbnail: Some(Thumb::ipod_new()),
+            ..Default::default()
+        });
+        std::fs::write(
+            dir.join("ArtworkDB"),
+            crate::serialize_artwork_db(&records, &[]).unwrap(),
+        )
+        .unwrap();
+        let cache = ArtworkCache::default();
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| cache.load(root.path()).unwrap().unwrap()))
+                .collect();
+            let indices: Vec<_> = workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect();
+            let first = &indices[0];
+            assert!(indices.iter().all(|index| Arc::ptr_eq(index, first)));
+            assert!(first.thumbnail(64, 1).is_err());
+            assert!(first.thumbnail(0, 2).is_err());
+            assert!(first.thumbnail(65, 2).is_ok());
+            assert!(first.thumbnail(0, 1).is_ok());
+        });
+    }
+
+    #[test]
+    fn artwork_cache_reuses_mount_parse_and_reloads_after_changes() {
+        use crate::{Artwork, IpodThumbItem, Thumb};
+        use std::sync::Arc;
+        let root = tempdir_fixture();
+        let control = root.path().join("iPod_Control");
+        let dir = control.join("Artwork");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(control.join("iTunes")).unwrap();
+        let path = dir.join("ArtworkDB");
+        let encoded = |offset| {
+            let image = Artwork {
+                id: 64,
+                dbid: 42,
+                thumbnail: Some(Thumb::Ipod {
+                    rotation: 0,
+                    items: vec![IpodThumbItem {
+                        format_id: 3006,
+                        offset,
+                        size: 56 * 56 * 2,
+                        filename: ":F3006_1.ithmb".into(),
+                        width: 1,
+                        height: 1,
+                        ..Default::default()
+                    }],
+                }),
+                ..Default::default()
+            };
+            crate::serialize_artwork_db(&[image], &[]).unwrap()
+        };
+        std::fs::write(&path, encoded(0)).unwrap();
+        let mut original = ItunesDb::new();
+        original.tracks.push(Track {
+            id: 7,
+            dbid: 42,
+            has_artwork: 1,
+            ..Default::default()
+        });
+        original.playlists.push(make_master_playlist(vec![7]));
+        original
+            .write_file(&control.join("iTunes/iTunesDB"))
+            .unwrap();
+        let mut db = ItunesDb::parse_from_mountpoint(root.path()).unwrap();
+        let id = db.tracks[0].id;
+        let offset = |db: &ItunesDb| {
+            db.track_thumbnail_source(id)
+                .unwrap()
+                .map(|t| t.ipod_items()[0].offset)
+        };
+        let first = db.artwork_cache.current().unwrap();
+        assert_eq!(offset(&db), Some(0));
+        assert_eq!(offset(&db), Some(0));
+        assert!(Arc::ptr_eq(&first, &db.artwork_cache.current().unwrap()));
+        let copy = db.clone();
+        db.clear_artwork_cache();
+        assert!(db.artwork_cache.current().is_none());
+        assert_eq!(offset(&copy), Some(0));
+        assert_eq!(offset(&db), Some(0));
+        assert!(!Arc::ptr_eq(&first, &db.artwork_cache.current().unwrap()));
+        db.set_mountpoint(Some(root.path().to_owned()));
+        assert!(db.artwork_cache.current().is_none());
+        assert_eq!(offset(&db), Some(0));
+        let next = dir.join("replacement");
+        std::fs::write(&next, encoded(8192)).unwrap();
+        std::fs::rename(next, &path).unwrap();
+        assert_eq!(offset(&db), Some(8192));
+        assert_eq!(offset(&copy), Some(8192));
+        std::fs::write(&path, b"broken").unwrap();
+        assert!(db.track_thumbnail_source(id).is_err());
+        assert!(db.artwork_cache.current().is_none());
+        std::fs::write(&path, encoded(0)).unwrap();
+        assert_eq!(offset(&db), Some(0));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(offset(&db), None);
+        assert!(db.artwork_cache.current().is_none());
+    }
+
+    #[test]
+    fn track_thumbnail_resolves_shared_and_owned_artwork_without_mutation() {
+        use crate::{Artwork, IpodThumbItem, Thumb};
+        let root = tempdir_fixture();
+        let control = root.path().join("iPod_Control");
+        let dir = control.join("Artwork");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(control.join("Device")).unwrap();
+        std::fs::write(control.join("Device/SysInfo"), b"ModelNumStr: MA623\n").unwrap();
+        let mut bytes = vec![0; 8192 + 56 * 56 * 2];
+        bytes[..2].copy_from_slice(&0xfc00u16.to_le_bytes());
+        bytes[8192..8194].copy_from_slice(&0x801fu16.to_le_bytes());
+        std::fs::write(dir.join("F3006_1.ithmb"), bytes).unwrap();
+        let record = |id, dbid, offset| Artwork {
+            id,
+            dbid,
+            thumbnail: Some(Thumb::Ipod {
+                rotation: 0,
+                items: vec![IpodThumbItem {
+                    format_id: 3006,
+                    offset,
+                    size: 56 * 56 * 2,
+                    filename: ":F3006_1.ithmb".into(),
+                    width: 1,
+                    height: 1,
+                    ..Default::default()
+                }],
+            }),
+            ..Default::default()
+        };
+        let records = [record(64, 10, 0), record(65, 20, 8192)];
+        let encoded = crate::serialize_artwork_db(&records, &[]).unwrap();
+        std::fs::write(dir.join("ArtworkDB"), &encoded).unwrap();
+        let mut db = ItunesDb::new();
+        db.set_mountpoint(Some(root.path().to_owned()));
+        db.tracks.push(Track {
+            id: 7,
+            dbid: 10,
+            has_artwork: 1,
+            ..Default::default()
+        });
+        assert!(db.track_thumbnail(8, 1, 1).unwrap().is_none());
+        assert_eq!(
+            db.track_thumbnail(7, 0, 0).unwrap().unwrap().pixels,
+            [248, 0, 0]
+        );
+        db.tracks[0].artwork_id = 64;
+        db.tracks[0].mhii_link = 65;
+        let shared = db.track_thumbnail_shared(7, 4, 2).unwrap().unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            &shared,
+            &db.track_thumbnail_shared(7, 2, 2).unwrap().unwrap()
+        ));
+        let copy = db.clone();
+        assert!(!std::sync::Arc::ptr_eq(
+            &shared,
+            &copy.track_thumbnail_shared(7, 2, 2).unwrap().unwrap()
+        ));
+        db.set_mountpoint(Some(root.path().to_owned()));
+        assert!(!std::sync::Arc::ptr_eq(
+            &shared,
+            &db.track_thumbnail_shared(7, 2, 2).unwrap().unwrap()
+        ));
+        assert_eq!((shared.width, shared.height), (2, 2));
+        assert_eq!(shared.pixels, [0, 0, 248].repeat(4));
+        db.tracks[0].mhii_link = 999;
+        assert!(db.track_thumbnail(7, 1, 1).unwrap().is_none());
+        db.tracks[0].mhii_link = 0;
+        assert_eq!(
+            db.track_thumbnail(7, -1, -1).unwrap().unwrap().pixels,
+            [248, 0, 0]
+        );
+        db.tracks[0].set_thumbnails_from_data(b"replacement");
+        assert!(
+            matches!(db.track_thumbnail_source(7).unwrap().as_deref(),Some(Thumb::Memory { data, .. }) if data == b"replacement")
+        );
+        db.tracks[0].remove_thumbnails();
+        assert!(db.track_thumbnail(7, 1, 1).unwrap().is_none());
+        assert_eq!(std::fs::read(dir.join("ArtworkDB")).unwrap(), encoded);
+    }
+
+    #[test]
+    fn track_pixel_cache_shares_sources_and_checks_files() {
+        use crate::{Artwork, IpodThumbItem, Thumb};
+        use std::sync::Arc;
+        let root = tempdir_fixture();
+        let control = root.path().join("iPod_Control");
+        let dir = control.join("Artwork");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(control.join("Device")).unwrap();
+        std::fs::write(control.join("Device/SysInfo"), b"ModelNumStr: MA623\n").unwrap();
+        let path = dir.join("F3006_1.ithmb");
+        let mut bytes = vec![0; 8192 + 56 * 56 * 2];
+        bytes[..2].copy_from_slice(&0xfc00u16.to_le_bytes());
+        bytes[8192..8194].copy_from_slice(&0x801fu16.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        let mut db = ItunesDb::new();
+        db.set_mountpoint(Some(root.path().to_owned()));
+        let mut source = Thumb::ipod_new();
+        source.ipod_add_item(IpodThumbItem {
+            format_id: 3006,
+            size: 56 * 56 * 2,
+            filename: ":F3006_1.ithmb".into(),
+            width: 1,
+            height: 1,
+            ..Default::default()
+        });
+        let first = Artwork {
+            id: 64,
+            dbid: 1,
+            thumbnail: Some(source.clone()),
+            ..Default::default()
+        };
+        let Thumb::Ipod { items, .. } = &mut source else {
+            unreachable!();
+        };
+        items[0].offset = 8192;
+        let second = Artwork {
+            id: 65,
+            dbid: 3,
+            thumbnail: Some(source),
+            ..Default::default()
+        };
+        std::fs::write(
+            dir.join("ArtworkDB"),
+            crate::serialize_artwork_db(&[first, second], &[]).unwrap(),
+        )
+        .unwrap();
+        for (id, artwork_id) in [(1, 64), (2, 64), (3, 65)] {
+            db.tracks.push(Track {
+                id,
+                artwork_id,
+                has_artwork: 1,
+                ..Default::default()
+            });
+        }
+        let get = |id, w, h| db.track_thumbnail_shared(id, w, h).unwrap().unwrap();
+        let start = std::sync::Barrier::new(8);
+        let scaled = std::thread::scope(|scope| {
+            let requests = [
+                (1, 4, 4), (2, 4, 8), (1, 4, 4), (2, 4, 4),
+                (1, 0, 0), (2, 2, 2), (3, 0, 0), (3, 3, 3),
+            ];
+            let workers: Vec<_> = requests
+                .into_iter()
+                .map(|(id, w, h)| {
+                    let start = &start;
+                    let get = &get;
+                    scope.spawn(move || {
+                        start.wait();
+                        get(id, w, h)
+                    })
+                })
+                .collect();
+            let results: Vec<_> = workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect();
+            assert!(results[..4].iter().all(|rgb| Arc::ptr_eq(rgb, &results[0])));
+            assert!(Arc::ptr_eq(&results[4], &get(2, 0, 0)));
+            assert_eq!(results[4].pixels, [248, 0, 0]);
+            assert_eq!(results[5].pixels, [248, 0, 0].repeat(4));
+            assert_eq!(results[6].pixels, [0, 0, 248]);
+            assert_eq!(results[7].pixels, [0, 0, 248].repeat(9));
+            Arc::clone(&results[0])
+        });
+        let native = get(2, -1, -1);
+        assert!(Arc::ptr_eq(&scaled, &get(2, 4, 8)));
+        assert!(Arc::ptr_eq(&native, &get(1, 0, 0)));
+        assert_eq!(native.pixels, [248, 0, 0]);
+        assert_eq!(get(1, 2, 2).pixels, [248, 0, 0].repeat(4));
+        let mut owned = db.track_thumbnail(1, 4, 4).unwrap().unwrap();
+        owned.pixels.fill(0);
+        assert_eq!(get(1, 4, 4).pixels, [248, 0, 0].repeat(16));
+        db.clear_artwork_cache();
+        assert!(!Arc::ptr_eq(&scaled, &get(1, 4, 4)));
+        assert!(!Arc::ptr_eq(&native, &get(2, 0, 0)));
+        bytes[..2].copy_from_slice(&0x801fu16.to_le_bytes());
+        let next = dir.join("replacement");
+        std::fs::write(&next, &bytes).unwrap();
+        std::fs::rename(next, &path).unwrap();
+        assert_eq!(get(1, 4, 4).pixels, [0, 0, 248].repeat(16));
+        assert_eq!(get(2, 0, 0).pixels, [0, 0, 248]);
+        std::fs::write(&path, []).unwrap();
+        assert!(db.track_thumbnail_shared(1, 4, 4).is_err());
+        std::fs::remove_file(&path).unwrap();
+        assert!(db.track_thumbnail_shared(1, 4, 4).is_err());
+        assert_eq!(scaled.pixels, [248, 0, 0].repeat(16));
+    }
+
+    #[test]
+    fn track_thumbnail_batch_and_thumbnail_stream_match_scalar_and_database_thumbnail_budget() {
+        use crate::{Artwork, IpodThumbItem, Thumb};
+        use std::{num::NonZeroUsize, sync::Arc};
+        let root = tempdir_fixture();
+        let control = root.path().join("iPod_Control");
+        let dir = control.join("Artwork");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(control.join("Device")).unwrap();
+        std::fs::write(control.join("Device/SysInfo"), b"ModelNumStr: MA623\n").unwrap();
+        let mut bytes = vec![0; 8192 + 56 * 56 * 2];
+        bytes[..2].copy_from_slice(&0xfc00u16.to_le_bytes());
+        bytes[8192..8194].copy_from_slice(&0x801fu16.to_le_bytes());
+        std::fs::write(dir.join("F3006_1.ithmb"), bytes).unwrap();
+        let records = [(64, 0), (65, 8192), (66, 16384)].map(|(id, offset)| {
+            let mut thumb = Thumb::ipod_new();
+            thumb.ipod_add_item(IpodThumbItem {
+                format_id: 3006,
+                offset,
+                size: 56 * 56 * 2,
+                filename: ":F3006_1.ithmb".into(),
+                width: 1,
+                height: 1,
+                ..Default::default()
+            });
+            Artwork {
+                id,
+                dbid: u64::from(id),
+                thumbnail: Some(thumb),
+                ..Default::default()
+            }
+        });
+        std::fs::write(
+            dir.join("ArtworkDB"),
+            crate::serialize_artwork_db(&records, &[]).unwrap(),
+        )
+        .unwrap();
+        let mut db = ItunesDb::new();
+        db.set_mountpoint(Some(root.path().to_owned()));
+        for (id, artwork_id) in [(1, 64), (2, 65), (3, 64), (4, 66), (5, 0)] {
+            db.tracks.push(Track {
+                id,
+                artwork_id,
+                has_artwork: if artwork_id == 0 { 2 } else { 1 },
+                ..Default::default()
+            });
+        }
+        let requests = [
+            (2, 3, 3),
+            (99, 1, 1),
+            (1, 2, 2),
+            (4, 1, 1),
+            (3, 2, 4),
+            (5, 1, 1),
+            (1, -2, 1),
+            (1, 0, 0),
+            (2, 3, 3),
+            (99, -2, 1),
+        ]
+        .map(|(track_id, width, height)| TrackThumbnailRequest {
+            track_id,
+            width,
+            height,
+        });
+        for limit in [1, 2, usize::MAX] {
+            db.clear_artwork_cache();
+            let results = db.track_thumbnails_shared(&requests, NonZeroUsize::new(limit).unwrap());
+            assert_eq!(results.len(), requests.len());
+            assert!(matches!(results[1], Ok(None)));
+            assert!(results[3].is_err()); // invalid stored offset
+            assert!(matches!(results[5], Ok(None)));
+            assert!(results[6].is_err()); // invalid dimensions
+            assert!(matches!(results[9], Ok(None))); // scalar Rust precedence
+            let rgb = |i: usize| results[i].as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(rgb(0).pixels, [0, 0, 248].repeat(9));
+            assert_eq!(rgb(2).pixels, [248, 0, 0].repeat(4));
+            assert_eq!(rgb(7).pixels, [248, 0, 0]);
+            assert!(Arc::ptr_eq(rgb(2), rgb(4))); // shared artwork and normalized size
+            assert!(Arc::ptr_eq(rgb(0), rgb(8))); // duplicate request
+            for (request, result) in requests.iter().zip(&results) {
+                let scalar =
+                    db.track_thumbnail_shared(request.track_id, request.width, request.height);
+                match (result, scalar) {
+                    (Ok(batch), Ok(single)) => assert_eq!(batch, &single),
+                    (Err(batch), Err(single)) => {
+                        assert_eq!(batch.kind(), single.kind());
+                        assert_eq!(batch.to_string(), single.to_string());
+                    }
+                    _ => panic!("batch and scalar disagree for {request:?}"),
+                }
+            }
+        }
+        // Cold and warm cache runs both enforce the exact output budget.
+        // 12-byte previews and 3-byte native pixels fit; 27-byte previews do not.
+        for limit in [1, 4] {
+            db.clear_artwork_cache();
+            for _ in 0..2 {
+                let mut seen = Vec::new();
+                let delivered = db.stream_track_thumbnails(
+                    &requests,
+                    NonZeroUsize::new(limit).unwrap(),
+                    NonZeroUsize::new(12).unwrap(),
+                    |index, result| {
+                        seen.push(index);
+                        match index {
+                            0 | 8 => assert!(result
+                                .as_ref()
+                                .unwrap_err()
+                                .to_string()
+                                .contains("RGB byte budget")),
+                            1 | 5 | 9 => assert!(matches!(result, Ok(None))),
+                            3 | 6 => assert!(result.is_err()),
+                            2 | 4 => assert_eq!(
+                                result.as_ref().unwrap().as_ref().unwrap().pixels,
+                                [248, 0, 0].repeat(4)
+                            ),
+                            7 => assert_eq!(
+                                result.as_ref().unwrap().as_ref().unwrap().pixels,
+                                [248, 0, 0]
+                            ),
+                            _ => unreachable!(),
+                        }
+                        std::ops::ControlFlow::Continue(())
+                    },
+                );
+                assert_eq!(delivered, requests.len());
+                seen.sort_unstable();
+                assert_eq!(seen, (0..requests.len()).collect::<Vec<_>>());
+            }
+        }
+        // An opt-in database budget includes retained LRU entries and every
+        // collection/stream reservation, even across simultaneous batches.
+        // The tiny crop still requires reading the entire packed 56x56 record.
+        let peak = 56 * 56 * 2 + 3;
+        let resize_peak = 64 * 64 * 3 + 3;
+        db.set_thumbnail_memory_budget(NonZeroUsize::new(resize_peak - 1));
+        assert!(db
+            .track_thumbnail_shared(1, 64, 64)
+            .unwrap_err()
+            .to_string()
+            .contains("database working byte budget"));
+        db.set_thumbnail_memory_budget(NonZeroUsize::new(resize_peak));
+        assert_eq!(
+            db.track_thumbnail_shared(1, 64, 64)
+                .unwrap()
+                .unwrap()
+                .pixels
+                .len(),
+            64 * 64 * 3
+        );
+        assert_eq!(db.thumbnail_memory_usage().active_rgb_bytes, 0);
+        db.clear_artwork_cache();
+        db.set_thumbnail_memory_budget(NonZeroUsize::new(peak - 1));
+        assert!(db.track_thumbnail_shared(1, 0, 0).unwrap_err()
+            .to_string().contains("database working byte budget"));
+        assert_eq!(db.thumbnail_memory_usage().active_rgb_bytes, 0);
+        db.clear_artwork_cache();
+        db.set_thumbnail_memory_budget(NonZeroUsize::new(peak));
+        assert!(db.thumbnail_memory_usage().cached_bytes <= peak);
+        assert!(db.track_thumbnail_shared(4, 1, 1).is_err()); // truncated record
+        assert_eq!(db.thumbnail_memory_usage().active_rgb_bytes, 0);
+        let req = requests[2]; // 12-byte red preview
+        let single = NonZeroUsize::MIN;
+        let results = db.track_thumbnails_shared(&[req, req], single);
+        assert!(matches!(results[0], Ok(Some(_))));
+        assert!(Arc::ptr_eq(
+            results[0].as_ref().unwrap().as_ref().unwrap(),
+            results[1].as_ref().unwrap().as_ref().unwrap(),
+        ));
+        let cached = results[0].as_ref().unwrap().as_ref().unwrap().clone();
+        // Warm result survives a limit too small for the packed record.
+        db.set_thumbnail_memory_budget(NonZeroUsize::new(512));
+        let warm = db.track_thumbnail_shared(1, 2, 2).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&cached, &warm));
+        assert!(db.track_thumbnail_shared(2, 3, 3).is_err());
+        db.set_thumbnail_memory_budget(NonZeroUsize::new(peak));
+        assert_eq!(db.thumbnail_memory_usage().active_rgb_bytes, 0);
+        assert!(db
+            .track_thumbnail_shared(2, 64, 64)
+            .unwrap_err()
+            .to_string()
+            .contains("database RGB byte budget"));
+        let (ready, entered) = std::sync::mpsc::channel();
+        let (release, proceed) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let db = &db;
+            let job = scope.spawn(move || {
+                db.stream_track_thumbnails(
+                    &[req],
+                    single,
+                    NonZeroUsize::new(24).unwrap(),
+                    |_, result| {
+                        assert!(matches!(result, Ok(Some(_))));
+                        assert_eq!(db.thumbnail_memory_usage().active_rgb_bytes, 12);
+                        ready.send(()).unwrap();
+                        proceed
+                            .recv_timeout(std::time::Duration::from_secs(10))
+                            .unwrap();
+                        std::ops::ControlFlow::Continue(())
+                    },
+                )
+            });
+            entered
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            let duplicate = db.track_thumbnails_shared(&[req, req], single);
+            assert!(duplicate.iter().all(|r| r.as_ref().unwrap().as_ref()
+                .is_some_and(|p| Arc::ptr_eq(p, &cached))));
+            assert_eq!(db.thumbnail_memory_usage().active_rgb_bytes, 12);
+            let distinct = db.track_thumbnails_shared(&[requests[0]], single);
+            assert!(distinct[0].as_ref().unwrap_err().to_string().contains("budget is occupied"));
+            // The held callback leaves insufficient space for another cold
+            // decode. Clearing the LRU must not release its reservation.
+            db.clear_artwork_cache();
+            assert_eq!(db.thumbnail_memory_usage().active_rgb_bytes, 12);
+            assert_eq!(db.thumbnail_memory_usage().cached_bytes, 0);
+            let busy = db.track_thumbnails_shared(&[req], single);
+            assert!(busy[0]
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("budget is occupied"));
+            let second = scope.spawn(|| {
+                db.stream_track_thumbnails(
+                    &[req],
+                    single,
+                    NonZeroUsize::new(12).unwrap(),
+                    |_, result| {
+                        assert!(matches!(result, Ok(Some(_))));
+                        assert_eq!(db.thumbnail_memory_usage().active_rgb_bytes, 12);
+                        std::ops::ControlFlow::Continue(())
+                    },
+                )
+            });
+            release.send(()).unwrap();
+            assert_eq!(job.join().unwrap(), 1);
+            assert_eq!(second.join().unwrap(), 1);
+        });
+        assert_eq!(db.thumbnail_memory_usage().active_rgb_bytes, 0);
+        // A new resize can also use the retained native pixels at a budget
+        // smaller than the packed-record decode peak.
+        db.clear_artwork_cache();
+        let native = db.track_thumbnail_shared(1, 0, 0).unwrap().unwrap();
+        assert_eq!(native.pixels.len(), 3);
+        db.set_thumbnail_memory_budget(NonZeroUsize::new(512));
+        let resized = db.track_thumbnail_shared(1, 4, 4).unwrap().unwrap();
+        assert_eq!(resized.pixels, [248, 0, 0].repeat(16));
+        assert_eq!(db.thumbnail_memory_usage().active_rgb_bytes, 0);
+        db.set_thumbnail_memory_budget(NonZeroUsize::new(peak));
+        let clone = db.clone();
+        assert_eq!(
+            clone.thumbnail_memory_usage().limit_bytes,
+            NonZeroUsize::new(peak)
+        );
+        assert_eq!(clone.thumbnail_memory_usage().cached_bytes, 0);
+        db.set_mountpoint(Some(root.path().to_owned()));
+        assert_eq!(
+            db.thumbnail_memory_usage().limit_bytes,
+            NonZeroUsize::new(peak)
+        );
+        db.set_thumbnail_memory_budget(None);
+        assert!(db.track_thumbnail_shared(2, 3, 3).unwrap().is_some());
+    }
+
+    #[test]
+    fn track_thumbnail_pending_sources_without_mountpoint() {
+        if std::env::var_os("RPODLIB_GDK_PIXBUF_PATH").is_none() {
+            return;
+        }
+        let mut db = ItunesDb::new();
+        db.tracks.push(Track {
+            id: 5,
+            ..Default::default()
+        });
+        let bytes = include_bytes!("../tests/fixtures/thumbnail-tiny.png");
+        db.tracks[0].set_thumbnails_from_data(bytes);
+        let raw = db.track_thumbnail(5, -1, 3).unwrap().unwrap();
+        assert_eq!((raw.width, raw.height), (9, 9));
+        let scaled = db.track_thumbnail_shared(5, 6, 3).unwrap().unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            &scaled,
+            &db.track_thumbnail_shared(5, 6, 3).unwrap().unwrap()
+        ));
+        assert_eq!((scaled.width, scaled.height), (6, 3));
+        assert_eq!(scaled.pixels.len(), 54);
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/thumbnail-tiny.png"
+        );
+        assert!(db.tracks[0].set_thumbnails_from_file(path));
+        let fit = db.track_thumbnail_shared(5, 6, 3).unwrap().unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            &fit,
+            &db.track_thumbnail_shared(5, 6, 3).unwrap().unwrap()
+        ));
+        assert_eq!((fit.width, fit.height), (3, 3));
+        assert_eq!(db.track_thumbnail(5, 0, 0).unwrap().unwrap(), raw);
+        assert!(db.track_thumbnail(5, -2, 1).is_err());
+        use std::{num::NonZeroUsize, ops::ControlFlow};
+        let native = TrackThumbnailRequest {
+            track_id: 5,
+            width: 0,
+            height: 0,
+        };
+        let scaled_request = TrackThumbnailRequest {
+            track_id: 5,
+            width: 6,
+            height: 3,
+        };
+        let check = |db: &ItunesDb, request, budget, succeeds| {
+            assert_eq!(
+                db.stream_track_thumbnails(
+                    &[request],
+                    NonZeroUsize::MIN,
+                    NonZeroUsize::new(budget).unwrap(),
+                    |_, result| {
+                        if succeeds {
+                            assert!(
+                                result.as_ref().unwrap().as_ref().unwrap().pixels.len() <= budget
+                            );
+                        } else {
+                            assert!(result
+                                .as_ref()
+                                .unwrap_err()
+                                .to_string()
+                                .contains("RGB byte budget"));
+                        }
+                        ControlFlow::Continue(())
+                    },
+                ),
+                1
+            );
+        };
+        // File aspect-fit is smaller than the requested bounds, so it fits
+        // a 27-byte budget. Native output is too large for that same budget.
+        check(&db, scaled_request, 27, true);
+        check(&db, native, 27, false);
+        db.clear_artwork_cache();
+        check(&db, scaled_request, 27, true);
+        check(&db, native, 27, false);
+        db.tracks[0].set_thumbnails_from_data(bytes);
+        check(&db, scaled_request, 27, false);
+        check(&db, scaled_request, 54, true);
+        check(&db, scaled_request, 27, false);
+        check(&db, native, 242, false);
+        check(&db, native, 243, true);
     }
 
     #[test]

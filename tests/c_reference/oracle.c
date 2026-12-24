@@ -470,12 +470,89 @@ static void scale_plan(int iw, int ih, int width, int height, int crop) {
     }
 }
 
+/* itdb_thumb.c, itdb_thumb_to_pixbuf_at_size, IPOD branch.
+ * Input dimensions are in file order. The C reader prepends each item. */
+static int ipod_preview(void) {
+    struct item { int width, height; } items[16];
+    int count, width, height;
+    if (scanf("%d", &count) != 1 || count < 1 || count > 16) return 2;
+    for (int i = 0; i < count; ++i) {
+        if (scanf("%d%d", &items[i].width, &items[i].height) != 2 ||
+            items[i].width <= 0 || items[i].height <= 0) return 2;
+    }
+    while (scanf("%d%d", &width, &height) == 2) {
+        int w = width, h = height;
+        if (width == -1 || height == -1) w = h = INT32_MAX;
+        struct item *chosen = NULL;
+        for (int i = count - 1; i >= 0; --i) {
+            struct item *item = &items[i];
+            if (!chosen) chosen = item;
+            if (chosen->width > w && chosen->height > h) {
+                if (item->width >= w && item->height >= h) {
+                    if (item->width < chosen->width || item->height < chosen->height)
+                        chosen = item;
+                }
+            }
+            if (chosen->width < w || chosen->height < h) {
+                if (item->width > chosen->width || item->height > chosen->height)
+                    chosen = item;
+            }
+        }
+        double scale = 1;
+        if (width > 0 && height > 0) {
+            double sx = (double)width / chosen->width, sy = (double)height / chosen->height;
+            scale = sx < sy ? sx : sy;
+        }
+        printf("%d,%d,%d\n", (int)(chosen - items),
+               (int)(chosen->width * scale), (int)(chosen->height * scale));
+    }
+    return 0;
+}
+
+/* itdb_artwork.c unpack_I420 and unpack_UYVY, for a 4x4 canvas. */
+static unsigned char limit8bit(float x) {
+    return x >= 255 ? 255 : x <= 0 ? 0 : (unsigned char)x;
+}
+
+static int decode_yuv(int planar) {
+    unsigned char data[32];
+    if (fread(data, 1, sizeof(data), stdin) != sizeof(data)) return 2;
+    int fields[] = {0, 16};
+    for (int row = 0; row < 4; ++row) {
+        for (int col = 0; col < 4; col += 2) {
+            int u, v, y[2];
+            if (planar) {
+                int chroma = (row / 2) * 2 + col / 2;
+                u = data[16 + chroma];
+                v = data[20 + chroma];
+                y[0] = data[4 * row + col];
+                y[1] = data[4 * row + col + 1];
+            } else {
+                int *pos = &fields[row % 2];
+                u = data[(*pos)++];
+                y[0] = data[(*pos)++];
+                v = data[(*pos)++];
+                y[1] = data[(*pos)++];
+            }
+            for (int i = 0; i < 2; ++i) {
+                putchar(limit8bit((y[planar ? i : 0]-16)*1.164 + (v-128)*1.596));
+                putchar(limit8bit((y[i]-16)*1.164 - (v-128)*0.813 - (u-128)*0.391));
+                putchar(limit8bit((y[i]-16)*1.164 + (u-128)*2.018));
+            }
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
     if (argc != 2) return 1;
+    if (strcmp(argv[1], "ipod_preview") == 0) return ipod_preview();
+    if (strcmp(argv[1], "decode_i420") == 0) return decode_yuv(1);
+    if (strcmp(argv[1], "decode_uyvy") == 0) return decode_yuv(0);
     if (strcmp(argv[1], "compress") == 0) return compressed_db();
     if (strcmp(argv[1], "photo565") == 0) return photo_rgb565();
     /* write_pixels for Touch format 3004: 6160 packed bytes in an 8192-byte slot. */

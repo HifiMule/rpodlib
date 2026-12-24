@@ -10,6 +10,8 @@ use crate::image::{thumbnail_scale_plan, OwnedThumbnailPixels, PixelLayout};
 use crate::{ArtworkFormat, ErrorKind, Result};
 
 type Ptr = *mut c_void;
+type FileAtSize = unsafe extern "C" fn(*const c_char, c_int, c_int, *mut Ptr) -> Ptr;
+type LoaderSetSize = unsafe extern "C" fn(Ptr, c_int, c_int);
 type LoaderNew = unsafe extern "C" fn() -> Ptr;
 type LoaderWrite = unsafe extern "C" fn(Ptr, *const u8, usize, *mut Ptr) -> c_int;
 type LoaderClose = unsafe extern "C" fn(Ptr, *mut Ptr) -> c_int;
@@ -144,6 +146,85 @@ impl GdkThumbnailProcessor {
         })
     }
 
+    /// Preview pending artwork using libgpod's distinct file and memory rules.
+    /// No write-time EXIF or device rotation is applied.
+    pub(crate) fn preview(
+        &self,
+        thumb: &crate::Thumb,
+        width: i32,
+        height: i32,
+        max_rgb_bytes: Option<usize>,
+    ) -> Result<OwnedThumbnailPixels> {
+        let scale = width > 0 && height > 0;
+        let object = match thumb {
+            crate::Thumb::File { filename, .. } => {
+                let name = std::ffi::CString::new(
+                    filename
+                        .to_str()
+                        .ok_or_else(|| image_error("invalid image path"))?,
+                )
+                .map_err(image_error)?;
+                let (w, h) = if scale { (width, height) } else { (-1, -1) };
+                // SAFETY: the trusted GdkPixbuf library exports this C ABI. The
+                // path lives through the call and a successful result is owned.
+                let ptr = unsafe {
+                    let load = self
+                        ._gdk
+                        .get::<FileAtSize>(b"gdk_pixbuf_new_from_file_at_size\0")
+                        .map_err(image_error)?;
+                    load(name.as_ptr(), w, h, ptr::null_mut())
+                };
+                self.owned(ptr)?
+            }
+            crate::Thumb::Memory { data, .. } => {
+                let (loader, original) =
+                    self.load_encoded(data, scale.then_some((width, height)))?;
+                return self.copy_pixels(&loader, original, true, max_rgb_bytes);
+            }
+            crate::Thumb::Ipod { .. } => return Err(image_error("expected encoded thumbnail")),
+        };
+        self.copy_pixels(&object, object.ptr, true, max_rgb_bytes)
+    }
+
+    fn load_encoded(
+        &self,
+        encoded: &[u8],
+        size: Option<(i32, i32)>,
+    ) -> Result<(Object<'_>, NonNull<c_void>)> {
+        // SAFETY: constructors have no arguments; owned() checks for null and
+        // ensures each resulting GObject reference is released exactly once.
+        let loader = self.owned(unsafe { (self.loader_new)() })?;
+        if let Some((w, h)) = size {
+            // SAFETY: a live loader, positive bounds and the GdkPixbuf C ABI.
+            unsafe {
+                let set_size = self
+                    ._gdk
+                    .get::<LoaderSetSize>(b"gdk_pixbuf_loader_set_size\0")
+                    .map_err(image_error)?;
+                set_size(loader.ptr.as_ptr(), w, h);
+            }
+        }
+        // SAFETY: encoded is a valid borrowed slice, the loader remains alive,
+        // and a null GError** requests status-only error handling.
+        let written = unsafe {
+            (self.loader_write)(
+                loader.ptr.as_ptr(),
+                encoded.as_ptr(),
+                encoded.len(),
+                ptr::null_mut(),
+            )
+        };
+        // SAFETY: close the live loader once even if the decoder rejected the input.
+        let closed = unsafe { (self.loader_close)(loader.ptr.as_ptr(), ptr::null_mut()) };
+        if written == 0 || closed == 0 {
+            return Err(image_error("unable to decode thumbnail image"));
+        }
+        // SAFETY: the loader is valid and owns the returned pixbuf until it is dropped.
+        let original = NonNull::new(unsafe { (self.loader_get_pixbuf)(loader.ptr.as_ptr()) })
+            .ok_or_else(|| image_error("image decoder returned no pixels"))?;
+        Ok((loader, original))
+    }
+
     /// Decode an image and apply libgpod's EXIF/right-angle rotation and
     /// bilinear fit or center crop for the specified artwork format.
     pub fn decode_and_transform(
@@ -155,26 +236,7 @@ impl GdkThumbnailProcessor {
         if !matches!(rotation, 0 | 90 | 180 | 270) {
             return Err(image_error("rotation must be 0, 90, 180 or 270"));
         }
-        // SAFETY: constructors have no arguments; owned() checks for null and
-        // ensures each resulting GObject reference is released exactly once.
-        let loader = self.owned(unsafe { (self.loader_new)() })?;
-        // SAFETY: encoded is a valid borrowed slice, the loader remains alive,
-        // and a null GError** requests status-only error handling.
-        if unsafe {
-            (self.loader_write)(
-                loader.ptr.as_ptr(),
-                encoded.as_ptr(),
-                encoded.len(),
-                ptr::null_mut(),
-            )
-        } == 0
-            || unsafe { (self.loader_close)(loader.ptr.as_ptr(), ptr::null_mut()) } == 0
-        {
-            return Err(image_error("unable to decode thumbnail image"));
-        }
-        // SAFETY: the loader is valid and owns the returned pixbuf until it is dropped.
-        let original = NonNull::new(unsafe { (self.loader_get_pixbuf)(loader.ptr.as_ptr()) })
-            .ok_or_else(|| image_error("image decoder returned no pixels"))?;
+        let (_loader, original) = self.load_encoded(encoded, None)?;
         let mut angle = rotation;
         if angle == 0 {
             // SAFETY: the pixbuf remains alive through loader; Gdk returns a
@@ -261,8 +323,30 @@ impl GdkThumbnailProcessor {
                 (self.scale_simple)(source, plan.width as i32, plan.height as i32, 2)
             })?
         };
-        let scaled_ptr = scaled.ptr.as_ptr();
-        // SAFETY: scaled is a live pixbuf and getters only borrow it.
+        self.copy_pixels(&scaled, scaled.ptr, false, None)
+    }
+
+    fn copy_pixels(
+        &self,
+        _owner: &Object<'_>,
+        source: NonNull<c_void>,
+        rgb_only: bool,
+        max_rgb_bytes: Option<usize>,
+    ) -> Result<OwnedThumbnailPixels> {
+        // SAFETY: the loader or pixbuf owner remains alive until the copy completes.
+        let (width, height, channels) = unsafe {
+            (
+                (self.get_width)(source.as_ptr()),
+                (self.get_height)(source.as_ptr()),
+                (self.get_channels)(source.as_ptr()),
+            )
+        };
+        if width <= 0 || height <= 0 || !matches!(channels, 3 | 4) {
+            return Err(image_error("invalid preview dimensions or channels"));
+        }
+        let (width, height) = (width as usize, height as usize);
+        let scaled_ptr = source.as_ptr();
+        // SAFETY: the caller retains a live pixbuf and getters only borrow it.
         let (stride, byte_len, pixels) = unsafe {
             (
                 (self.get_stride)(scaled_ptr),
@@ -270,12 +354,12 @@ impl GdkThumbnailProcessor {
                 (self.get_pixels)(scaled_ptr),
             )
         };
-        let row_len = (plan.width as usize)
+        let row_len = width
             .checked_mul(channels as usize)
             .ok_or_else(|| image_error("thumbnail row overflow"))?;
         let stride =
             usize::try_from(stride).map_err(|_| image_error("invalid thumbnail stride"))?;
-        let required = (plan.height as usize - 1)
+        let required = (height - 1)
             .checked_mul(stride)
             .and_then(|n| n.checked_add(row_len))
             .ok_or_else(|| image_error("thumbnail length overflow"))?;
@@ -286,25 +370,35 @@ impl GdkThumbnailProcessor {
         {
             return Err(image_error("invalid GdkPixbuf pixel buffer"));
         }
-        let output_len = row_len
-            .checked_mul(plan.height as usize)
+        let strip_alpha = rgb_only && channels == 4;
+        let output_row = if strip_alpha { width * 3 } else { row_len };
+        let output_len = output_row
+            .checked_mul(height)
             .ok_or_else(|| image_error("thumbnail size overflow"))?;
+        if max_rgb_bytes.is_some_and(|max| output_len > max) {
+            return Err(image_error("thumbnail exceeds batch RGB byte budget"));
+        }
         let mut output = Vec::new();
         output
             .try_reserve_exact(output_len)
             .map_err(|_| image_error("unable to allocate thumbnail"))?;
-        for row in 0..plan.height as usize {
+        for row in 0..height {
             // SAFETY: byte_len and stride checks above bound each active row;
-            // the scaled pixbuf stays alive while the row is copied.
-            output.extend_from_slice(unsafe {
-                std::slice::from_raw_parts(pixels.add(row * stride), row_len)
-            });
+            // the source pixbuf stays alive while the row is copied.
+            let bytes = unsafe { std::slice::from_raw_parts(pixels.add(row * stride), row_len) };
+            if strip_alpha {
+                for pixel in bytes.chunks_exact(4) {
+                    output.extend_from_slice(&pixel[..3]);
+                }
+            } else {
+                output.extend_from_slice(bytes);
+            }
         }
         Ok(OwnedThumbnailPixels {
             pixels: output,
-            width: plan.width as usize,
-            height: plan.height as usize,
-            layout: if channels == 4 {
+            width,
+            height,
+            layout: if channels == 4 && !strip_alpha {
                 PixelLayout::Rgba
             } else {
                 PixelLayout::Rgb

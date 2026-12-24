@@ -5,7 +5,7 @@
 //! (audiobooks, enhanced podcasts).
 
 /// One chapter within a track.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Chapter {
     /// Start time of this chapter in milliseconds.
     /// libgpod coerces a zero startpos to 1 on insertion.
@@ -39,9 +39,12 @@ impl ChapterData {
     }
 
     pub fn remove_chapter(&mut self, index: usize) {
-        if index < self.chapters.len() {
-            self.chapters.remove(index);
-        }
+        drop(self.unlink_chapter(index));
+    }
+
+    /// Detach a chapter without freeing it, preserving the order of the rest.
+    pub fn unlink_chapter(&mut self, index: usize) -> Option<Chapter> {
+        (index < self.chapters.len()).then(|| self.chapters.remove(index))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -68,6 +71,22 @@ mod tests {
         cd.remove_chapter(0);
         assert_eq!(cd.chapters.len(), 2);
         assert_eq!(cd.chapters[0].startpos, 60_000);
+    }
+
+    #[test]
+    fn unlink_preserves_order_and_transfers_the_selected_chapter() {
+        let mut cd = ChapterData::new();
+        cd.add_chapter(0, "Intro");
+        cd.add_chapter(20, "Encore");
+        cd.add_chapter(20, "Finale");
+        assert_eq!(cd.unlink_chapter(3), None);
+        let detached = cd.unlink_chapter(1).unwrap();
+        assert_eq!(
+            cd.chapters,
+            [Chapter::new(1, "Intro"), Chapter::new(20, "Finale")]
+        );
+        drop(cd);
+        assert_eq!(detached, Chapter::new(20, "Encore"));
     }
 
     #[test]

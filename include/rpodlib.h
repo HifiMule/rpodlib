@@ -1633,7 +1633,22 @@ RpodlibItunesDb *rpodlib_itunesdb_duplicate(const RpodlibItunesDb *db);
  */
 
 /** Opaque chapter-data handle. */
+typedef struct RpodlibChapter RpodlibChapter;
 typedef struct RpodlibChapterData RpodlibChapterData;
+
+/* Standalone chapters from new, duplicate and unlink are independently
+ * owned. Release each with rpodlib_chapter_free. New chapters have start
+ * time zero and no title. Duplicate returns NULL for NULL input. */
+RpodlibChapter *rpodlib_chapter_new(void);
+RpodlibChapter *rpodlib_chapter_duplicate(const RpodlibChapter *chapter);
+void rpodlib_chapter_free(RpodlibChapter *chapter);
+/* Detach by zero-based index from an owned collection. NULL input or an
+ * invalid index returns NULL and leaves the collection unchanged. */
+RpodlibChapter *rpodlib_chapterdata_unlink_chapter(RpodlibChapterData *cd, uint32_t idx);
+/* Milliseconds, or zero for NULL. */
+uint32_t rpodlib_chapter_startpos(const RpodlibChapter *chapter);
+/* Free the returned copy with rpodlib_string_free. NULL for absent title or handle. */
+char *rpodlib_chapter_title(const RpodlibChapter *chapter);
 
 /** Create a new empty ChapterData.  Free with rpodlib_chapterdata_free().
  *  Mirrors itdb_chapterdata_new(). */
@@ -2233,6 +2248,48 @@ void rpodlib_thumb_set_rotation(RpodlibThumb *thumb, uint32_t rotation);
  */
 size_t rpodlib_thumb_ipod_items_count(const RpodlibThumb *thumb);
 
+/* Copy the thumbnail from owned or borrowed artwork. Free the independent
+ * handle with rpodlib_thumb_free. Returns NULL for missing artwork or thumb. */
+RpodlibThumb *rpodlib_artwork_duplicate_thumb(const RpodlibArtwork *artwork);
+
+typedef struct RpodlibIpodThumbnailPlan {
+    size_t index; /* Source index for the item accessors below. */
+    int32_t width;
+    int32_t height;
+} RpodlibIpodThumbnailPlan;
+
+/* Plan an on-device preview without reading pixels. Either -1 requests the
+ * largest item, (0, 0) the smallest. Any zero or -1 disables scaling.
+ * Positive bounds preserve aspect ratio and allow upscaling.
+ * Returns 1 on success, 0 without changing out on invalid input or no match. */
+int32_t rpodlib_thumb_ipod_size_plan(const RpodlibThumb *thumb,
+                                     int32_t width, int32_t height,
+                                     RpodlibIpodThumbnailPlan *out);
+
+typedef struct RpodlibRgb {
+    uint8_t *pixels;
+    size_t width;
+    size_t height;
+} RpodlibRgb;
+
+/* Decode one item from the entire .ithmb file, including its initial offset.
+ * sysinfo may be NULL for generation defaults. Returns 1 with an owned,
+ * tightly packed RGB buffer (width * height * 3 bytes), in stored orientation.
+ * On failure returns 0 and leaves out untouched. Free before reusing out. */
+int32_t rpodlib_thumb_ipod_decode_ithmb(const RpodlibThumb *thumb, size_t index,
+                                        int32_t generation, const RpodlibSysInfo *sysinfo,
+                                        const uint8_t *data, size_t len, RpodlibRgb *out);
+/* Select, read and resize a mounted thumbnail. See rpodlib_thumb_ipod_size_plan
+ * for size semantics. Zero or -1 returns the native cropped size. Positive
+ * requests are limited to 16,777,216 output pixels. sysinfo may be NULL.
+ * Returns 1 on success or 0 without changing out. Free with rpodlib_rgb_free
+ * before reusing out. */
+int32_t rpodlib_thumb_ipod_preview(const RpodlibThumb *thumb, const char *mountpoint,
+                                   int32_t generation, const RpodlibSysInfo *sysinfo,
+                                   int32_t width, int32_t height, RpodlibRgb *out);
+/* Release an unmodified successful result and clear its fields. NULL is OK. */
+void rpodlib_rgb_free(RpodlibRgb *rgb);
+
 /**
  * Return the format_id of the on-iPod item at index, or -1 on error.
  */
@@ -2289,7 +2346,7 @@ int rpodlib_artwork_set_thumb_from_data(RpodlibArtwork *artwork,
 void rpodlib_artwork_set_thumb(RpodlibArtwork *artwork, RpodlibThumb *thumb);
 
 /* -------------------------------------------------------------------------
- * Track thumbnail helpers  (mirrors itdb_track.c non-pixbuf surface)
+ * Track thumbnail helpers (itdb_track.c)
  * ------------------------------------------------------------------------- */
 
 /**
@@ -2299,6 +2356,99 @@ void rpodlib_artwork_set_thumb(RpodlibArtwork *artwork, RpodlibThumb *thumb);
  * Mirrors itdb_track_has_thumbnails().
  */
 int rpodlib_track_has_thumbnails(const RpodlibTrack *track);
+
+typedef struct RpodlibThumbnailMemoryUsage {
+    size_t limit_bytes; /* 0: database-wide budget disabled */
+    size_t active_rgb_bytes; /* shared active RGB output + native working reservations */
+    size_t cached_bytes;
+} RpodlibThumbnailMemoryUsage;
+
+/* Set the optional database-wide budget for active RGB output, native
+ * packed-record/resize working buffers and retained LRU bytes. Zero disables it; the original cache limits remain.
+ * Requires exclusive access, including no active thumbnail retrievals. */
+int32_t rpodlib_itunesdb_set_thumbnail_memory_budget(RpodlibItunesDb *db,
+                                                     size_t limit_bytes);
+/* Snapshot accounting on a live shared database; 1 on success, 0 on error
+ * with out unchanged. Caller-owned copies and external decoder allocations
+ * are excluded. */
+int32_t rpodlib_itunesdb_get_thumbnail_memory_usage(const RpodlibItunesDb *db,
+                                                     RpodlibThumbnailMemoryUsage *out);
+
+/* Clear the ArtworkDB index, decoded pixels and resized previews. Useful after
+ * an external edit that preserves file size and timestamps. NULL is OK.
+ * Previously returned thumbnails and RGB buffers remain valid. */
+void rpodlib_itunesdb_clear_artwork_cache(const RpodlibItunesDb *db);
+
+/* Copy the active pending or mounted source. Free with rpodlib_thumb_free.
+ * Returns NULL for a missing track, absent artwork or an error. */
+RpodlibThumb *rpodlib_itunesdb_track_duplicate_thumb(const RpodlibItunesDb *db,
+                                                     uint32_t track_id);
+
+/* Select and resize the current cover. Either 0 or -1 disables resizing.
+ * Pending file and memory sources require configured GdkPixbuf/GObject.
+ * Returns 1 with an independent RGB copy, 0 for no track or artwork, -1 on
+ * invalid input or error. Only success writes out. Release a successful
+ * result with rpodlib_rgb_free before reusing out. */
+int32_t rpodlib_itunesdb_track_get_thumbnail(const RpodlibItunesDb *db,
+                                            uint32_t track_id, int32_t width,
+                                            int32_t height, RpodlibRgb *out);
+
+typedef struct RpodlibThumbnailRequest {
+    uint32_t track_id;
+    int32_t width;
+    int32_t height;
+} RpodlibThumbnailRequest;
+
+typedef struct RpodlibThumbnailResult {
+    int32_t status; /* 1: RGB; 0: absent; -1: request error. */
+    RpodlibRgb rgb;
+} RpodlibThumbnailResult;
+
+/* Retrieve count previews in request order, including duplicates. The caller
+ * participates in the work; max_workers must be positive, and is capped by
+ * available CPUs and count. Limit 1 is sequential. Count 0 allows NULL arrays.
+ * Returns 1 when every result is written, even with individual failures; -1
+ * for invalid batch arguments or unwind without modifying out. Absent/error
+ * results have a zeroed rgb. Each success owns an independent RGB buffer:
+ * free it with rpodlib_rgb_free before reusing its slot. The request and output
+ * arrays must be disjoint and valid for count elements. The database must
+ * remain live and must not be mutated during the call. If a database-wide
+ * byte budget is configured, collected results hold reservations until
+ * return; requests unable to reserve immediately fail individually. */
+int32_t rpodlib_itunesdb_track_get_thumbnails(const RpodlibItunesDb *db,
+                                             const RpodlibThumbnailRequest *requests,
+                                             size_t count, size_t max_workers,
+                                             RpodlibThumbnailResult *out);
+
+/* Borrow one RGB result during the callback only. Status matches the batch
+ * getter; absent/error results have NULL pixels and zero dimensions.
+ * Return zero to stop delivery, nonzero to continue. Copy pixels if needed
+ * after the callback; do not free them. */
+typedef int32_t (*RpodlibThumbnailVisitor)(void *context, size_t index,
+                                          int32_t status, const uint8_t *pixels,
+                                          size_t width, size_t height);
+
+/* Stream completion-order results on the calling thread. Index identifies the
+ * input request. max_workers and max_rgb_bytes must be positive; visitor must
+ * be non-NULL. A count of zero permits NULL requests. The byte limit covers
+ * reserved logical RGB output bytes (including delivery), not the separate
+ * LRU cache, decoder scratch allocations, or caller copies. A configured
+ * database-wide budget additionally counts native working buffers and LRU;
+ * matching outputs share their database charge (not the per-call allowance).
+ * Oversized results
+ * are per-request errors. Returns 1 for full delivery, 0 for early stop, -1
+ * for invalid arguments or unwind. Already running work may finish before
+ * return; already delivered results are not rolled back. Requests, database,
+ * visitor and context must stay valid for the call. Do not mutate/free the
+ * database or request array or unwind from the callback. With a configured
+ * database budget, do not synchronously re-enter thumbnail retrieval on the
+ * same database from the callback. */
+int32_t rpodlib_itunesdb_stream_track_thumbnails(const RpodlibItunesDb *db,
+                                                 const RpodlibThumbnailRequest *requests,
+                                                 size_t count, size_t max_workers,
+                                                 size_t max_rgb_bytes,
+                                                 RpodlibThumbnailVisitor visitor,
+                                                 void *context);
 
 /**
  * Clear artwork thumbnail metadata on the track identified by track_id.

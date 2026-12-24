@@ -91,6 +91,16 @@ impl IpodThumbItem {
     }
 }
 
+/// Source item and output dimensions for an on-device thumbnail preview.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IpodThumbnailPlan {
+    /// Index in the original on-disk order returned by `Thumb::ipod_items`.
+    pub index: usize,
+    pub width: i32,
+    pub height: i32,
+}
+
 /// Thumbnail data in one of several storage forms.
 ///
 /// Mirrors `Itdb_Thumb` and its concrete subtypes (`Itdb_Thumb_File`,
@@ -183,6 +193,54 @@ impl Thumb {
         } else {
             &[]
         }
+    }
+
+    /// Plan the iPod branch of libgpod's `itdb_thumb_to_pixbuf_at_size`.
+    /// Either -1 requests the largest item. Zero on both axes requests the
+    /// smallest. Either sentinel disables scaling. Positive bounds preserve
+    /// aspect ratio and may upscale. No pixel data is read.
+    ///
+    /// Returns None for absent items, invalid requests or unusable dimensions.
+    pub fn ipod_size_plan(&self, width: i32, height: i32) -> Option<IpodThumbnailPlan> {
+        if width < -1 || height < -1 {
+            return None;
+        }
+        let (w, h) = if width == -1 || height == -1 {
+            (i32::MAX, i32::MAX)
+        } else {
+            (width, height)
+        };
+
+        // libgpod prepends each parsed record. Preserve its tie-breaking
+        // without changing the order used to serialize the database.
+        let mut items = self.ipod_items().iter().enumerate().rev();
+        let (mut index, mut chosen) = items.next()?;
+        for (i, item) in items {
+            let (cw, ch) = (i32::from(chosen.width), i32::from(chosen.height));
+            let (iw, ih) = (i32::from(item.width), i32::from(item.height));
+            let closer_fit = cw > w && ch > h && iw >= w && ih >= h && (iw < cw || ih < ch);
+            let larger = (cw < w || ch < h) && (iw > cw || ih > ch);
+            if closer_fit || larger {
+                index = i;
+                chosen = item;
+            }
+        }
+
+        let (mut x, mut y) = (i32::from(chosen.width), i32::from(chosen.height));
+        if x <= 0 || y <= 0 {
+            return None;
+        }
+        if width > 0 && height > 0 {
+            // Match gdouble arithmetic and truncation in the C scale call.
+            let scale = (f64::from(width) / f64::from(x)).min(f64::from(height) / f64::from(y));
+            x = (f64::from(x) * scale) as i32;
+            y = (f64::from(y) * scale) as i32;
+        }
+        (x > 0 && y > 0).then_some(IpodThumbnailPlan {
+            index,
+            width: x,
+            height: y,
+        })
     }
 
     /// Find the first on-iPod item with the given `format_id`, or `None`.
@@ -441,6 +499,53 @@ mod tests {
         let mut ipod_t = Thumb::ipod_new();
         ipod_t.set_rotation(270);
         assert_eq!(ipod_t.rotation(), 270);
+    }
+
+    fn sized_thumb(sizes: &[(i16, i16)]) -> Thumb {
+        let mut thumb = Thumb::ipod_new();
+        for &(width, height) in sizes {
+            thumb.ipod_add_item(IpodThumbItem {
+                width,
+                height,
+                ..Default::default()
+            });
+        }
+        thumb
+    }
+
+    #[test]
+    fn ipod_size_plan_handles_sentinels_and_aspect_ratio() {
+        let thumb = sized_thumb(&[(64, 32), (240, 120), (120, 60)]);
+        let plan = |w, h| {
+            let p = thumb.ipod_size_plan(w, h).unwrap();
+            (p.index, p.width, p.height)
+        };
+        assert_eq!(plan(0, 0), (0, 64, 32));
+        assert_eq!(plan(-1, 0), (1, 240, 120));
+        assert_eq!(plan(10, -1), (1, 240, 120));
+        assert_eq!(plan(0, 80), (1, 240, 120));
+        assert_eq!(plan(101, 55), (2, 101, 50));
+        assert_eq!(plan(500, 300), (1, 500, 250));
+    }
+
+    #[test]
+    fn ipod_size_plan_follows_prepend_order_and_strict_comparisons() {
+        let thumb = sized_thumb(&[(80, 80), (80, 80), (80, 100)]);
+        assert_eq!(thumb.ipod_size_plan(80, 70).unwrap().index, 2);
+        assert_eq!(thumb.ipod_size_plan(60, 60).unwrap().index, 1);
+        let mixed = sized_thumb(&[(60, 140), (100, 100)]);
+        assert_eq!(mixed.ipod_size_plan(50, 50).unwrap().index, 0);
+        assert_eq!(mixed.ipod_size_plan(-1, -1).unwrap().index, 0);
+    }
+
+    #[test]
+    fn ipod_size_plan_rejects_unusable_dimensions() {
+        assert!(Thumb::ipod_new().ipod_size_plan(1, 1).is_none());
+        assert!(Thumb::new_from_data([1]).ipod_size_plan(0, 0).is_none());
+        assert!(sized_thumb(&[(0, 5)]).ipod_size_plan(-1, -1).is_none());
+        let thumb = sized_thumb(&[(100, 1)]);
+        assert!(thumb.ipod_size_plan(1, 1).is_none());
+        assert!(thumb.ipod_size_plan(-2, 20).is_none());
     }
 
     #[test]

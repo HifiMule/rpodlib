@@ -31,7 +31,7 @@ use crate::image::{
 use crate::ipod_info::{IpodInfo, IpodModel, INVALID_IPOD_INFO, UNKNOWN_IPOD_INFO};
 use crate::itunesdb::{
     cp_file, ItunesDb, Playlist, SortOrder, SplAction, SplActionType, SplField, SplFieldType,
-    SplRuleValue, Track,
+    SplRuleValue, Track, TrackThumbnailRequest,
 };
 use crate::paths::{
     filename_fs_to_ipod, filename_ipod_to_fs, get_artwork_dir, get_artworkdb_path, get_control_dir,
@@ -5838,6 +5838,82 @@ pub unsafe extern "C" fn rpodlib_chapterdata_add_chapter(
     });
 }
 
+/// Owned standalone chapter. C callers only see an opaque pointer.
+pub struct RpodlibChapter(crate::Chapter);
+
+/// Allocate an empty chapter (zero start time and no title).
+#[no_mangle]
+pub extern "C" fn rpodlib_chapter_new() -> *mut RpodlibChapter {
+    catching(std::ptr::null_mut(), || {
+        Box::into_raw(Box::new(RpodlibChapter(crate::Chapter::default())))
+    })
+}
+
+/// Detach a chapter by index. The caller owns the returned chapter.
+///
+/// # Safety
+/// `cd` must be null or a live, exclusively owned chapter collection.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_chapterdata_unlink_chapter(
+    cd: *mut RpodlibChapterData,
+    idx: u32,
+) -> *mut RpodlibChapter {
+    catching_opt(std::ptr::null_mut(), || {
+        let cd = unsafe { ptr_to_chapterdata_mut(cd) }?;
+        let chapter = cd.unlink_chapter(idx as usize)?;
+        Some(Box::into_raw(Box::new(RpodlibChapter(chapter))))
+    })
+}
+
+/// Duplicate a chapter and its title.
+///
+/// # Safety
+/// `chapter` must be null or a live chapter handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_chapter_duplicate(
+    chapter: *const RpodlibChapter,
+) -> *mut RpodlibChapter {
+    catching_opt(std::ptr::null_mut(), || {
+        let chapter = unsafe { chapter.as_ref() }?;
+        Some(Box::into_raw(Box::new(RpodlibChapter(chapter.0.clone()))))
+    })
+}
+
+/// Return the start time in milliseconds, or zero for null.
+///
+/// # Safety
+/// `chapter` must be null or a live chapter handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_chapter_startpos(chapter: *const RpodlibChapter) -> u32 {
+    catching_opt(0, || Some(unsafe { chapter.as_ref() }?.0.startpos))
+}
+
+/// Copy the title for the caller to free with rpodlib_string_free.
+///
+/// # Safety
+/// `chapter` must be null or a live chapter handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_chapter_title(chapter: *const RpodlibChapter) -> *mut c_char {
+    catching_opt(std::ptr::null_mut(), || {
+        let chapter = unsafe { chapter.as_ref() }?;
+        Some(opt_str_to_ptr(chapter.0.chaptertitle.as_deref()))
+    })
+}
+
+/// Release an owned chapter.
+///
+/// # Safety
+/// `chapter` must be null or a live, exclusively owned handle returned by
+/// chapter_new, chapter_duplicate or chapterdata_unlink_chapter.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_chapter_free(chapter: *mut RpodlibChapter) {
+    catching((), || {
+        if !chapter.is_null() {
+            unsafe { drop(Box::from_raw(chapter)) };
+        }
+    });
+}
+
 /// Remove the chapter at zero-based `idx` from `cd`.
 ///
 /// Mirrors `itdb_chapterdata_remove_chapter()` (by index).  NULL `cd` or
@@ -7627,6 +7703,35 @@ mod tests_chapterdata_ffi {
     }
 
     #[test]
+    fn detached_chapter_and_copy_have_independent_lifetimes() {
+        unsafe {
+            let empty = rpodlib_chapter_new();
+            assert!(!empty.is_null());
+            assert_eq!(rpodlib_chapter_startpos(empty), 0);
+            assert!(rpodlib_chapter_title(empty).is_null());
+            rpodlib_chapter_free(empty);
+
+            let cd = rpodlib_chapterdata_new();
+            rpodlib_chapterdata_add_chapter(cd, 0, c"Résumé".as_ptr());
+            assert!(rpodlib_chapterdata_unlink_chapter(cd, 1).is_null());
+            let chapter = rpodlib_chapterdata_unlink_chapter(cd, 0);
+            assert_eq!(rpodlib_chapterdata_chapter_count(cd), 0);
+            rpodlib_chapterdata_free(cd);
+            let copy = rpodlib_chapter_duplicate(chapter);
+            rpodlib_chapter_free(chapter);
+            assert_eq!(rpodlib_chapter_startpos(copy), 1);
+            let title = rpodlib_chapter_title(copy);
+            rpodlib_chapter_free(copy);
+            assert!(!title.is_null());
+            assert_eq!(CStr::from_ptr(title), c"Résumé");
+            rpodlib_string_free(title);
+            assert!(rpodlib_chapter_duplicate(std::ptr::null()).is_null());
+            assert!(rpodlib_chapterdata_unlink_chapter(std::ptr::null_mut(), 0).is_null());
+            rpodlib_chapter_free(std::ptr::null_mut());
+        }
+    }
+
+    #[test]
     fn add_and_read_chapters() {
         let cd = rpodlib_chapterdata_new();
         let t1 = CString::new("Intro").unwrap();
@@ -9325,6 +9430,145 @@ pub unsafe extern "C" fn rpodlib_thumb_ipod_items_count(thumb: *const RpodlibThu
     })
 }
 
+/// Copy a thumbnail independently of its owning artwork or photo database.
+///
+/// # Safety
+/// `artwork` must be null or a live artwork pointer.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_artwork_duplicate_thumb(
+    artwork: *const RpodlibArtwork,
+) -> *mut RpodlibThumb {
+    catching_opt(std::ptr::null_mut(), || {
+        let artwork = unsafe { ptr_to_artwork(artwork) }?;
+        Some(thumb_into_ptr(artwork.thumbnail.clone()?))
+    })
+}
+
+/// Select a source and calculate the preview size without reading pixels.
+///
+/// # Safety
+/// `thumb` must be null or a live handle. A non-null `out` must point to
+/// writable, aligned storage disjoint from the handle.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_thumb_ipod_size_plan(
+    thumb: *const RpodlibThumb,
+    width: i32,
+    height: i32,
+    out: *mut crate::IpodThumbnailPlan,
+) -> i32 {
+    catching_opt(0, || {
+        let thumb = unsafe { ptr_to_thumb(thumb) }?;
+        let plan = thumb.ipod_size_plan(width, height)?;
+        if out.is_null() {
+            return None;
+        }
+        unsafe { out.write(plan) };
+        Some(1)
+    })
+}
+
+/// Tightly packed RGB bytes and visible dimensions. Release with rpodlib_rgb_free.
+#[repr(C)]
+pub struct RpodlibRgb {
+    pub pixels: *mut u8,
+    pub width: usize,
+    pub height: usize,
+}
+
+fn owned_rgb(rgb: crate::image::OwnedThumbnailPixels) -> RpodlibRgb {
+    assert_eq!(rgb.layout, crate::image::PixelLayout::Rgb);
+    assert_eq!(rgb.pixels.len(), rgb.width * rgb.height * 3);
+    RpodlibRgb {
+        pixels: Box::into_raw(rgb.pixels.into_boxed_slice()).cast(),
+        width: rgb.width,
+        height: rgb.height,
+    }
+}
+
+/// Decode an indexed on-device thumbnail from a complete ithmb buffer.
+///
+/// # Safety
+/// Handles must be null or live. The buffer must be readable for `len` bytes.
+/// A non-null `out` must point to separate writable storage for one result.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_thumb_ipod_decode_ithmb(
+    thumb: *const RpodlibThumb,
+    index: usize,
+    generation: i32,
+    sysinfo: *const RpodlibSysInfo,
+    data: *const u8,
+    len: usize,
+    out: *mut RpodlibRgb,
+) -> i32 {
+    catching_opt(0, || {
+        if out.is_null() || len > isize::MAX as usize {
+            return None;
+        }
+        let item = unsafe { ptr_to_thumb(thumb) }?.ipod_items().get(index)?;
+        let generation = IpodGeneration::from_libgpod_value(generation)?;
+        let caps = match unsafe { ptr_to_sysinfo(sysinfo) } {
+            Some(info) => DeviceCapabilities::with_sysinfo(generation, info),
+            None => DeviceCapabilities::new(generation),
+        };
+        let format = crate::image_format_from_id(&caps, item.format_id)?;
+        let file = unsafe { bytes_from_raw(data, len) }?;
+        let rgb = item.image_item(&format).ok()?.decode_ithmb(file).ok()?;
+        unsafe { out.write(owned_rgb(rgb)) };
+        Some(1)
+    })
+}
+
+/// Read and resize the selected thumbnail from a mounted device.
+///
+/// # Safety
+/// Handles must be null or live, and mountpoint must be null or a valid C
+/// string. A non-null out must point to separate writable result storage.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_thumb_ipod_preview(
+    thumb: *const RpodlibThumb,
+    mountpoint: *const c_char,
+    generation: i32,
+    sysinfo: *const RpodlibSysInfo,
+    width: i32,
+    height: i32,
+    out: *mut RpodlibRgb,
+) -> i32 {
+    catching_opt(0, || {
+        if out.is_null() {
+            return None;
+        }
+        let thumb = unsafe { ptr_to_thumb(thumb) }?;
+        let root = std::path::Path::new(unsafe { cstr_to_str(mountpoint) }?);
+        let generation = IpodGeneration::from_libgpod_value(generation)?;
+        let caps = match unsafe { ptr_to_sysinfo(sysinfo) } {
+            Some(info) => DeviceCapabilities::with_sysinfo(generation, info),
+            None => DeviceCapabilities::new(generation),
+        };
+        let rgb = thumb.ipod_preview(root, &caps, width, height).ok()?;
+        unsafe { out.write(owned_rgb(rgb)) };
+        Some(1)
+    })
+}
+
+/// Release the decoded pixels and clear the result.
+///
+/// # Safety
+/// `rgb` must be null or point to a uniquely owned, unmodified result of
+/// a thumbnail decoder or preview function, or a cleared result.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_rgb_free(rgb: *mut RpodlibRgb) {
+    if let Some(rgb) = unsafe { rgb.as_mut() } {
+        if !rgb.pixels.is_null() {
+            let bytes = std::ptr::slice_from_raw_parts_mut(rgb.pixels, rgb.width * rgb.height * 3);
+            // SAFETY: the decoder boxed exactly three bytes per visible pixel.
+            unsafe { drop(Box::from_raw(bytes)) };
+            rgb.pixels = std::ptr::null_mut();
+            rgb.width = 0;
+            rgb.height = 0;
+        }
+    }
+}
+
 /// Return the `format_id` of the on-iPod item at `index`, or `-1` on invalid
 /// input / out-of-bounds index.
 ///
@@ -9549,6 +9793,142 @@ mod tests_thumb_ffi {
     }
 
     #[test]
+    fn copied_thumb_can_be_planned_after_artwork_is_freed() {
+        let mut artwork = Artwork::new();
+        let mut thumb = Thumb::ipod_new();
+        thumb.ipod_add_item(IpodThumbItem {
+            width: 120,
+            height: 60,
+            ..Default::default()
+        });
+        artwork.thumbnail = Some(thumb);
+        let source = artwork_into_ptr(artwork);
+        unsafe {
+            let copy = rpodlib_artwork_duplicate_thumb(source);
+            rpodlib_artwork_free(source);
+            let mut out = std::mem::MaybeUninit::uninit();
+            assert_eq!(
+                rpodlib_thumb_ipod_size_plan(copy, 60, 60, out.as_mut_ptr()),
+                1
+            );
+            let mut plan = out.assume_init();
+            assert_eq!((plan.index, plan.width, plan.height), (0, 60, 30));
+            assert_eq!(rpodlib_thumb_ipod_size_plan(copy, -2, 0, &mut plan), 0);
+            assert_eq!(plan.width, 60);
+            assert_eq!(
+                rpodlib_thumb_ipod_size_plan(copy, 0, 0, std::ptr::null_mut()),
+                0
+            );
+            rpodlib_thumb_free(copy);
+            assert!(rpodlib_artwork_duplicate_thumb(std::ptr::null()).is_null());
+        }
+    }
+
+    #[test]
+    fn preview_ffi_loads_selected_file_and_preserves_output_on_failure() {
+        let root = std::env::temp_dir().join(format!("rpod-preview-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let photos = root.join("Photos/Thumbs");
+        let artwork = root.join("iPod_Control/Artwork");
+        std::fs::create_dir_all(&photos).unwrap();
+        std::fs::create_dir_all(&artwork).unwrap();
+        let mut bytes = vec![0; 8192 + 6160];
+        bytes[8192..8194].copy_from_slice(&0xfc00u16.to_le_bytes());
+        std::fs::write(photos.join("f3004_1.ithmb"), bytes).unwrap();
+        let mut cover = vec![0u8; 56 * 56 * 2];
+        cover[..2].copy_from_slice(&0x801fu16.to_le_bytes());
+        std::fs::write(artwork.join("F3006_1.ithmb"), cover).unwrap();
+        let mut thumb = Thumb::ipod_new();
+        thumb.ipod_add_item(IpodThumbItem {
+            format_id: 3004,
+            filename: ":Thumbs:F3004_1.ithmb".into(),
+            offset: 8192,
+            size: 6160,
+            width: 1,
+            height: 1,
+            ..Default::default()
+        });
+        thumb.ipod_add_item(IpodThumbItem {
+            format_id: 3006,
+            filename: ":F3006_1.ithmb".into(),
+            size: 56 * 56 * 2,
+            width: 2,
+            height: 2,
+            ..Default::default()
+        });
+        let handle = thumb_into_ptr(thumb);
+        let path = CString::new(root.to_str().unwrap()).unwrap();
+        let preview = |w, h, out| unsafe {
+            rpodlib_thumb_ipod_preview(
+                handle,
+                path.as_ptr(),
+                IpodGeneration::Touch1.as_libgpod_value(),
+                std::ptr::null(),
+                w,
+                h,
+                out,
+            )
+        };
+        let mut out = std::mem::MaybeUninit::uninit();
+        assert_eq!(preview(0, 0, out.as_mut_ptr()), 1);
+        let mut rgb = unsafe { out.assume_init() };
+        assert_eq!((rgb.width, rgb.height), (1, 1));
+        assert_eq!(unsafe { *rgb.pixels }, 248);
+        unsafe { rpodlib_rgb_free(&mut rgb) };
+        assert_eq!(preview(4, 5, &mut rgb), 1);
+        assert_eq!((rgb.width, rgb.height), (4, 4));
+        assert_eq!(unsafe { *rgb.pixels.add(2) }, 248);
+        let original = rgb.pixels;
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(preview(-1, -1, &mut rgb), 0);
+        assert_eq!(rgb.pixels, original);
+        unsafe {
+            rpodlib_rgb_free(&mut rgb);
+            rpodlib_thumb_free(handle);
+        }
+    }
+
+    #[test]
+    fn ithmb_ffi_decodes_touch_photo_and_owns_rgb() {
+        let mut thumb = Thumb::ipod_new();
+        thumb.ipod_add_item(IpodThumbItem {
+            format_id: 3004,
+            offset: 8192,
+            size: 6160,
+            width: 1,
+            height: 1,
+            ..Default::default()
+        });
+        let handle = thumb_into_ptr(thumb);
+        let mut bytes = vec![0u8; 16384];
+        bytes[8192..8194].copy_from_slice(&0xfc00u16.to_le_bytes());
+        let mut out = std::mem::MaybeUninit::uninit();
+        unsafe {
+            let mut decode = |len| {
+                rpodlib_thumb_ipod_decode_ithmb(
+                    handle,
+                    0,
+                    IpodGeneration::Touch1.as_libgpod_value(),
+                    std::ptr::null(),
+                    bytes.as_ptr(),
+                    len,
+                    out.as_mut_ptr(),
+                )
+            };
+            assert_eq!(decode(8192), 0);
+            assert_eq!(decode(bytes.len()), 1);
+            let mut rgb = out.assume_init();
+            rpodlib_thumb_free(handle);
+            drop(bytes);
+            assert_eq!((rgb.width, rgb.height), (1, 1));
+            assert_eq!(std::slice::from_raw_parts(rgb.pixels, 3), [248, 0, 0]);
+            rpodlib_rgb_free(&mut rgb);
+            assert!(rgb.pixels.is_null());
+            rpodlib_rgb_free(&mut rgb);
+        }
+    }
+
+    #[test]
     fn thumb_ipod_new_and_free() {
         let t = rpodlib_thumb_ipod_new();
         assert!(!t.is_null());
@@ -9683,6 +10063,293 @@ pub unsafe extern "C" fn rpodlib_track_has_thumbnails(
     })
 }
 
+/// Snapshot of the database-wide thumbnail accounting. Zero limit means
+/// disabled; cached bytes still report the bounded LRU's retained cost.
+#[repr(C)]
+pub struct RpodlibThumbnailMemoryUsage {
+    pub limit_bytes: usize,
+    // Legacy ABI field: includes native working bytes during retrieval.
+    pub active_rgb_bytes: usize,
+    pub cached_bytes: usize,
+}
+
+/// Configure the database-wide RGB output, native working and retained LRU byte budget.
+/// Zero disables the additional budget. Returns 1 on success, 0 on NULL.
+///
+/// # Safety
+/// `db` must be null or a live database with exclusive access. No retrieval,
+/// visitor or other access to the database may be active during this call.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_itunesdb_set_thumbnail_memory_budget(
+    db: *mut RpodlibItunesDb,
+    limit_bytes: usize,
+) -> i32 {
+    catching_opt(0, || {
+        // SAFETY: caller provides a live exclusively accessible database.
+        let db = unsafe { ptr_to_itunesdb_mut(db) }?;
+        db.set_thumbnail_memory_budget(std::num::NonZeroUsize::new(limit_bytes));
+        Some(1)
+    })
+}
+
+/// Sample database-wide thumbnail memory usage. Returns 1 on success, 0
+/// on invalid arguments without writing out.
+///
+/// # Safety
+/// `db` must be null or a live database with shared access. A non-null
+/// `out` must point to separate writable storage for one result.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_itunesdb_get_thumbnail_memory_usage(
+    db: *const RpodlibItunesDb,
+    out: *mut RpodlibThumbnailMemoryUsage,
+) -> i32 {
+    catching_opt(0, || {
+        if out.is_null() || !out.is_aligned() {
+            return None;
+        }
+        // SAFETY: caller provides a live shared database handle.
+        let usage = unsafe { ptr_to_itunesdb(db) }?.thumbnail_memory_usage();
+        // SAFETY: caller provides a separate writable result slot.
+        unsafe {
+            out.write(RpodlibThumbnailMemoryUsage {
+                limit_bytes: usage.limit_bytes.map_or(0, std::num::NonZeroUsize::get),
+                active_rgb_bytes: usage.active_rgb_bytes,
+                cached_bytes: usage.cached_bytes,
+            })
+        };
+        Some(1)
+    })
+}
+
+/// Discard the cached ArtworkDB index. Null is a no-op.
+///
+/// # Safety
+/// `db` must be null or a live database with shared access.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_itunesdb_clear_artwork_cache(db: *const RpodlibItunesDb) {
+    catching((), || {
+        if let Some(db) = unsafe { ptr_to_itunesdb(db) } {
+            db.clear_artwork_cache();
+        }
+    });
+}
+
+/// Return an owned copy of the active thumbnail source, or null if unavailable.
+///
+/// # Safety
+/// `db` must be null or a live database with shared access.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_itunesdb_track_duplicate_thumb(
+    db: *const RpodlibItunesDb,
+    track_id: u32,
+) -> *mut RpodlibThumb {
+    catching_opt(std::ptr::null_mut(), || {
+        let db = unsafe { ptr_to_itunesdb(db) }?;
+        let source = db.track_thumbnail_source(track_id).ok()??;
+        Some(thumb_into_ptr(source.into_owned()))
+    })
+}
+
+/// Return 1 with an owned RGB preview, 0 for absent artwork or track, or
+/// -1 for invalid arguments or errors. Only success writes to `out`.
+///
+/// # Safety
+/// `db` must be null or a live database with shared access. A non-null
+/// `out` must point to separate writable storage for one result.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_itunesdb_track_get_thumbnail(
+    db: *const RpodlibItunesDb,
+    track_id: u32,
+    width: i32,
+    height: i32,
+    out: *mut RpodlibRgb,
+) -> i32 {
+    catching_opt(-1, || {
+        if out.is_null() || width < -1 || height < -1 {
+            return None;
+        }
+        let db = unsafe { ptr_to_itunesdb(db) }?;
+        let Some(rgb) = db.track_thumbnail(track_id, width, height).ok()? else {
+            return Some(0);
+        };
+        unsafe { out.write(owned_rgb(rgb)) };
+        Some(1)
+    })
+}
+
+/// One batch result. Status is 1 for an owned RGB buffer, 0 for absent
+/// artwork or track, and -1 for an invalid request or retrieval error.
+#[repr(C)]
+pub struct RpodlibThumbnailResult {
+    pub status: i32,
+    pub rgb: RpodlibRgb,
+}
+
+/// Retrieve an ordered batch of previews with bounded parallelism.
+/// Returns 1 after filling all slots, even if individual requests fail,
+/// or -1 on invalid batch arguments or unwind, leaving output untouched.
+///
+/// # Safety
+/// `db` must be null or a live database with shared access for the call.
+/// For nonzero count, `requests` must be readable for count initialized
+/// requests and `out` must point to count writable result slots. The arrays
+/// must be disjoint and must not alias the database. Previously owned RGB
+/// buffers in output slots must be freed before reuse.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_itunesdb_track_get_thumbnails(
+    db: *const RpodlibItunesDb,
+    requests: *const TrackThumbnailRequest,
+    count: usize,
+    max_workers: usize,
+    out: *mut RpodlibThumbnailResult,
+) -> i32 {
+    catching_opt(-1, || {
+        let max_workers = std::num::NonZeroUsize::new(max_workers)?;
+        // SAFETY: the caller guarantees a live shared database handle.
+        let db = unsafe { ptr_to_itunesdb(db) }?;
+        if count == 0 {
+            return Some(1);
+        }
+        if requests.is_null()
+            || out.is_null()
+            || !requests.is_aligned()
+            || !out.is_aligned()
+            || count > isize::MAX as usize / std::mem::size_of::<TrackThumbnailRequest>()
+            || count > isize::MAX as usize / std::mem::size_of::<RpodlibThumbnailResult>()
+        {
+            return None;
+        }
+        // SAFETY: checked null, alignment and byte extent; the caller
+        // supplies initialized, readable, nonoverlapping request storage.
+        let requests = unsafe { std::slice::from_raw_parts(requests, count) };
+        let results = db.track_thumbnails_shared(requests, max_workers);
+
+        // Prepare every owned buffer before transferring any raw pointer.
+        // If preparation unwinds, Rust drops all prepared buffers and the
+        // caller's result array remains untouched.
+        let prepared: Vec<_> = requests
+            .iter()
+            .zip(results)
+            .map(|(request, result)| {
+                if request.width < -1 || request.height < -1 {
+                    // Preserve the scalar C getter's validation precedence.
+                    return (-1, None);
+                }
+                match result {
+                    Ok(Some(pixels)) => {
+                        let rgb = Arc::unwrap_or_clone(pixels);
+                        assert_eq!(rgb.layout, crate::image::PixelLayout::Rgb);
+                        assert_eq!(rgb.pixels.len(), rgb.width * rgb.height * 3);
+                        (
+                            1,
+                            Some((rgb.pixels.into_boxed_slice(), rgb.width, rgb.height)),
+                        )
+                    }
+                    Ok(None) => (0, None),
+                    Err(_) => (-1, None),
+                }
+            })
+            .collect();
+
+        for (i, (status, rgb)) in prepared.into_iter().enumerate() {
+            let rgb = match rgb {
+                Some((pixels, width, height)) => RpodlibRgb {
+                    pixels: Box::into_raw(pixels).cast(),
+                    width,
+                    height,
+                },
+                None => RpodlibRgb {
+                    pixels: std::ptr::null_mut(),
+                    width: 0,
+                    height: 0,
+                },
+            };
+            // SAFETY: the caller provides count nonoverlapping writable
+            // slots, and i is within count. The raw RGB allocation is
+            // transferred to this slot for rpodlib_rgb_free.
+            unsafe { out.add(i).write(RpodlibThumbnailResult { status, rgb }) };
+        }
+        Some(1)
+    })
+}
+
+/// Visitor for one result. RGB bytes are borrowed for this call only.
+/// Return zero to stop delivery, nonzero to continue.
+pub type RpodlibThumbnailVisitor = unsafe extern "C" fn(
+    context: *mut std::ffi::c_void,
+    index: usize,
+    status: i32,
+    pixels: *const u8,
+    width: usize,
+    height: usize,
+) -> i32;
+
+/// Stream results in completion order under a per-call logical RGB budget.
+/// Returns 1 if all results were delivered, 0 if stopped early, or -1 on
+/// invalid arguments or unwind. Already delivered results cannot be undone.
+///
+/// # Safety
+/// `db` must be null or a live database with shared access for the call.
+/// For nonzero count, `requests` must be readable for count initialized
+/// requests and remain unchanged. The visitor and context must be valid
+/// for the call. The visitor runs on the calling thread, must not unwind,
+/// and must not mutate or destroy the database or retain/free borrowed RGB.
+/// With a configured database budget it must not synchronously re-enter
+/// thumbnail retrieval on the same database.
+#[no_mangle]
+pub unsafe extern "C" fn rpodlib_itunesdb_stream_track_thumbnails(
+    db: *const RpodlibItunesDb,
+    requests: *const TrackThumbnailRequest,
+    count: usize,
+    max_workers: usize,
+    max_rgb_bytes: usize,
+    visitor: Option<RpodlibThumbnailVisitor>,
+    context: *mut std::ffi::c_void,
+) -> i32 {
+    catching_opt(-1, || {
+        let max_workers = std::num::NonZeroUsize::new(max_workers)?;
+        let max_rgb_bytes = std::num::NonZeroUsize::new(max_rgb_bytes)?;
+        let visitor = visitor?;
+        // SAFETY: caller provides a live shared database handle.
+        let db = unsafe { ptr_to_itunesdb(db) }?;
+        if count == 0 {
+            return Some(1);
+        }
+        if requests.is_null()
+            || !requests.is_aligned()
+            || count > isize::MAX as usize / std::mem::size_of::<TrackThumbnailRequest>()
+        {
+            return None;
+        }
+        // SAFETY: caller provides count initialized, immutable requests; null,
+        // alignment and the maximum byte extent have been checked.
+        let requests = unsafe { std::slice::from_raw_parts(requests, count) };
+        let delivered =
+            db.stream_track_thumbnails(requests, max_workers, max_rgb_bytes, |index, result| {
+                let request = &requests[index];
+                let (status, pixels, width, height) = if request.width < -1 || request.height < -1 {
+                    (-1, std::ptr::null(), 0, 0)
+                } else {
+                    match result {
+                        Ok(Some(rgb)) => (1, rgb.pixels.as_ptr(), rgb.width, rgb.height),
+                        Ok(None) => (0, std::ptr::null(), 0, 0),
+                        Err(_) => (-1, std::ptr::null(), 0, 0),
+                    }
+                };
+                // SAFETY: callback/context are supplied by the caller and invoked
+                // synchronously on its thread; the result and budget reservation
+                // remain alive for the entire call.
+                let keep_going = unsafe { visitor(context, index, status, pixels, width, height) };
+                if keep_going == 0 {
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                }
+            });
+        Some(i32::from(delivered == count))
+    })
+}
+
 /// Clear artwork thumbnail metadata on the track identified by `track_id`.
 ///
 /// Zeros `artwork_size`, `artwork_count`, `mhii_link`, and sets `has_artwork = 0x02`
@@ -9713,7 +10380,7 @@ pub unsafe extern "C" fn rpodlib_itunesdb_track_remove_thumbnails(
 /// missing file.
 ///
 /// Mirrors the track-metadata side of `itdb_track_set_thumbnails()` from
-/// `itdb_track.c`.  Pixel decoding and ArtworkDB write are out of scope.
+/// `itdb_track.c`.  The source remains available for previews and writes.
 ///
 /// # Safety
 /// `db` must be null or a live pointer from `rpodlib_itunesdb_parse` /
@@ -9746,7 +10413,7 @@ pub unsafe extern "C" fn rpodlib_itunesdb_track_set_thumbnails_from_file(
 /// 0x01`.  Returns 1 on success, 0 on NULL db, unknown track, or NULL data.
 ///
 /// Mirrors the track-metadata side of `itdb_track_set_thumbnails_from_data()`
-/// from `itdb_track.c`.  Pixel decoding and ArtworkDB write are out of scope.
+/// from `itdb_track.c`.  The source remains available for previews and writes.
 ///
 /// # Safety
 /// `db` must be null or a live pointer from `rpodlib_itunesdb_parse` /
@@ -9814,6 +10481,264 @@ mod tests_track_thumbnail {
         assert_eq!(unsafe { rpodlib_track_size(borrowed) }, 0);
 
         unsafe { drop(Box::from_raw(db.cast::<ItunesDb>())) };
+    }
+
+    #[test]
+    fn track_thumbnail_source_outlives_db_and_failure_preserves_output() {
+        let mut database = ItunesDb::new();
+        let mut track = Track::new();
+        track.id = 42;
+        track.set_thumbnails_from_data(b"pending");
+        database.tracks.push(track);
+        let db = itunesdb_into_ptr(database);
+        let mut out = RpodlibRgb {
+            pixels: std::ptr::null_mut(),
+            width: 7,
+            height: 8,
+        };
+        unsafe {
+            let copy = rpodlib_itunesdb_track_duplicate_thumb(db, 42);
+            assert!(!copy.is_null());
+            assert!(rpodlib_itunesdb_track_duplicate_thumb(db, 43).is_null());
+            assert_eq!(
+                rpodlib_itunesdb_track_get_thumbnail(db, 42, -2, 1, &mut out),
+                -1
+            );
+            assert_eq!(
+                rpodlib_itunesdb_track_get_thumbnail(db, 43, 1, 1, &mut out),
+                0
+            );
+            assert_eq!(rpodlib_itunesdb_track_remove_thumbnails(db, 42), 1);
+            assert_eq!(
+                rpodlib_itunesdb_track_get_thumbnail(db, 42, 1, 1, &mut out),
+                0
+            );
+            assert_eq!((out.width, out.height), (7, 8));
+            rpodlib_itunesdb_free(db);
+            assert_eq!(
+                ptr_to_thumb(copy),
+                Some(&Thumb::new_from_data(b"pending".to_vec()))
+            );
+            rpodlib_thumb_free(copy);
+        }
+    }
+
+    #[test]
+    fn track_thumbnail_batch_and_thumbnail_stream_ffi_database_thumbnail_budget() {
+        let root = std::env::temp_dir().join(format!(
+            "rpodlib-ffi-thumbnail-batch-{}",
+            std::process::id()
+        ));
+        let dir = root.join("iPod_Control/Artwork");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(root.join("iPod_Control/Device")).unwrap();
+        std::fs::write(
+            root.join("iPod_Control/Device/SysInfo"),
+            b"ModelNumStr: MA623\n",
+        )
+        .unwrap();
+        let mut bytes = vec![0; 56 * 56 * 2];
+        bytes[..2].copy_from_slice(&0xfc00u16.to_le_bytes());
+        std::fs::write(dir.join("F3006_1.ithmb"), bytes).unwrap();
+        let mut source = Thumb::ipod_new();
+        source.ipod_add_item(crate::IpodThumbItem {
+            format_id: 3006,
+            size: 56 * 56 * 2,
+            filename: ":F3006_1.ithmb".into(),
+            width: 1,
+            height: 1,
+            ..Default::default()
+        });
+        let mut database = ItunesDb::new();
+        database.set_mountpoint(Some(root.clone()));
+        database.tracks.push(Track {
+            id: 1,
+            pending_artwork: Some(source),
+            ..Default::default()
+        });
+        let db = itunesdb_into_ptr(database);
+        let request = |track_id, width, height| TrackThumbnailRequest {
+            track_id,
+            width,
+            height,
+        };
+        let requests = [
+            request(1, 2, 2),
+            request(99, 1, 1),
+            request(1, -2, 1),
+            request(1, 2, 2),
+            request(99, -2, 1),
+            request(1, 0, 0),
+        ];
+        let mut out: [_; 6] = std::array::from_fn(|_| RpodlibThumbnailResult {
+            status: 99,
+            rgb: RpodlibRgb {
+                pixels: std::ptr::null_mut(),
+                width: 7,
+                height: 8,
+            },
+        });
+        // SAFETY: db is owned and live, the request and result arrays are
+        // valid and disjoint, and the output buffers have not been allocated.
+        unsafe {
+            let batch = |count, workers, requests, out| {
+                rpodlib_itunesdb_track_get_thumbnails(db, requests, count, workers, out)
+            };
+            assert_eq!(batch(6, 0, requests.as_ptr(), out.as_mut_ptr()), -1);
+            assert_eq!(batch(6, 2, std::ptr::null(), out.as_mut_ptr()), -1);
+            assert_eq!(batch(6, 2, requests.as_ptr(), std::ptr::null_mut()), -1);
+            assert_eq!(
+                batch(usize::MAX, 2, requests.as_ptr(), out.as_mut_ptr()),
+                -1
+            );
+            assert_eq!(batch(0, 2, std::ptr::null(), std::ptr::null_mut()), 1);
+            assert!(out.iter().all(|r| r.status == 99 && r.rgb.width == 7));
+            assert_eq!(batch(6, 3, requests.as_ptr(), out.as_mut_ptr()), 1);
+            assert_eq!(out.each_ref().map(|r| r.status), [1, 0, -1, 1, -1, 1]);
+            assert_ne!(out[0].rgb.pixels, out[3].rgb.pixels);
+            for i in [1, 2, 4] {
+                assert!(out[i].rgb.pixels.is_null());
+                assert_eq!((out[i].rgb.width, out[i].rgb.height), (0, 0));
+            }
+            struct Visit {
+                seen: Vec<(usize, i32, usize, usize, u8, std::thread::ThreadId)>,
+                stop: bool,
+            }
+            unsafe extern "C" fn receive(
+                context: *mut std::ffi::c_void,
+                index: usize,
+                status: i32,
+                pixels: *const u8,
+                width: usize,
+                height: usize,
+            ) -> i32 {
+                // SAFETY: the test passes a live unique Visit and the callback
+                // borrows the first byte only for a successful non-null RGB.
+                let visit = unsafe { &mut *context.cast::<Visit>() };
+                let first = if pixels.is_null() {
+                    0
+                } else {
+                    unsafe { *pixels }
+                };
+                visit.seen.push((
+                    index,
+                    status,
+                    width,
+                    height,
+                    first,
+                    std::thread::current().id(),
+                ));
+                i32::from(!visit.stop)
+            }
+            let mut visit = Visit {
+                seen: Vec::new(),
+                stop: false,
+            };
+            let context = (&mut visit as *mut Visit).cast();
+            let stream = |count, workers, budget, input, callback| {
+                rpodlib_itunesdb_stream_track_thumbnails(
+                    db, input, count, workers, budget, callback, context,
+                )
+            };
+            assert_eq!(stream(6, 3, 0, requests.as_ptr(), Some(receive)), -1);
+            assert_eq!(stream(6, 0, 12, requests.as_ptr(), Some(receive)), -1);
+            assert_eq!(stream(6, 3, 12, requests.as_ptr(), None), -1);
+            assert_eq!(stream(6, 3, 12, std::ptr::null(), Some(receive)), -1);
+            assert_eq!(stream(0, 3, 12, std::ptr::null(), Some(receive)), 1);
+            assert!(visit.seen.is_empty());
+            // The warm cache has 12-byte previews; a 3-byte budget must
+            // reject those while still delivering the native 3-byte result.
+            assert_eq!(stream(6, 3, 3, requests.as_ptr(), Some(receive)), 1);
+            visit.seen.sort_unstable_by_key(|r| r.0);
+            let caller = std::thread::current().id();
+            assert!(visit.seen.iter().all(|r| r.5 == caller));
+            assert_eq!(
+                visit.seen.iter().map(|r| r.1).collect::<Vec<_>>(),
+                [-1, 0, -1, -1, -1, 1]
+            );
+            assert_eq!(
+                (visit.seen[5].2, visit.seen[5].3, visit.seen[5].4),
+                (1, 1, 248)
+            );
+            assert!(visit.seen[..5].iter().all(|r| (r.2, r.3, r.4) == (0, 0, 0)));
+            visit.seen.clear();
+            visit.stop = true;
+            assert_eq!(stream(6, 3, 12, requests.as_ptr(), Some(receive)), 0);
+            assert_eq!(visit.seen.len(), 1);
+            let mut usage = RpodlibThumbnailMemoryUsage {
+                limit_bytes: 99,
+                active_rgb_bytes: 99,
+                cached_bytes: 99,
+            };
+            assert_eq!(
+                rpodlib_itunesdb_get_thumbnail_memory_usage(std::ptr::null(), &mut usage),
+                0
+            );
+            assert_eq!(usage.limit_bytes, 99);
+            assert_eq!(
+                rpodlib_itunesdb_set_thumbnail_memory_budget(std::ptr::null_mut(), 3),
+                0
+            );
+            let peak = 56 * 56 * 2 + 3;
+            rpodlib_itunesdb_clear_artwork_cache(db);
+            assert_eq!(rpodlib_itunesdb_set_thumbnail_memory_budget(db, peak - 1), 1);
+            visit.seen.clear();
+            visit.stop = false;
+            assert_eq!(stream(6, 3, 24, requests.as_ptr(), Some(receive)), 1);
+            visit.seen.sort_unstable_by_key(|r| r.0);
+            assert_eq!(visit.seen.iter().map(|r| r.1).collect::<Vec<_>>(),
+                [-1, 0, -1, -1, -1, -1]);
+            assert_eq!(rpodlib_itunesdb_set_thumbnail_memory_budget(db, peak), 1);
+            assert_eq!(
+                rpodlib_itunesdb_get_thumbnail_memory_usage(db, &mut usage),
+                1
+            );
+            assert_eq!(usage.limit_bytes, peak);
+            assert_eq!(usage.active_rgb_bytes, 0);
+            assert!(usage.cached_bytes <= peak);
+            visit.seen.clear();
+            visit.stop = false;
+            assert_eq!(stream(6, 3, 3, requests.as_ptr(), Some(receive)), 1);
+            visit.seen.sort_unstable_by_key(|r| r.0);
+            assert_eq!(
+                visit.seen.iter().map(|r| r.1).collect::<Vec<_>>(),
+                [-1, 0, -1, -1, -1, 1]
+            );
+            assert_eq!(rpodlib_itunesdb_set_thumbnail_memory_budget(db, 512), 1);
+            visit.seen.clear();
+            assert_eq!(stream(6, 3, 3, requests.as_ptr(), Some(receive)), 1);
+            visit.seen.sort_unstable_by_key(|r| r.0);
+            assert_eq!(
+                visit.seen.iter().map(|r| r.1).collect::<Vec<_>>(),
+                [-1, 0, -1, -1, -1, 1]
+            );
+            assert_eq!(rpodlib_itunesdb_set_thumbnail_memory_budget(db, 0), 1);
+            assert_eq!(
+                rpodlib_itunesdb_get_thumbnail_memory_usage(db, &mut usage),
+                1
+            );
+            assert_eq!(usage.limit_bytes, 0);
+            rpodlib_itunesdb_free(db);
+            // The buffers are independent of each other and of the database.
+            for i in [0, 3] {
+                assert_eq!((out[i].rgb.width, out[i].rgb.height), (2, 2));
+                assert_eq!(
+                    std::slice::from_raw_parts(out[i].rgb.pixels, 12),
+                    [248, 0, 0].repeat(4)
+                );
+            }
+            *out[0].rgb.pixels = 0;
+            assert_eq!(*out[3].rgb.pixels, 248);
+            assert_eq!(
+                std::slice::from_raw_parts(out[5].rgb.pixels, 3),
+                [248, 0, 0]
+            );
+            for result in &mut out {
+                rpodlib_rgb_free(&mut result.rgb);
+                assert!(result.rgb.pixels.is_null());
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

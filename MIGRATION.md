@@ -11,7 +11,8 @@ migration scope now includes:
 - SQLite and podcast capability checks
 - cover art, photo, and chapter image format discovery
 - thumbnail image record interpretation (`mhni`) and thumbnail byte-order helpers
-- artwork metadata lifecycle (`Artwork`, `Thumb`, `IpodThumbItem`) without pixel decode
+- artwork metadata lifecycle (`Artwork`, `Thumb`, `IpodThumbItem`)
+- thumbnail pixel packing and native .ithmb decoding to tightly packed RGB
 - PhotoDB/ArtworkDB binary parse + serialize (`parse_photo_db`, `serialize_photo_db`)
 - iTunesDB checksum primitives, starting with hash58 write support
 - fallback artwork/photo/chapter-image tables when `SysInfoExtended` is absent
@@ -26,7 +27,7 @@ migration scope now includes:
 
 Remaining out of scope:
 
-- thumbnail pixel packing/decoding (`db-artwork-*.c` ithmb writer path)
+- experimental thumbnail formats
 - SQLite database generation
 - complete libgpod C ABI parity beyond the explicitly migrated wrappers
 
@@ -48,7 +49,7 @@ Remaining out of scope:
 | `gtkpod-libgpod/src/itdb_itunesdb.c` read path (`mhbd`→`mhit`/`mhyp`) | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb.h` `Itdb_Track`, `Itdb_Playlist`, `Itdb_iTunesDB` | `src/itunesdb.rs` |
 | `gtkpod-libgpod/src/itdb_chapterdata.c` chapter data model | `src/chapterdata.rs` |
-| `gtkpod-libgpod/src/itdb_chapterdata.c` C ABI (`itdb_chapterdata_new/free/duplicate/add_chapter/remove_chapter/remove_chapters`) | `src/ffi.rs` |
+| `gtkpod-libgpod/src/itdb_chapterdata.c` C ABI (`itdb_chapterdata_new/free/duplicate/add_chapter/unlink_chapter/remove_chapter/remove_chapters`, `itdb_chapter_new/duplicate/free`) | `src/ffi.rs` |
 | `gtkpod-libgpod/src/itdb.h` `Itdb_Chapter`, `Itdb_Chapterdata` | `src/chapterdata.rs` |
 | `gtkpod-libgpod/src/itdb_tzinfo.c` Preferences file reader | `src/tzinfo.rs` |
 | `gtkpod-libgpod/src/itdb_tzinfo_data.h` city-index table | `src/tzinfo.rs` |
@@ -407,6 +408,10 @@ metadata on write.
   field of `Itdb_Chapterdata`.
 - A zero `startpos` is coerced to `1` on insertion, mirroring the
   `itdb_chapterdata_add_chapter` special-case.
+- A standalone `Chapter::default()` starts at zero with no title, matching
+  `itdb_chapter_new`. `ChapterData::unlink_chapter` moves the selected chapter
+  out by index. The C wrapper returns an owned handle that survives collection
+  destruction. Free each detached or duplicated handle with `rpodlib_chapter_free`.
 - Chapter data MHOD (type 17) is parsed from the iTunesDB binary and wired
   into `Track::chapterdata`.  The QuickTime atom hierarchy (`sean` → `chap` →
   `name`) is walked; chapter title strings are decoded as big-endian UTF-16,
@@ -1244,6 +1249,400 @@ chapter data duplication.
       cover: zero-init, remove_thumbnails, noop remove, deep-copy for all
       three thumb variants, FFI lifecycle/null-guards, field getters,
       remove_thumbnails via FFI, and duplicate isolation.
+
+## Native ithmb decoding
+
+`src/image/ithmb.rs` ports the RGB unpackers and visible crop from
+`itdb_artwork.c`. Pass a matching `ArtworkFormat` to `IpodThumbItem::image_item`
+or use the resolved `IpodImageItem` from an MHNI record directly. Call
+`decode_ithmb` on complete file bytes or `read_ithmb` on a seekable file.
+Both apply the record offset and size, skip slot padding and return owned RGB
+pixels. Positive padding moves the crop origin. Negative padding reduces
+the visible extent. Both axes are clipped to the format canvas.
+
+The decoder handles RGB565, RGB555, recursive RGB555, 32-bit RGB888, UYVY
+and I420. As in libgpod, 90-degree variants return stored orientation and
+UYVY uses the first luma in each pair for both red channels. RGB888 reads
+the stored channels as-is, including any loss from the legacy writer.
+The decoder rejects size mismatches, non-power-of-two recursive canvases,
+invalid crops and out-of-bounds chroma instead of guessing missing bytes.
+
+C callers pass the selected index, device generation, optional SysInfo and
+whole file bytes to `rpodlib_thumb_ipod_decode_ithmb`. Release each successful
+result with `rpodlib_rgb_free`. Raw decoding preserves native dimensions.
+
+## Track thumbnail retrieval
+
+`ItunesDb::track_thumbnail(track_id, width, height)` mirrors
+`itdb_track_get_thumbnail` and returns owned RGB pixels. Missing tracks or
+artwork yield `Ok(None)`. Invalid bounds, ambiguous matches and unreadable
+records produce errors. `track_thumbnail_source` borrows pending artwork or
+returns an independent copy of the matched ArtworkDB thumbnail.
+
+Mountpoint parsing seeds a per-database index by artwork ID and persistent
+track ID. Other databases populate it on first use. Concurrent readers
+share the parsed records. Clones initially share an immutable snapshot
+and invalidate independently. Each clone starts with an empty pixel cache.
+
+Track previews share a per-database least-recently-used cache of up to
+128 entries and 32 MiB of pixel buffers and retained source keys. Oversized
+results bypass storage. Rust callers can use `track_thumbnail_shared` to
+retain an immutable RGB snapshot via `Arc` without copying. Existing Rust
+and C getters return independent owned buffers. Caller-held snapshots can
+outlive eviction and do not count toward the cache budget after eviction.
+
+Stored previews reuse decoded pixels by ithmb file identity, record offset,
+size, format and crop. Resized results also use the planned output dimensions.
+Different tracks referencing the same item can share both. Pending images
+use file metadata or the exact encoded bytes and requested bounds so the
+GdkPixbuf loader retains its source-specific scaling behavior. Read-only
+thumbnail requests on one database can decode distinct sources and resize
+distinct targets concurrently. Per-source/native and per-target flights
+share successful overlapping work (even when the result bypasses the LRU);
+failed or unwound decodes can be retried. Different stored preview sizes
+share native decoding before scaling independently. The LRU mutex protects
+bookkeeping, not file I/O or pixel transformations. Standalone `Thumb`
+operations remain uncached. The budget limits retained entries, not active
+work or caller-held results; callers choose their own concurrency level.
+Concurrency tests hold independent decoders and scalers open to prove
+overlap without relying on wall-clock speed. Identical requests share an
+Arc, and clearing the cache during work does not block or retain its result
+in the new generation. A local release smoke benchmark of eight distinct
+320x320 records scaled to 768x768 (same cold database, three batches per
+mode) measured median 61 ms serial and 11 ms with eight scoped threads.
+This is a synthetic workload, not a general throughput guarantee.
+
+Lookups check the resolved path, file size and modification time, plus
+device, inode and change time on Unix or creation time where available
+elsewhere. A missing file, failed reload or remount discards the old index.
+Both artwork installation paths invalidate it, and a successful post-write
+refresh adopts the freshly parsed index. An external same-size edit can
+escape detection on filesystems with coarse timestamps. Call
+`ItunesDb::clear_artwork_cache` or `rpodlib_itunesdb_clear_artwork_cache`
+after such edits to ArtworkDB, ithmb or pending image files. This clears
+the index and detaches the pixel-cache generation. In-flight pixel work
+can finish against its old generation without repopulating the new cache.
+Existing owned and shared results remain valid. Database mutation or handle
+destruction must never race with reads; this is a Rust read-only concurrency
+guarantee, not a new C ownership or synchronization API.
+
+The Rust `ItunesDb` struct has a new runtime-only `artwork_cache` field.
+Exhaustive struct literals must initialize it with `Default::default()`.
+The C database handle remains opaque.
+
+Pending sources take precedence. For mounted tracks, a sparse `mhii_link`
+wins over `artwork_id`, then an owner lookup by persistent track ID applies
+when neither link is set and the track advertises artwork. Broken explicit
+links and removed artwork never fall back to the owner.
+
+Stored artwork uses the native preview path below. Pending sources use the
+trusted GdkPixbuf/GObject pair configured via `RPODLIB_GDK_PIXBUF_PATH` and
+`RPODLIB_GOBJECT_PATH`. Files fit within positive bounds. The memory loader
+requests both dimensions directly. Either 0 or -1 disables resizing.
+Positive pending requests are limited to 16,777,216 pixels. The RGB output
+omits alpha and does not apply write-time rotation.
+
+C callers release `rpodlib_itunesdb_track_duplicate_thumb` results with
+`rpodlib_thumb_free`. `rpodlib_itunesdb_track_get_thumbnail` returns 1 for
+success, 0 for missing track or artwork, and -1 for errors. Only success
+changes the output. Release it with `rpodlib_rgb_free`.
+
+## Bounded parallel track thumbnail batches
+
+`ItunesDb::track_thumbnails_shared(&requests, max_workers)` accepts
+`TrackThumbnailRequest { track_id, width, height }` values and a nonzero
+worker limit. It returns one `TrackThumbnailResult` per input in the same
+order: `Ok(Some(Arc<OwnedThumbnailPixels>))`, `Ok(None)` for a missing
+track or artwork, or the scalar getter's error. It preserves duplicate
+requests and continues after ordinary per-request failures.
+
+The libgpod reference `itdb_track_get_thumbnail` in `itdb_track.c`
+only handles one track. This batch extension deliberately composes the
+existing Rust scalar operation rather than changing the C selection, crop,
+dimension or error semantics. It shares the database's native and resized
+pixel caches, including normalized sizes and cross-track artwork references.
+
+The synchronous call uses the caller and at most one fewer scoped worker
+than the minimum of the requested limit, available CPUs and batch length.
+Workers dynamically claim a single request index; indexed result slots
+preserve input order even if completion order differs. Limit one runs
+inline; empty batches return immediately. Worker creation failure reduces
+parallelism rather than discarding requests. This is a per-call bound;
+concurrent batches can collectively use more workers. The worker limit controls
+active retrievals; the optional database-wide byte budget below also
+constrains collecting batches and cache retention.
+
+C callers use `rpodlib_itunesdb_track_get_thumbnails` with an array of
+`RpodlibThumbnailRequest` and equally many writable
+`RpodlibThumbnailResult` slots. A return value of 1 means every slot was
+filled; each slot has status 1 (owned RGB), 0 (absent), or -1 (error).
+Invalid dimensions retain the scalar C getter's validation precedence.
+Absent and error slots contain zeroed RGB. Free each successful RGB with
+`rpodlib_rgb_free` before reuse; duplicate successes own separate buffers.
+Batch-level invalid arguments or unwind return -1 without modifying the
+output. Empty arrays may be NULL when count is zero; the database must
+still be valid and the worker limit positive. No database mutation or
+destruction may race with the call.
+
+Tests compare mixed batches with scalar retrieval, check shared RGB
+identity, missing artwork and truncated records, verify the worker ceiling
+and dynamic scheduling with blocked jobs, and check C output ownership and
+argument guards. Local release smoke measurements on eight distinct 320x320
+records resized to 768x768 (three cold batches per limit) gave median
+62.6, 32.9, 19.2 and 12.0 ms at worker limits 1, 2, 4 and 8. This
+synthetic benchmark does not establish a general throughput guarantee.
+
+## Memory-budgeted incremental thumbnail batches
+
+`ItunesDb::stream_track_thumbnails(&requests, max_workers, max_rgb_bytes,
+visitor)` is a synchronous, callback-driven extension to
+`itdb_track_get_thumbnail` in libgpod's `itdb_track.c`. Both limits are
+nonzero. The visitor runs on the calling thread, receives the input index
+and a borrowed `TrackThumbnailResult`, and returns
+`ControlFlow::Continue(())` or `ControlFlow::Break(())`. Results arrive
+in completion order and ordinary errors are delivered individually. The
+return value is the number of callbacks, including the callback that
+requested a stop. A single worker runs inline.
+
+Scoped workers reserve logical RGB output bytes before retrieving pixels.
+A stored preview uses the exact planned resized dimensions or the
+decoder's validated native crop. Exact oversized requests fail without
+decoding, even if a cached result exists. Encoded file or memory requests
+reserve up to the positive requested dimensions (capped by the budget),
+or the whole budget when native dimensions are unknown. GdkPixbuf's
+actual RGB size is checked before allocating the Rust pixel copy, and
+cached results are also checked. This preserves file aspect-fit semantics
+rather than rejecting a request solely because its bounds exceed the
+budget. The reservation travels with each completion until the visitor
+returns; the rendezvous channel applies backpressure instead of building
+a complete result vector. Concurrent requests for shared pixels are
+charged conservatively as separate per-call reservations.
+
+This is a per-call logical output budget, not a hard process RSS limit.
+The optional database-wide budget below additionally accounts for the LRU
+and native decode/resize intermediates. For the per-call limit, native intermediates,
+encoded input keys, external decoder allocations, allocator overhead,
+and snapshots or copies retained by callers are outside the budget.
+Unknown-size encoded images reserve the entire budget conservatively
+through delivery. Worker count additionally bounds active retrievals.
+
+Stopping delivery cancels further scheduling, wakes blocked byte
+reservations and channel sends, and joins workers before returning.
+Already-running decodes may finish. Visitor unwind also releases waiting
+workers; ordinary retrieval failures do not cancel the batch.
+
+C callers use `rpodlib_itunesdb_stream_track_thumbnails` with the same
+request array as the ordered batch getter plus the worker and byte
+limits, a visitor and its context. Status 1 contains borrowed tightly
+packed RGB valid only during the callback; status 0 or -1 has NULL pixels
+and zero dimensions. Copy bytes to retain them; never free the borrowed
+pointer. Callbacks return nonzero to continue or zero to stop and run on
+the calling thread. The function returns 1 for full delivery, 0 for an
+early stop, -1 for invalid arguments or unwind. Delivered callbacks
+cannot be rolled back. The callback must not mutate or destroy the
+database, modify requests, or unwind across the C boundary.
+
+Tests hold reservations through delivery, verify backpressure and
+completion-order results under blocked jobs, exercise cancellation and
+unwind, compare cold and warm cache results under tight budgets, and
+verify the C callback's thread, status and borrowing semantics. A local
+release smoke benchmark streamed eight distinct 320x320 records resized
+to 768x768 with up to eight workers. Median cold-batch times (three
+runs each) were 61.7, 31.2, 16.0 and 10.2 ms with budgets of 1, 2, 4
+and 8 output images (1.6875 MiB each). These are logical output budgets
+and synthetic timings, not measured process memory or universal speeds.
+
+## Database-wide thumbnail memory budget
+
+`ItunesDb::set_thumbnail_memory_budget(Some(NonZeroUsize))` opts into one
+byte limit shared by every scalar retrieval, collecting batch, streaming
+batch, native decode/resize working buffers, and retained decoded/resized
+pixel LRU entries on that database.
+`None` preserves the old behavior (unbounded aggregate active retrieval,
+128 cached entries / 32 MiB retained LRU). Configuration requires
+exclusive database access and immediately trims an existing LRU. The
+setting is runtime-only, survives cache clearing, remount and successful
+post-write refresh, and is inherited by clones with independent caches
+and independent accounting.
+
+`thumbnail_memory_usage()` atomically samples `limit_bytes`,
+`active_rgb_bytes` and `cached_bytes`. When configured, their accounted
+sum never exceeds the limit. The legacy `active_rgb_bytes` field includes
+active native working reservations as well as output RGB bytes; its name
+and C ABI layout are unchanged. LRU entries use allocated pixel capacity plus retained
+source-key bytes. The 128-entry / 32 MiB cache limits still apply.
+Reservations and LRU bookkeeping share one lock: cold admission evicts
+least-recently-used entries as needed, and insertion is restricted to
+the remaining cache capacity. Exact hits transfer the corresponding LRU
+entry to one shared active charge; identical admitted requests reuse it.
+Distinct resize targets may conservatively double-charge their common
+native input while it is also retained in the LRU or actively delivered.
+
+Scalar and streaming retrieval wait for busy capacity (but fail when
+a known output or native working peak cannot fit the configured limit). Streaming also honors
+each call's existing byte and worker limits; reservations are acquired
+local-first; native working bytes are released before delivery and output
+bytes after delivery. A cancellation or visitor unwind
+wakes both local and database-wide waiters without requiring a different
+batch to release its reservation. An in-flight cache clear discards the
+LRU and replaces the generation token, but keeps active charges and
+prevents old requests from repopulating the new generation.
+
+The collecting API holds successful reservations until its ordered
+result vector is assembled. Because collectors cannot consume earlier
+results before returning, admission does not wait when active capacity
+is occupied. Distinct cold requests that cannot reserve immediately produce individual
+budget errors. Matching requests can join an already admitted flight,
+which has reserved its entire peak; under contention, which distinct
+requests succeed can depend on
+worker scheduling. This avoids deadlocking competing collectors and
+allows streaming for large or variable-size output.
+
+The budget is accounting, not an RSS ceiling. It excludes the separate
+ArtworkDB metadata index, encoded input buffers/active source keys,
+external decoder allocations, allocator
+overhead, and snapshots/copies transferred to callers. Unknown-size
+encoded images conservatively reserve the applicable output allowance
+during decoding. The database reservation shrinks to the actual logical
+RGB length on success and is released on error; the optional per-call
+streaming allowance remains reserved through delivery. Visitors on a budgeted database must not
+synchronously re-enter thumbnail retrieval on the same database or
+wait for another retrieval requiring their held capacity. Limit changes
+or database mutation cannot race with readers.
+
+C callers set the budget with
+`rpodlib_itunesdb_set_thumbnail_memory_budget(db, bytes)` (zero disables),
+and query a `RpodlibThumbnailMemoryUsage` snapshot via
+`rpodlib_itunesdb_get_thumbnail_memory_usage`. The latter reports zero
+limit for disabled mode. Existing C result ownership and scalar status
+codes are unchanged; ordered results and caller-owned copies are not
+tracked after delivery. No new dependencies are required.
+
+The shared budget is a Rust extension of the scalar thumbnail path in
+libgpod's `itdb_track.c`; no corresponding upstream global memory limit
+exists. Tests exercise LRU eviction and insertion under active pressure,
+clear during a reservation, cross-call blocking, cancellation with a
+foreign held permit, collecting-batch admission errors, runtime setting
+and clone/remount behavior, and C configuration/usage reporting.
+
+Before native working-buffer accounting was added, a local release
+benchmark used two concurrent batches of four distinct
+320x320 records resized to 768x768 (four workers per batch). Global limits
+of 3.375, 6.75 and 13.5 MiB gave median cold completion times of 31.3,
+15.5 and 10.3 ms over three runs each. The sampled accounted peaks reached
+but never exceeded those limits, and both batches delivered all results.
+These synthetic measurements do not measure total process memory.
+
+## Native thumbnail working-memory budgeting
+
+Stored .ithmb requests validate the packed layout and visible crop before
+admission. Let P be the validated packed record length (including row
+padding), N the cropped native RGB length, and O the planned output RGB
+length. A native-size read reserves P + N; a resize reserves
+max(P + N, N + O). The packed buffer is dropped before resizing, so
+these two allocation phases do not overlap. The file reader uses
+fallible exact reservation and read_exact instead of read_to_end growth;
+the native decoder and resizer already reserve their RGB buffers exactly.
+
+On a cold miss the database admits the complete peak atomically,
+before opening the pixel file or acquiring a cache flight, with checked
+size arithmetic.
+The per-call streaming RGB allowance still covers O only. On retrieval
+completion the database permit shrinks to the actual output size, and
+on error/unwind the full reservation is released. Exact hits and
+matching flights use the cache-aware admission described below.
+This avoids deadlocks from incremental scratch acquisition, and accounts
+for native intermediates even if a concurrent cache eviction removes
+the entry while its pixels are still in use.
+
+This limit covers the database retrieval path, not standalone
+Thumb::ipod_preview/read_ithmb calls, external GdkPixbuf working
+allocations, metadata, caller-owned results, allocator overhead or RSS.
+The setting remains opt-in and does not change the C structure layout.
+Tests cover packed-record dominated decoding, resize-dominated peaks,
+one-byte-under rejection, local output-only limits, shared pressure,
+cache invalidation, truncated records and release before visitor delivery.
+
+Before cache-aware admission, the same two-batch release benchmark reserved 2,076,672 bytes per
+320x320-to-768x768 resize (cropped RGB plus output). Limits of
+4,153,344, 8,306,688 and 16,613,376 bytes yielded median cold times of
+31.5, 17.3 and 11.1 ms across three runs. Callback-sampled accounting
+peaks were 3,846,144, 7,999,488 and 16,306,176 bytes respectively; all
+eight results completed each run. These are synthetic timings and
+reservation samples, not measured RSS.
+
+## Cache-aware thumbnail admission and reservation reuse
+
+With a database budget configured, one generation/source/normalized-target
+claim owns the global charge and its shared pixels. An exact LRU hit
+atomically transfers its retained entry into an active claim rather than
+reserving the cold peak or evicting itself. A matching request joins an
+existing ready or pending claim: the leader reserves the peak, shrinks
+to actual output on publication, and followers reuse that single charge.
+The final delivery releases the claim, restoring the result to the LRU
+if current and within the remaining cache capacity. The native-size
+target and an identical-size resize share a normalized key.
+
+A new stored resize that can use a ready native claim or retained native
+entry reserves only N + O, pins the native pixels during admission, and
+skips the packed-record read even if the LRU entry is evicted during
+admission. Distinct resize claims still conservatively reserve their
+native working inputs separately. Pending native subflights can share
+decoding, but use the cold working plan until native pixels are ready.
+
+Local streaming allowances remain per request (including conservative
+encoded-image bounds); global reuse cannot bypass a request's output
+limit. All admission/claim transitions share one lock, but decoding
+and visitor execution do not hold it. Followers can cancel independently
+of a pending leader. Failed/unwound leaders remove the charge and wake
+followers to retry. Clearing the cache advances the generation; existing
+claims stay charged until delivery, and cannot repopulate the new LRU.
+Collecting batches share duplicates without waiting for more capacity;
+distinct cold work retains the previous non-blocking admission policy.
+
+No public Rust or C API layout changes. The usage field
+`active_rgb_bytes` includes shared output and native working charges.
+The accounting still excludes external decoder allocations, encoded
+active source keys, independent caller-owned snapshots and RSS overhead.
+
+A local release benchmark used two concurrent batches of four requests
+for the same 320x320-to-768x768 preview. A cold limit of 2,076,672 bytes
+(one working peak) and a warm limit of 1,770,496 bytes (below the cold
+peak) delivered all eight requests with pointer-identical RGB snapshots.
+Median completion times across three runs were 12.7 ms cold and 1.1 ms
+warm. Callback-sampled accounting was 1,769,472 bytes in both cases;
+these synthetic timings and samples do not measure process RSS.
+
+## Automatic on-device previews
+
+`Thumb::ipod_preview` selects one item, resolves its Artwork or Photos/Thumbs
+file under the mountpoint, reads its record and returns tightly packed RGB.
+`Thumb::ipod_preview_with` accepts a callback returning a seekable source for
+the chosen item. C callers use `rpodlib_thumb_ipod_preview` and release the
+result with `rpodlib_rgb_free`.
+
+Positive requests resize the visible crop to the dimensions planned from
+the stored metadata, including padding, as in `itdb_thumb_to_pixbuf_at_size`.
+Zero or -1 on either axis skips resizing. Resized previews are capped at
+16,777,216 pixels (48 MiB of RGB). Native Rust interpolation uses bilinear
+magnification and area averaging for reduction. Samples use GdkPixbuf's
+16 fractional phases, with direct center calculation for extreme enlargement.
+The 2×2 to 3×3 checkerboard fixture differs from GdkPixbuf by one channel
+level at a rounding boundary. Exact pixel parity is not guaranteed.
+
+## On-device thumbnail preview planning
+
+`Thumb::ipod_size_plan` ports selection and scale geometry from the iPod
+branch of `itdb_thumb_to_pixbuf_at_size`. It scans in reverse file order to
+match libgpod's prepended list while returning the original item index.
+Either -1 requests the largest item. Two zeros request the smallest. A
+single zero keeps the other bound for selection and disables scaling.
+Invalid bounds below -1, nonpositive selected dimensions, and scaling to
+zero pixels return no plan. This step does not read or decode ithmb pixels.
+
+C callers can use `rpodlib_artwork_duplicate_thumb` on a borrowed PhotoDB
+record, then `rpodlib_thumb_ipod_size_plan` and the indexed item accessors.
+Release the independent handle with `rpodlib_thumb_free`.
 
 ## Slice 48: Thumb lifecycle helpers (`itdb_thumb.c` non-pixbuf API)
 
