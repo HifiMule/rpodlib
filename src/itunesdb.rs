@@ -2000,6 +2000,92 @@ impl ItunesDb {
         Ok((flat, info.generation, extended))
     }
 
+    /// Parse an iTunesDB (or iTunesCDB) from any [`crate::device_fs::DeviceFs`].
+    ///
+    /// This is the `DeviceFs` analogue of [`Self::parse_from_mountpoint`].
+    /// `mountpoint` is the root device path (e.g. `""` or `/` for AFC on an
+    /// iPhone). Searches for `iTunesCDB` first, then `iTunesDB`, under
+    /// `iTunes_Control/iTunes/` (with `iPod_Control` fallback). Also reads
+    /// the flat `SysInfo` via [`crate::device::FlatSysInfo::read_fs`].
+    ///
+    /// Play-count merging and artwork association are not performed here;
+    /// callers can invoke those separately using the `*_fs` helpers.
+    pub fn parse_from_device_fs(
+        fs: &dyn crate::device_fs::DeviceFs,
+        mountpoint: &str,
+    ) -> Result<Self> {
+        use crate::paths::get_itunesdb_path_fs;
+
+        let db_path = get_itunesdb_path_fs(fs, mountpoint).ok_or_else(|| {
+            itunes_err(format!(
+                "Couldn't find an iPod database on device path '{mountpoint}'"
+            ))
+        })?;
+        let data = fs.read(&db_path).map_err(crate::Error::from)?;
+        let mut itdb = Self::parse(&data)?;
+        itdb.sysinfo = crate::device::FlatSysInfo::read_fs(fs, mountpoint);
+        // Store the device-fs root as a pseudo-mountpoint so callers can
+        // round-trip with write_to_device_fs.
+        itdb.mountpoint = Some(std::path::PathBuf::from(mountpoint));
+        Ok(itdb)
+    }
+
+    /// Write this database to a [`crate::device_fs::DeviceFs`] as `iTunesDB`
+    /// (uncompressed), atomically via a `.tmp` sibling rename.
+    ///
+    /// This is the `DeviceFs` analogue of [`Self::write_to_mountpoint`] for
+    /// the basic (non-compressed, non-SQLite) write path. It writes the
+    /// serialized iTunesDB under `iTunes_Control/iTunes/iTunesDB` (or the
+    /// first control dir found). Companion SQLite databases, checksums, and
+    /// artwork installation are not performed — those require the full
+    /// mountpoint writer or a future AFC-native installer.
+    pub fn write_to_device_fs(
+        &self,
+        fs: &dyn crate::device_fs::DeviceFs,
+        mountpoint: &str,
+    ) -> crate::Result<()> {
+        use crate::paths::{get_itunes_dir_fs, resolve_path_fs};
+
+        let itunes_dir = get_itunes_dir_fs(fs, mountpoint).ok_or_else(|| {
+            crate::Error::from(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("iTunes control directory not found under '{mountpoint}'"),
+            ))
+        })?;
+        let db_path = resolve_path_fs(fs, &itunes_dir, ["iTunesDB"])
+            .unwrap_or_else(|| format!("{itunes_dir}/iTunesDB"));
+        let data = self.serialize()?;
+        // Atomic write: write to .tmp sibling, then rename.
+        let tmp_path = format!("{db_path}.tmp");
+        fs.write(&tmp_path, &data).map_err(crate::Error::from)?;
+        fs.rename(&tmp_path, &db_path).map_err(crate::Error::from)?;
+        Ok(())
+    }
+
+    /// Write this database as a zlib-compressed `iTunesCDB` to a
+    /// [`crate::device_fs::DeviceFs`], atomically.
+    pub fn write_compressed_to_device_fs(
+        &self,
+        fs: &dyn crate::device_fs::DeviceFs,
+        mountpoint: &str,
+    ) -> crate::Result<()> {
+        use crate::paths::{get_itunes_dir_fs, resolve_path_fs};
+
+        let itunes_dir = get_itunes_dir_fs(fs, mountpoint).ok_or_else(|| {
+            crate::Error::from(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("iTunes control directory not found under '{mountpoint}'"),
+            ))
+        })?;
+        let db_path = resolve_path_fs(fs, &itunes_dir, ["iTunesCDB"])
+            .unwrap_or_else(|| format!("{itunes_dir}/iTunesCDB"));
+        let data = crate::zlib::compress_itunescdb(&self.serialize()?)?;
+        let tmp_path = format!("{db_path}.tmp");
+        fs.write(&tmp_path, &data).map_err(crate::Error::from)?;
+        fs.rename(&tmp_path, &db_path).map_err(crate::Error::from)?;
+        Ok(())
+    }
+
     /// Set an optional database-wide limit for active thumbnail RGB output,
     /// native packed-record and resize working buffers, and retained LRU
     /// pixel buffers and source keys.
@@ -10186,6 +10272,88 @@ mod tests {
         // No iTunes directory created — should fail gracefully.
         let result = ItunesDb::parse_from_mountpoint(dir.path());
         assert!(result.is_err(), "should error when no iTunesDB is present");
+    }
+
+    #[test]
+    fn device_fs_parse_write_roundtrip() {
+        use crate::device_fs::LocalFs;
+        let dir = tempdir_fixture();
+        let fs = LocalFs::new();
+        let root = dir.path().to_string_lossy().into_owned();
+
+        // Build a minimal device tree: iPod_Control/iTunes/iTunesDB
+        let itunes_dir = dir.path().join("iPod_Control").join("iTunes");
+        std::fs::create_dir_all(&itunes_dir).unwrap();
+
+        let mut db = ItunesDb::new();
+        db.add_playlist(
+            Playlist {
+                id: 1,
+                name: "iPod".into(),
+                is_master: true,
+                is_podcast: false,
+                sort_order: PLAYLIST_SORT_MANUAL,
+                timestamp: 0,
+                track_ids: vec![],
+                is_spl: false,
+                spl_pref: None,
+                spl_rules: None,
+                mhsd5_type: None,
+            },
+            None,
+        );
+
+        // Write via DeviceFs, then read back via DeviceFs.
+        db.write_to_device_fs(&fs, &root).unwrap();
+        let parsed = ItunesDb::parse_from_device_fs(&fs, &root).unwrap();
+        assert_eq!(parsed.playlists.len(), 1);
+        assert_eq!(parsed.playlists[0].name, "iPod");
+        assert!(parsed.playlists[0].is_master);
+    }
+
+    #[test]
+    fn device_fs_parse_missing_db_errors() {
+        use crate::device_fs::LocalFs;
+        let dir = tempdir_fixture();
+        let fs = LocalFs::new();
+        let root = dir.path().to_string_lossy().into_owned();
+        let result = ItunesDb::parse_from_device_fs(&fs, &root);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn device_fs_write_compressed_roundtrip() {
+        use crate::device_fs::LocalFs;
+        let dir = tempdir_fixture();
+        let fs = LocalFs::new();
+        let root = dir.path().to_string_lossy().into_owned();
+
+        let itunes_dir = dir.path().join("iPod_Control").join("iTunes");
+        std::fs::create_dir_all(&itunes_dir).unwrap();
+
+        let mut db = ItunesDb::new();
+        db.add_playlist(
+            Playlist {
+                id: 1,
+                name: "Test".into(),
+                is_master: true,
+                is_podcast: false,
+                sort_order: PLAYLIST_SORT_MANUAL,
+                timestamp: 0,
+                track_ids: vec![],
+                is_spl: false,
+                spl_pref: None,
+                spl_rules: None,
+                mhsd5_type: None,
+            },
+            None,
+        );
+
+        db.write_compressed_to_device_fs(&fs, &root).unwrap();
+        // The compressed file should exist as iTunesCDB and parse back.
+        let parsed = ItunesDb::parse_from_device_fs(&fs, &root).unwrap();
+        assert_eq!(parsed.playlists.len(), 1);
+        assert_eq!(parsed.playlists[0].name, "Test");
     }
 
     #[test]

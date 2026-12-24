@@ -146,6 +146,169 @@ fn find_case_insensitive_component(dir: &Path, component: &str) -> Option<String
     None
 }
 
+// ---------------------------------------------------------------------------
+// DeviceFs-generic path helpers (for AFC / iPhone)
+// ---------------------------------------------------------------------------
+
+use crate::device_fs::DeviceFs;
+
+/// Join a device path with a component using `/` separator.
+fn fs_join(base: &str, component: &str) -> String {
+    if base.is_empty() || base == "/" {
+        format!("/{component}")
+    } else {
+        format!("{base}/{component}")
+    }
+}
+
+/// Resolve a path component-by-component against a [`DeviceFs`] using
+/// libgpod's case-repair behavior.
+///
+/// Exact matches are preferred. When an exact path does not exist, the
+/// current directory is scanned for a case-insensitive component match.
+/// Returns the resolved absolute device path, or `None` if not found.
+pub fn resolve_path_fs<I, S>(fs: &dyn DeviceFs, root: &str, components: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut good_path = root.to_string();
+
+    for component in components {
+        let component = component.as_ref();
+        if component.is_empty() {
+            continue;
+        }
+
+        let test_path = fs_join(&good_path, component);
+        if fs.exists(&test_path) {
+            good_path = test_path;
+            continue;
+        }
+
+        // Case-insensitive repair: list the current directory and find a match.
+        let matching = find_case_insensitive_component_fs(fs, &good_path, component)?;
+        good_path = fs_join(&good_path, &matching);
+        if !fs.exists(&good_path) {
+            return None;
+        }
+    }
+
+    fs.exists(&good_path).then_some(good_path)
+}
+
+/// Find a case-insensitive match for `component` in directory `dir` on a
+/// [`DeviceFs`].
+fn find_case_insensitive_component_fs(
+    fs: &dyn DeviceFs,
+    dir: &str,
+    component: &str,
+) -> Option<String> {
+    let key = component.to_lowercase();
+    let entries = fs.list_dir(dir).ok()?;
+    for entry in entries {
+        if entry.to_lowercase() == key {
+            return Some(entry);
+        }
+    }
+    None
+}
+
+/// Get a single file/dir path under `dir` on a [`DeviceFs`], with case repair.
+pub fn get_path_fs(fs: &dyn DeviceFs, dir: &str, file: &str) -> Option<String> {
+    resolve_path_fs(fs, dir, [file])
+}
+
+/// Find the control directory (`iTunes_Control` / `iPod_Control` /
+/// `iTunes/iTunes_Control`) on a [`DeviceFs`], in libgpod priority order.
+pub fn get_control_dir_fs(fs: &dyn DeviceFs, mountpoint: &str) -> Option<String> {
+    for components in [
+        &["iTunes_Control"][..],
+        &["iPod_Control"][..],
+        &["iTunes", "iTunes_Control"][..],
+    ] {
+        if let Some(p) = resolve_path_fs(fs, mountpoint, components) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn get_dir_fs(fs: &dyn DeviceFs, mountpoint: &str, dir: &str) -> Option<String> {
+    let control = get_control_dir_fs(fs, mountpoint)?;
+    resolve_path_fs(fs, &control, [dir])
+}
+
+/// Get the `iTunes` directory on a [`DeviceFs`].
+pub fn get_itunes_dir_fs(fs: &dyn DeviceFs, mountpoint: &str) -> Option<String> {
+    get_dir_fs(fs, mountpoint, "iTunes")
+}
+
+/// Get the `Music` directory on a [`DeviceFs`].
+pub fn get_music_dir_fs(fs: &dyn DeviceFs, mountpoint: &str) -> Option<String> {
+    get_dir_fs(fs, mountpoint, "Music")
+}
+
+/// Get the `Device` directory on a [`DeviceFs`].
+pub fn get_device_dir_fs(fs: &dyn DeviceFs, mountpoint: &str) -> Option<String> {
+    get_dir_fs(fs, mountpoint, "Device")
+}
+
+/// Get the `Artwork` directory on a [`DeviceFs`].
+pub fn get_artwork_dir_fs(fs: &dyn DeviceFs, mountpoint: &str) -> Option<String> {
+    get_dir_fs(fs, mountpoint, "Artwork")
+}
+
+/// Get the `Photos` directory on a [`DeviceFs`].
+pub fn get_photos_dir_fs(fs: &dyn DeviceFs, mountpoint: &str) -> Option<String> {
+    resolve_path_fs(fs, mountpoint, ["Photos"])
+}
+
+/// Get the `Photos/Thumbs` directory on a [`DeviceFs`].
+pub fn get_photos_thumb_dir_fs(fs: &dyn DeviceFs, mountpoint: &str) -> Option<String> {
+    get_photos_dir_fs(fs, mountpoint).and_then(|p| get_path_fs(fs, &p, "Thumbs"))
+}
+
+/// Get the iTunesDB/iTunesCDB path on a [`DeviceFs`]. Prefers `iTunesCDB`.
+pub fn get_itunesdb_path_fs(fs: &dyn DeviceFs, mountpoint: &str) -> Option<String> {
+    get_itunes_dir_fs(fs, mountpoint).and_then(|dir| {
+        get_path_fs(fs, &dir, "iTunesCDB").or_else(|| get_path_fs(fs, &dir, "iTunesDB"))
+    })
+}
+
+/// Get the `iTunesCDB` path on a [`DeviceFs`].
+pub fn get_itunescdb_path_fs(fs: &dyn DeviceFs, mountpoint: &str) -> Option<String> {
+    get_itunes_dir_fs(fs, mountpoint).and_then(|dir| get_path_fs(fs, &dir, "iTunesCDB"))
+}
+
+/// Get the `iTunesSD` path on a [`DeviceFs`].
+pub fn get_itunessd_path_fs(fs: &dyn DeviceFs, mountpoint: &str) -> Option<String> {
+    get_itunes_dir_fs(fs, mountpoint).and_then(|dir| get_path_fs(fs, &dir, "iTunesSD"))
+}
+
+/// Get the `ArtworkDB` path on a [`DeviceFs`].
+pub fn get_artworkdb_path_fs(fs: &dyn DeviceFs, mountpoint: &str) -> Option<String> {
+    get_artwork_dir_fs(fs, mountpoint).and_then(|dir| get_path_fs(fs, &dir, "ArtworkDB"))
+}
+
+/// Get the `Photo Database` path on a [`DeviceFs`].
+pub fn get_photodb_path_fs(fs: &dyn DeviceFs, mountpoint: &str) -> Option<String> {
+    get_photos_dir_fs(fs, mountpoint).and_then(|dir| get_path_fs(fs, &dir, "Photo Database"))
+}
+
+/// Count consecutive `Fnn` entries below the Music directory on a [`DeviceFs`].
+pub fn musicdirs_number_fs(fs: &dyn DeviceFs, mountpoint: &str) -> usize {
+    let Some(music_dir) = get_music_dir_fs(fs, mountpoint) else {
+        return 0;
+    };
+    (0..)
+        .take_while(|n| {
+            let name = format!("F{n:02}");
+            get_path_fs(fs, &music_dir, &name).is_some()
+        })
+        .count()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -313,5 +476,104 @@ mod tests {
         let mount = TempMount::new();
 
         assert_eq!(musicdirs_number_by_mountpoint(&mount.root), 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // DeviceFs-generic path tests (using LocalFs against temp dirs)
+    // -----------------------------------------------------------------------
+
+    mod fs_tests {
+        use super::super::*;
+        use crate::device_fs::{DeviceFs, LocalFs};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static FS_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        struct TempRoot {
+            root: String,
+        }
+
+        impl TempRoot {
+            fn new() -> Self {
+                let n = FS_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir()
+                    .join(format!("rpodlib-paths-fs-{}-{n}", std::process::id()));
+                std::fs::create_dir_all(&path).unwrap();
+                Self {
+                    root: path.to_string_lossy().into_owned(),
+                }
+            }
+        }
+
+        impl Drop for TempRoot {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+
+        #[test]
+        fn resolve_path_fs_exact_match() {
+            let fs = LocalFs::new();
+            let tmp = TempRoot::new();
+            std::fs::create_dir_all(format!("{}/iPod_Control/Music", tmp.root)).unwrap();
+            let resolved = resolve_path_fs(&fs, &tmp.root, ["iPod_Control", "Music"]).unwrap();
+            assert!(resolved.ends_with("iPod_Control/Music"));
+        }
+
+        #[test]
+        fn resolve_path_fs_case_repair() {
+            let fs = LocalFs::new();
+            let tmp = TempRoot::new();
+            std::fs::create_dir_all(format!("{}/iPod_Control", tmp.root)).unwrap();
+            let resolved = resolve_path_fs(&fs, &tmp.root, ["ipod_control"]).unwrap();
+            assert!(resolved.to_lowercase().ends_with("ipod_control"));
+        }
+
+        #[test]
+        fn resolve_path_fs_missing_returns_none() {
+            let fs = LocalFs::new();
+            let tmp = TempRoot::new();
+            assert!(resolve_path_fs(&fs, &tmp.root, ["nonexistent"]).is_none());
+        }
+
+        #[test]
+        fn get_control_dir_fs_priority_order() {
+            let fs = LocalFs::new();
+            let tmp = TempRoot::new();
+            std::fs::create_dir_all(format!("{}/iTunes_Control", tmp.root)).unwrap();
+            std::fs::create_dir_all(format!("{}/iPod_Control", tmp.root)).unwrap();
+            let cd = get_control_dir_fs(&fs, &tmp.root).unwrap();
+            assert!(cd.ends_with("iTunes_Control"));
+        }
+
+        #[test]
+        fn get_itunesdb_path_fs_prefers_cdb() {
+            let fs = LocalFs::new();
+            let tmp = TempRoot::new();
+            let dir = format!("{}/iPod_Control/iTunes", tmp.root);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(format!("{dir}/iTunesCDB"), b"").unwrap();
+            std::fs::write(format!("{dir}/iTunesDB"), b"").unwrap();
+            let p = get_itunesdb_path_fs(&fs, &tmp.root).unwrap();
+            assert!(p.ends_with("iTunesCDB"));
+        }
+
+        #[test]
+        fn musicdirs_number_fs_counts_consecutive() {
+            let fs = LocalFs::new();
+            let tmp = TempRoot::new();
+            let music = format!("{}/iPod_Control/Music", tmp.root);
+            std::fs::create_dir_all(format!("{music}/F00")).unwrap();
+            std::fs::create_dir_all(format!("{music}/F01")).unwrap();
+            std::fs::create_dir_all(format!("{music}/F03")).unwrap();
+            assert_eq!(musicdirs_number_fs(&fs, &tmp.root), 2);
+        }
+
+        #[test]
+        fn get_path_fs_returns_none_for_missing() {
+            let fs = LocalFs::new();
+            let tmp = TempRoot::new();
+            assert!(get_path_fs(&fs, &tmp.root, "missing").is_none());
+        }
     }
 }

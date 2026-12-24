@@ -38,7 +38,7 @@ use idevice::{
     lockdown::LockdownClient,
     notification_proxy::NotificationProxyClient,
     provider::{IdeviceProvider, UsbmuxdProvider},
-    usbmuxd::{UsbmuxdAddr, UsbmuxdConnection},
+    usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdConnection},
     IdeviceError, IdeviceService,
 };
 
@@ -312,4 +312,114 @@ pub async fn stop_sync(mut ctx: IphoneSyncContext) -> crate::Result<()> {
     post_notification(&ctx.provider, NP_SYNC_DID_FINISH)
         .await
         .map_err(idevice_err)
+}
+
+// ---------------------------------------------------------------------------
+// Device enumeration
+// ---------------------------------------------------------------------------
+
+/// How a device is connected to the host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeviceConnection {
+    /// Connected via USB.
+    Usb,
+    /// Connected via WiFi/network with an IP address.
+    Network(String),
+}
+
+/// A connected iOS device discovered via usbmuxd.
+#[derive(Debug, Clone)]
+pub struct ConnectedDevice {
+    /// Unique Device Identifier (UDID).
+    pub udid: String,
+    /// How the device is connected.
+    pub connection: DeviceConnection,
+    /// Device name (e.g. "Alice's iPhone"), fetched via lockdown. `None` if
+    /// the device could not be queried (e.g. locked or unpaired).
+    pub name: Option<String>,
+    /// Whether a pairing record exists for this device (i.e. the host is
+    /// trusted / paired with it).
+    pub paired: bool,
+}
+
+impl From<&Connection> for DeviceConnection {
+    fn from(c: &Connection) -> Self {
+        match c {
+            Connection::Usb => Self::Usb,
+            Connection::Network(ip) => Self::Network(ip.to_string()),
+            Connection::Unknown(s) => Self::Network(s.clone()),
+        }
+    }
+}
+
+/// List all devices currently connected via usbmuxd, with name and pairing
+/// status resolved via lockdown.
+///
+/// This is the async entry point. For a synchronous wrapper suitable for the
+/// FFI layer, use [`list_connected_devices_sync`].
+pub async fn list_connected_devices() -> crate::Result<Vec<ConnectedDevice>> {
+    let mut muxd = UsbmuxdConnection::default().await.map_err(idevice_err)?;
+    let devices = muxd.get_devices().await.map_err(idevice_err)?;
+
+    let mut out = Vec::with_capacity(devices.len());
+    for dev in devices {
+        let connection = DeviceConnection::from(&dev.connection_type);
+        let udid = dev.udid.clone();
+
+        // Try to get the pair record (paired = trust established).
+        let paired = muxd.get_pair_record(&udid).await.is_ok();
+
+        // Try to fetch the device name via lockdown.
+        let name = match muxd.get_device(&udid).await {
+            Ok(d) => {
+                let provider = d.to_provider(UsbmuxdAddr::default(), "rpodlib");
+                match LockdownClient::connect(&provider).await {
+                    Ok(mut lockdown) => lockdown
+                        .get_value(Some("DeviceName"), None)
+                        .await
+                        .ok()
+                        .and_then(|v| v.as_string().map(str::to_owned)),
+                    Err(_) => None,
+                }
+            }
+            Err(_) => None,
+        };
+
+        out.push(ConnectedDevice {
+            udid,
+            connection,
+            name,
+            paired,
+        });
+    }
+    Ok(out)
+}
+
+/// Synchronous wrapper around [`list_connected_devices`] for the FFI layer.
+///
+/// Creates a temporary Tokio runtime, runs the async enumeration, and
+/// returns the result.
+pub fn list_connected_devices_sync() -> crate::Result<Vec<ConnectedDevice>> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| crate::Error::parse(crate::ErrorKind::Io, e.to_string()))?;
+    rt.block_on(list_connected_devices())
+}
+
+impl IphoneSyncContext {
+    /// Get a mutable reference to the underlying AFC client.
+    ///
+    /// Callers can use this to perform raw AFC operations (read/write/dir)
+    /// while the sync lock is held. For the [`crate::DeviceFs`] trait
+    /// abstraction, construct an [`crate::AfcFs`] from a separately obtained
+    /// `AfcClient` (e.g. by opening a second AFC service on the same device).
+    pub fn afc_mut(&mut self) -> &mut AfcClient {
+        &mut self.afc
+    }
+
+    /// Get a shared reference to the underlying AFC client.
+    pub fn afc(&self) -> &AfcClient {
+        &self.afc
+    }
 }

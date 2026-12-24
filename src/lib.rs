@@ -12,6 +12,7 @@ pub mod artwork;
 pub mod artworkdb;
 pub mod chapterdata;
 pub mod device;
+pub mod device_fs;
 #[allow(unsafe_code)]
 pub mod ffi;
 #[allow(unsafe_code)]
@@ -51,6 +52,9 @@ pub use artworkdb::{
 };
 pub use chapterdata::{build_chapter_blob, Chapter, ChapterData};
 pub use device::{ChecksumType, DeviceCapabilities, FlatSysInfo, IpodGeneration, ShadowDbVersion};
+pub use device_fs::{DeviceFs, FsError, FsMetadata, FsResult, LocalFs};
+#[cfg(feature = "iphone")]
+pub use device_fs::AfcFs;
 pub use error::{Error, ErrorKind, Result};
 pub use hash::{
     hash58_checksum, hash72_compute_hash_for_sha1, hash72_extract, hash72_extract_hash_info,
@@ -73,10 +77,14 @@ pub use itunesdb::{
     MEDIA_TYPE_AUDIOBOOK, MEDIA_TYPE_PODCAST,
 };
 pub use paths::{
-    filename_fs_to_ipod, filename_ipod_to_fs, get_artwork_dir, get_artworkdb_path, get_control_dir,
-    get_device_dir, get_itunes_dir, get_itunescdb_path, get_itunesdb_path, get_itunessd_path,
-    get_music_dir, get_path, get_photodb_path, get_photos_dir, get_photos_thumb_dir,
-    musicdirs_number_by_mountpoint, resolve_path,
+    filename_fs_to_ipod, filename_ipod_to_fs, get_artwork_dir, get_artwork_dir_fs,
+    get_artworkdb_path, get_artworkdb_path_fs, get_control_dir, get_control_dir_fs,
+    get_device_dir, get_device_dir_fs, get_itunes_dir, get_itunes_dir_fs, get_itunescdb_path,
+    get_itunescdb_path_fs, get_itunesdb_path, get_itunesdb_path_fs, get_itunessd_path,
+    get_itunessd_path_fs, get_music_dir, get_music_dir_fs, get_path, get_path_fs,
+    get_photodb_path, get_photodb_path_fs, get_photos_dir, get_photos_dir_fs,
+    get_photos_thumb_dir, get_photos_thumb_dir_fs, musicdirs_number_by_mountpoint,
+    musicdirs_number_fs, resolve_path, resolve_path_fs,
 };
 pub use photodb::{
     PhotoAlbum, PhotoAlbumHeaderLayout, PhotoAlbumHeaderPadding, PhotoAlbumMemberHeaders, PhotoDb,

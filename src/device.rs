@@ -809,6 +809,51 @@ impl FlatSysInfo {
         std::fs::write(dev_dir.join("SysInfo"), self.to_bytes()).map_err(crate::Error::from)
     }
 
+    /// Read the `SysInfo` file from a [`DeviceFs`] (e.g. AFC on an iPhone).
+    ///
+    /// Same logic as [`Self::read`] but operates on any [`crate::device_fs::DeviceFs`].
+    /// `mountpoint` is the root device path (e.g. `""` or `/` for AFC).
+    pub fn read_fs(fs: &dyn crate::device_fs::DeviceFs, mountpoint: &str) -> Option<Self> {
+        use crate::paths::{get_device_dir_fs, resolve_path_fs};
+
+        let dev_dir = get_device_dir_fs(fs, mountpoint)?;
+        let sysinfo_path = resolve_path_fs(fs, &dev_dir, ["SysInfo"])?;
+        let data = fs.read(&sysinfo_path).ok()?;
+        let mut info = Self::from_bytes(&data);
+
+        if let Some(ex_path) = resolve_path_fs(fs, &dev_dir, ["SysInfoExtended"]) {
+            if let Ok(bytes) = fs.read(&ex_path) {
+                if let Ok(xml) = String::from_utf8(bytes) {
+                    if let Ok(props) = crate::sysinfo::SysInfoProperties::from_xml(&xml) {
+                        if let Some(fwid) = props.firewire_id() {
+                            info.entries
+                                .insert("FirewireGuid".to_string(), fwid.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        Some(info)
+    }
+
+    /// Write the `SysInfo` file to a [`DeviceFs`] (e.g. AFC on an iPhone).
+    pub fn write_fs(
+        &self,
+        fs: &dyn crate::device_fs::DeviceFs,
+        mountpoint: &str,
+    ) -> crate::Result<()> {
+        let dev_dir = crate::paths::get_device_dir_fs(fs, mountpoint).ok_or_else(|| {
+            crate::Error::from(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Device directory not found",
+            ))
+        })?;
+        let path = crate::paths::get_path_fs(fs, &dev_dir, "SysInfo")
+            .unwrap_or_else(|| format!("{dev_dir}/SysInfo"));
+        fs.write(&path, &self.to_bytes()).map_err(crate::Error::from)
+    }
+
     /// Look up a field by name.
     ///
     /// Mirrors `itdb_device_get_sysinfo` in `itdb_device.c`.
