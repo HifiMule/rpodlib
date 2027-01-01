@@ -2836,24 +2836,32 @@ impl ItunesDb {
         let mhsd1_total = (w.pos() - mhsd1_start) as u32;
         w.fill_u32_le_at(mhsd1_total_pos, mhsd1_total);
 
-        // ---- mhsd type 3 (all playlists — podcast-aware section that the parser prefers) ----
-        // The Rust parser uses mhsd type 3 over type 2 when both are present.
-        // To ensure round-trip fidelity, write ALL playlists here.
-        {
-            let all_playlists: Vec<&Playlist> = self.playlists.iter().collect();
-            write_playlist_mhsd(&mut w, 3, &all_playlists, &old_to_new, self.tz_offset);
-        }
-
-        // ---- mhsd type 2 (empty stub — kept for format compatibility) ----
-        {
-            let empty: Vec<&Playlist> = Vec::new();
-            write_playlist_mhsd(&mut w, 2, &empty, &old_to_new, self.tz_offset);
+        // ---- mhsd types 3 and 2: every playlist in both, as libgpod does ----
+        // Only type 3 groups podcasts by show. Entries of those groups take ids after the tracks'.
+        let mut next_id = self.tracks.len() as u32 + 1;
+        let all_playlists: Vec<&Playlist> = self.playlists.iter().collect();
+        for mhsd_type in [3, 2] {
+            write_playlist_mhsd(
+                &mut w,
+                mhsd_type,
+                &all_playlists,
+                &self.tracks,
+                &old_to_new,
+                &mut next_id,
+            );
         }
 
         // ---- mhsd type 5 (mhsd5_playlists) ----
         {
             let pl5: Vec<&Playlist> = self.mhsd5_playlists.iter().collect();
-            write_playlist_mhsd(&mut w, 5, &pl5, &old_to_new, self.tz_offset);
+            write_playlist_mhsd(
+                &mut w,
+                5,
+                &pl5,
+                &self.tracks,
+                &old_to_new,
+                &mut next_id,
+            );
         }
 
         // ---- mhsd type 4 (album index) ----
@@ -5493,7 +5501,7 @@ fn write_mhod100(w: &mut Writer, pos: u32) {
     w.put_u32_le(100); // mhod_type
     w.put_u32_le(0);
     w.put_u32_le(0);
-    w.put_u32_le(pos); // +0x18: 1-based track position
+    w.put_u32_le(pos); // +0x18: track position
     w.put_u32_le(0); // +0x1C padding
 }
 
@@ -5708,13 +5716,92 @@ fn write_splrules_mhod(w: &mut Writer, rules: &SplRules) {
     w.fill_u32_le_at(total_pos, total);
 }
 
+/// One `mhip`: a member of a playlist, or the heading of a podcast show.
+#[derive(Default)]
+struct PlaylistEntry<'a> {
+    /// The show, for a heading.
+    heading: Option<&'a str>,
+    /// Id of the heading, or of an episode below one.
+    group_id: u32,
+    track_id: u32,
+    /// Id of the heading an episode is below.
+    group_ref: u32,
+    position: u32,
+}
+
+/// The members of `playlist` that are tracks, with the ids they get in the file.
+fn playlist_entries(
+    playlist: &Playlist,
+    old_to_new: &std::collections::HashMap<u32, u32>,
+) -> Vec<PlaylistEntry<'static>> {
+    playlist
+        .track_ids
+        .iter()
+        .filter_map(|id| old_to_new.get(id))
+        .zip(0..)
+        .map(|(&track_id, position)| PlaylistEntry {
+            track_id,
+            position,
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// The same with the episodes of each show below its heading, in the order the shows first appear.
+///
+/// Mirrors `write_podcast_mhips()` and `write_one_podcast_group()`.
+fn podcast_entries<'a>(
+    playlist: &Playlist,
+    tracks: &'a [Track],
+    old_to_new: &std::collections::HashMap<u32, u32>,
+    next_id: &mut u32,
+) -> Vec<PlaylistEntry<'a>> {
+    let mut take_id = || {
+        *next_id += 1;
+        *next_id - 1
+    };
+    let mut shows: Vec<(&str, Vec<u32>)> = Vec::new();
+    for entry in playlist_entries(playlist, old_to_new) {
+        // Tracks get their position, from 1, as id.
+        let show = tracks[entry.track_id as usize - 1]
+            .album
+            .as_deref()
+            .unwrap_or("");
+        match shows.iter_mut().find(|(name, _)| *name == show) {
+            Some((_, episodes)) => episodes.push(entry.track_id),
+            None => shows.push((show, vec![entry.track_id])),
+        }
+    }
+    let mut entries = Vec::new();
+    for (show, episodes) in shows {
+        let group = take_id();
+        entries.push(PlaylistEntry {
+            heading: Some(show),
+            group_id: group,
+            ..Default::default()
+        });
+        for track_id in episodes {
+            let id = take_id();
+            entries.push(PlaylistEntry {
+                heading: None,
+                group_id: id,
+                track_id,
+                group_ref: group,
+                position: id,
+            });
+        }
+    }
+    entries
+}
+
 /// Write one mhsd (type 2/3/5) with its mhlp and mhyp children.
 fn write_playlist_mhsd(
     w: &mut Writer,
     mhsd_type: u32,
     playlists: &[&Playlist],
+    tracks: &[Track],
     old_to_new: &std::collections::HashMap<u32, u32>,
-    _tz_offset: i32,
+    next_id: &mut u32,
 ) {
     let mhsd_start = w.pos();
     w.put_header(b"mhsd");
@@ -5742,12 +5829,12 @@ fn write_playlist_mhsd(
         w.put_u32_le(0xFFFF_FFFF); // total (fill later)
         let mhyp_mhod_count_pos = w.pos();
         w.put_u32_le(0xFFFF_FFFF); // mhod_count (fill later)
-        let written_mhip_count = if mhsd_type == 5 {
-            0
-        } else {
-            pl.track_ids.len() as u32
+        let entries = match mhsd_type {
+            5 => Vec::new(),
+            3 if pl.is_podcast => podcast_entries(pl, tracks, old_to_new, next_id),
+            _ => playlist_entries(pl, old_to_new),
         };
-        w.put_u32_le(written_mhip_count); // mhip_count
+        w.put_u32_le(entries.len() as u32); // mhip_count
         w.put_u32_le(pl.is_master as u32); // is_master
         w.put_u32_le(unix_to_mac(pl.timestamp, w.timezone_shift)); // timestamp
         w.put_u64_le(pl.id); // id
@@ -5780,30 +5867,27 @@ fn write_playlist_mhsd(
             mhod_count += 1;
         }
 
-        if mhsd_type != 5 {
-            for (pos_idx, &old_track_id) in pl.track_ids.iter().enumerate() {
-                let new_track_id = old_to_new
-                    .get(&old_track_id)
-                    .copied()
-                    .unwrap_or(old_track_id);
-                let pos = (pos_idx + 1) as u32; // 1-based
+        for entry in &entries {
+            let mhip_start = w.pos();
+            w.put_header(b"mhip");
+            w.put_u32_le(76); // hdr_size
+            let mhip_total_pos = w.pos();
+            w.put_u32_le(0xFFFF_FFFF); // total (fill later)
+            w.put_u32_le(1); // +0x0c mhod_count
+            w.put_u32_le(if entry.heading.is_some() { 256 } else { 0 }); // +0x10 group flag
+            w.put_u32_le(entry.group_id); // +0x14
+            w.put_u32_le(entry.track_id); // +0x18
+            w.put_u32_le(0); // +0x1c timestamp, always 0 in libgpod
+            w.put_u32_le(entry.group_ref); // +0x20
+            w.put_zeros(40); // padding to 76 bytes
 
-                let mhip_start = w.pos();
-                w.put_header(b"mhip");
-                w.put_u32_le(76); // hdr_size
-                let mhip_total_pos = w.pos();
-                w.put_u32_le(0xFFFF_FFFF); // total (fill later)
-                w.put_u32_le(1); // mhod_count
-                w.put_u32_le(0); // correlation_id
-                w.put_u32_le(new_track_id); // track_id
-                w.put_u32_le(unix_to_mac(pl.timestamp, w.timezone_shift)); // timestamp
-                w.put_zeros(48); // padding to 76 bytes
-
-                write_mhod100(w, pos);
-
-                let mhip_total = (w.pos() - mhip_start) as u32;
-                w.fill_u32_le_at(mhip_total_pos, mhip_total);
+            match entry.heading {
+                Some(show) => write_string_mhod(w, MHOD_TITLE, show),
+                None => write_mhod100(w, entry.position),
             }
+
+            let mhip_total = (w.pos() - mhip_start) as u32;
+            w.fill_u32_le_at(mhip_total_pos, mhip_total);
         }
 
         let mhyp_total = (w.pos() - mhyp_start) as u32;
@@ -6621,7 +6705,10 @@ fn parse_mhyp(r: &Reader<'_>, seek: usize, is_mhsd5: bool) -> Result<(Playlist, 
         }
         match parse_mhip(r, mhip_seek) {
             Ok((track_id, pos, next)) => {
-                track_positions.push((track_id, pos));
+                // The heading of a podcast show is an entry without a track.
+                if track_id != 0 {
+                    track_positions.push((track_id, pos));
+                }
                 mhip_seek = next;
             }
             Err(_) => break,
@@ -9941,6 +10028,97 @@ mod tests {
         assert_eq!(t.album.as_deref(), Some("Test Album"));
         assert_eq!(t.duration_ms, 12345);
         assert_eq!(t.sample_rate, 44100);
+    }
+
+    /// Each `mhip` of the playlist section of `section_type`, by playlist: bytes 12 to 36 as numbers.
+    fn written_entries(bytes: &[u8], section_type: u32) -> Vec<(bool, Vec<[u32; 6]>)> {
+        let r = Reader::from_bytes(bytes).unwrap();
+        let number = |at: usize| r.u32_at(at).unwrap() as usize;
+        let section = find_mhsd(&r, section_type, number(4), number(0x14)).unwrap();
+        let list = section + number(section + 4);
+        let mut at = list + number(list + 4);
+        let playlists = (0..number(list + 8)).map(|_| {
+            assert!(r.check_magic(at, b"mhyp"));
+            let (start, end) = (at, at + number(at + 8));
+            at += number(at + 4);
+            for _ in 0..number(start + 12) {
+                at += number(at + 8);
+            }
+            let entries = (0..number(start + 16)).map(|_| {
+                assert!(r.check_magic(at, b"mhip"));
+                let fields = std::array::from_fn(|i| number(at + 12 + 4 * i) as u32);
+                at += number(at + 8);
+                fields
+            });
+            let entries = entries.collect();
+            assert_eq!(at, end);
+            (number(start + 20) == 1, entries)
+        });
+        let playlists = playlists.collect();
+        assert_eq!(at, section + number(section + 8));
+        playlists
+    }
+
+    fn db_with_podcasts() -> ItunesDb {
+        let mut db = ItunesDb::new();
+        for (id, album) in [(100, None), (200, Some("Show A")), (300, Some("Show B")), (400, Some("Show A"))] {
+            db.tracks.push(Track {
+                id,
+                dbid: id.into(),
+                album: album.map(str::to_owned),
+                ..Default::default()
+            });
+        }
+        db.add_playlist(make_master_playlist(vec![100, 200, 300, 400]), None);
+        let mut mine = Playlist::new("Mine", false);
+        mine.track_ids = vec![300, 100, 300];
+        db.add_playlist(mine, None);
+        let mut podcasts = Playlist::new("Podcasts", false);
+        podcasts.is_podcast = true;
+        podcasts.track_ids = vec![200, 300, 400];
+        db.add_playlist(podcasts, None);
+        db
+    }
+
+    #[test]
+    fn playlist_entries_are_written_as_libgpod_does_in_both_sections() {
+        let bytes = db_with_podcasts().serialize().unwrap();
+        // Child count, group flag, group id, track, timestamp, group of the entry.
+        let plain = |tracks: &[u32]| tracks.iter().map(|id| [1, 0, 0, *id, 0, 0]).collect::<Vec<_>>();
+        let (master, mine) = ((true, plain(&[1, 2, 3, 4])), (false, plain(&[3, 1, 3])));
+        assert_eq!(
+            written_entries(&bytes, 2),
+            [master.clone(), mine.clone(), (false, plain(&[2, 3, 4]))]
+        );
+        // Podcasts are grouped by show here; the ids follow those of the tracks.
+        let grouped = vec![
+            [1, 256, 5, 0, 0, 0],
+            [1, 0, 6, 2, 0, 5],
+            [1, 0, 7, 4, 0, 5],
+            [1, 256, 8, 0, 0, 0],
+            [1, 0, 9, 3, 0, 8],
+        ];
+        assert_eq!(written_entries(&bytes, 3), [master, mine, (false, grouped)]);
+    }
+
+    #[test]
+    fn round_trip_playlist_members() {
+        let parsed = ItunesDb::parse(&db_with_podcasts().serialize().unwrap()).unwrap();
+        let members = |db: &ItunesDb| db.playlists.iter().map(|p| p.track_ids.clone()).collect::<Vec<_>>();
+        assert_eq!(members(&parsed), [vec![1, 2, 3, 4], vec![3, 1, 3], vec![2, 4, 3]]);
+        let again = ItunesDb::parse(&parsed.serialize().unwrap()).unwrap();
+        assert_eq!(members(&again), members(&parsed));
+    }
+
+    #[test]
+    fn members_that_are_no_track_are_not_written() {
+        let mut db = db_with_podcasts();
+        // 2 is no track here, but becomes the id of another one in the file.
+        db.playlists[1].track_ids = vec![2, 0, 300];
+        db.playlists[2].track_ids = vec![2, 200];
+        let parsed = ItunesDb::parse(&db.serialize().unwrap()).unwrap();
+        assert_eq!(parsed.playlists[1].track_ids, [3]);
+        assert_eq!(parsed.playlists[2].track_ids, [2]);
     }
 
     #[test]
