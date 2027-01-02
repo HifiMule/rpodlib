@@ -134,6 +134,10 @@ const MHOD_CHAPTERDATA: u32 = 17;
 const MHOD_SPLPREF: u32 = 50;
 /// Smart-playlist rules MHOD; payload starts with a big-endian `SLst` block.
 const MHOD_SPLRULES: u32 = 51;
+/// The tracks of the main playlist in one sorting order.
+const MHOD_LIBRARY_INDEX: u32 = 52;
+/// Where each letter starts in the order before it.
+const MHOD_LIBRARY_JUMPS: u32 = 53;
 
 // ---------------------------------------------------------------------------
 // Binary reader
@@ -2641,11 +2645,11 @@ impl ItunesDb {
         // ---- mhsd type 1 (track list) ----
         let mhsd1_start = w.pos();
         w.put_header(b"mhsd");
-        w.put_u32_le(40); // hdr_size = 0x28
+        w.put_u32_le(96); // hdr_size
         let mhsd1_total_pos = w.pos();
         w.put_u32_le(0xFFFF_FFFF); // total (fill later)
         w.put_u32_le(1); // type = 1
-        w.put_zeros(24); // padding to 40 bytes total mhsd header
+        w.put_zeros(80); // padding to 96 bytes total mhsd header
                          // mhlt header (92 bytes = 0x5C total)
                          // Layout: "mhlt"(4) + hdr_size(4) + track_count(4) + zeros(80) = 92 bytes
                          // NOTE: mhlt has NO total_size field — the count is directly at offset 8.
@@ -2848,7 +2852,7 @@ impl ItunesDb {
                 &self.tracks,
                 &old_to_new,
                 &mut next_id,
-            );
+            )?;
         }
 
         // ---- mhsd type 5 (mhsd5_playlists) ----
@@ -2861,18 +2865,18 @@ impl ItunesDb {
                 &self.tracks,
                 &old_to_new,
                 &mut next_id,
-            );
+            )?;
         }
 
         // ---- mhsd type 4 (album index) ----
         {
             let mhsd4_start = w.pos();
             w.put_header(b"mhsd");
-            w.put_u32_le(40);
+            w.put_u32_le(96);
             let mhsd4_total_pos = w.pos();
             w.put_u32_le(0xFFFF_FFFF);
             w.put_u32_le(4);
-            w.put_zeros(24);
+            w.put_zeros(80);
 
             // mhla
             w.put_header(b"mhla");
@@ -2927,11 +2931,11 @@ impl ItunesDb {
         {
             let mhsd8_start = w.pos();
             w.put_header(b"mhsd");
-            w.put_u32_le(40);
+            w.put_u32_le(96);
             let mhsd8_total_pos = w.pos();
             w.put_u32_le(0xFFFF_FFFF);
             w.put_u32_le(8);
-            w.put_zeros(24);
+            w.put_zeros(80);
 
             // mhli
             w.put_header(b"mhli");
@@ -2960,33 +2964,35 @@ impl ItunesDb {
             w.fill_u32_le_at(mhsd8_total_pos, mhsd8_total);
         }
 
-        // ---- mhsd type 6 (empty stub) ----
+        // ---- mhsd type 6 (empty list) ----
         {
             w.put_header(b"mhsd");
-            w.put_u32_le(40);
-            w.put_u32_le(40); // total = hdr_size
+            w.put_u32_le(96);
+            w.put_u32_le(96 + 92);
             w.put_u32_le(6);
-            w.put_zeros(24);
+            w.put_zeros(80);
+            write_empty_track_list(&mut w);
         }
 
-        // ---- mhsd type 10 (empty stub) ----
+        // ---- mhsd type 10 (empty list) ----
         {
             w.put_header(b"mhsd");
-            w.put_u32_le(40);
-            w.put_u32_le(40);
+            w.put_u32_le(96);
+            w.put_u32_le(96 + 92);
             w.put_u32_le(10);
-            w.put_zeros(24);
+            w.put_zeros(80);
+            write_empty_track_list(&mut w);
         }
 
         // ---- mhsd type 9 (genius cuid), if present ----
         if let Some(cuid) = &self.genius_cuid {
             let cuid_bytes = cuid.as_bytes();
-            let total = 40 + cuid_bytes.len() as u32;
+            let total = 96 + cuid_bytes.len() as u32;
             w.put_header(b"mhsd");
-            w.put_u32_le(40);
+            w.put_u32_le(96);
             w.put_u32_le(total);
             w.put_u32_le(9);
-            w.put_zeros(24);
+            w.put_zeros(80);
             w.put_bytes(cuid_bytes);
         }
 
@@ -5483,26 +5489,169 @@ fn write_string_mhod(w: &mut Writer, mhod_type: u32, s: &str) {
     w.put_u32_le(mhod_type); // +0x0C mhod_type
     w.put_u32_le(0); // +0x10 padding
     w.put_u32_le(0); // +0x14 unk24
-    w.put_u32_le(0); // +0x18 string_pos (always 0)
+    w.put_u32_le(1); // +0x18 string type: 1 = UTF-16; iPods do not play a track whose path says 0
     w.put_u32_le(utf16_len); // +0x1C string_len (byte length)
-    w.put_u32_le(1); // +0x20 encoding: 1 = UTF-16 LE
+    w.put_u32_le(1); // +0x20 unknown, always 1
     w.put_u32_le(0); // +0x24 padding
     w.put_bytes(&utf16_bytes); // +0x28 string data
     let _ = start; // silence unused variable warning
 }
 
+/// Write an `mhlt` without tracks, which the sections of type 6 and 10 have.
+fn write_empty_track_list(w: &mut Writer) {
+    w.put_header(b"mhlt");
+    w.put_u32_le(92); // header size
+    w.put_zeros(84);
+}
+
 /// Write a MHOD type 100 (playlist position) record.
 ///
-/// Total size = 0x20 (32 bytes).
+/// Total size = 44 bytes.
 fn write_mhod100(w: &mut Writer, pos: u32) {
     w.put_header(b"mhod");
     w.put_u32_le(0x18); // header size
-    w.put_u32_le(0x20); // total size = 32
-    w.put_u32_le(100); // mhod_type
-    w.put_u32_le(0);
-    w.put_u32_le(0);
+    w.put_u32_le(44); // total size
+    w.put_u32_le(MHOD_PLAYLIST_POS);
+    w.put_zeros(8);
     w.put_u32_le(pos); // +0x18: track position
-    w.put_u32_le(0); // +0x1C padding
+    w.put_zeros(16); // +0x1C padding
+}
+
+/// Write the MHOD type 100 of a playlist itself: how iTunes shows its columns.
+///
+/// Mirrors `mk_long_mhod_id_playlist()`, whose constants it has.
+fn write_view_settings_mhod(w: &mut Writer) {
+    let start = w.pos();
+    w.put_header(b"mhod");
+    w.put_u32_le(24); // header size
+    w.put_u32_le(648); // total size
+    w.put_u32_le(MHOD_PLAYLIST_POS);
+    w.put_zeros(6 * 4);
+    for value in [0x01_0084, 5, 9, 3, 0x12_0001, 0, 0, 0] {
+        w.put_u32_le(value);
+    }
+    for (column, shown) in [
+        (0xc8_0002, 0),
+        (0x3c_000d, 0),
+        (0x7d_0004, 0),
+        (0x7d_0003, 0),
+        (0x64_0008, 0),
+        (0x64_0017, 1),
+        (0x50_0014, 1),
+        (0x7d_0015, 1),
+    ] {
+        w.put_u32_le(column);
+        w.put_u32_le(shown);
+        w.put_zeros(8);
+    }
+    w.put_zeros(648 - (w.pos() - start));
+}
+
+/// The first letter or digit of `text` in upper case, 0 for every digit and for none.
+///
+/// Mirrors `jump_table_letter()`.
+fn jump_letter(text: &str) -> u16 {
+    text.chars()
+        .find(|c| c.is_alphanumeric())
+        .filter(|c| c.is_alphabetic())
+        .and_then(|c| c.to_uppercase().next())
+        .map_or(u16::from(b'0'), |c| c.encode_utf16(&mut [0; 2])[0])
+}
+
+/// Write the sorting indexes of the main playlist (MHOD type 52), each with the places where a new
+/// letter starts in it (type 53).
+///
+/// Mirrors the `mhod52_*` functions. The entries are positions in `members`, as in libgpod.
+fn write_library_indexes(w: &mut Writer, members: &[&Track]) -> Result<()> {
+    const COLUMNS: usize = 5;
+    let collator = crate::sqlite::LibraryCollator::new("en")?;
+    let first = |values: [Option<&String>; 2]| {
+        let value = values.into_iter().flatten().find(|value| !value.is_empty());
+        value.cloned().unwrap_or_default()
+    };
+    // Title, artist, album, genre, composer.
+    let texts: Vec<[String; COLUMNS]> = members
+        .iter()
+        .map(|track| {
+            let mut artist = first([track.sort_artist.as_ref(), track.artist.as_ref()]);
+            let has_article = artist.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("the "));
+            if has_article && track.sort_artist.as_deref().unwrap_or("").is_empty() {
+                // Like iTunes, with the five characters after it.
+                artist = format!("{}, The\u{1}\u{1}\u{1}\u{1}\u{1}", &artist[4..]);
+            }
+            [
+                first([track.sort_title.as_ref(), track.title.as_ref()]),
+                artist,
+                first([track.sort_album.as_ref(), track.album.as_ref()]),
+                first([track.genre.as_ref(), None]),
+                first([track.sort_composer.as_ref(), track.composer.as_ref()]),
+            ]
+        })
+        .collect();
+    // Comparing numbers is much faster than comparing texts again in each of the five orders.
+    let mut ranks = vec![[0u32; COLUMNS]; members.len()];
+    for column in 0..COLUMNS {
+        let mut order: Vec<usize> = (0..members.len()).collect();
+        order.sort_by(|&a, &b| collator.compare(&texts[a][column], &texts[b][column]));
+        let mut rank = 0;
+        for (at, &member) in order.iter().enumerate() {
+            if at > 0 {
+                let before = &texts[order[at - 1]][column];
+                rank += u32::from(collator.compare(before, &texts[member][column]).is_ne());
+            }
+            ranks[member][column] = rank;
+        }
+    }
+    let [title, artist, album, genre, composer] = [0, 1, 2, 3, 4];
+    let orders: [(u32, &[usize]); COLUMNS] = [
+        (0x03, &[title]),
+        (0x05, &[artist, album]),
+        (0x04, &[album]),
+        (0x07, &[genre, artist, album]),
+        (0x12, &[composer, album]),
+    ];
+    for (kind, columns) in orders {
+        let mut order: Vec<usize> = (0..members.len()).collect();
+        order.sort_by_cached_key(|&member| {
+            let track = members[member];
+            let of_columns: Vec<u32> = columns.iter().map(|&column| ranks[member][column]).collect();
+            let place = (kind != 0x03).then_some((track.disc_number, track.track_number));
+            (of_columns, place, ranks[member][title])
+        });
+
+        w.put_header(b"mhod");
+        w.put_u32_le(24); // header size
+        w.put_u32_le(72 + 4 * order.len() as u32); // total size
+        w.put_u32_le(MHOD_LIBRARY_INDEX);
+        w.put_zeros(8);
+        w.put_u32_le(kind);
+        w.put_u32_le(order.len() as u32);
+        w.put_zeros(40);
+        let mut jumps: Vec<(u16, u32, u32)> = Vec::new();
+        for (at, &member) in (0..).zip(&order) {
+            w.put_u32_le(member as u32);
+            let letter = jump_letter(&texts[member][columns[0]]);
+            match jumps.last_mut() {
+                Some((last, _, count)) if *last == letter => *count += 1,
+                _ => jumps.push((letter, at, 1)),
+            }
+        }
+
+        w.put_header(b"mhod");
+        w.put_u32_le(24); // header size
+        w.put_u32_le(40 + 12 * jumps.len() as u32); // total size
+        w.put_u32_le(MHOD_LIBRARY_JUMPS);
+        w.put_zeros(8);
+        w.put_u32_le(kind);
+        w.put_u32_le(jumps.len() as u32);
+        w.put_zeros(8);
+        for (letter, start, count) in jumps {
+            w.put_u32_le(letter.into());
+            w.put_u32_le(start);
+            w.put_u32_le(count);
+        }
+    }
+    Ok(())
 }
 
 /// Write MHOD type 17: chapter data.
@@ -5802,14 +5951,14 @@ fn write_playlist_mhsd(
     tracks: &[Track],
     old_to_new: &std::collections::HashMap<u32, u32>,
     next_id: &mut u32,
-) {
+) -> Result<()> {
     let mhsd_start = w.pos();
     w.put_header(b"mhsd");
-    w.put_u32_le(40);
+    w.put_u32_le(96);
     let mhsd_total_pos = w.pos();
     w.put_u32_le(0xFFFF_FFFF);
     w.put_u32_le(mhsd_type);
-    w.put_zeros(24);
+    w.put_zeros(80);
 
     // mhlp header (92 bytes total)
     // Layout: "mhlp"(4) + hdr_size(4) + playlist_count(4) + zeros(80) = 92 bytes
@@ -5857,7 +6006,16 @@ fn write_playlist_mhsd(
 
         // Write MHOD type 1 (title) and optional smart-playlist data.
         write_string_mhod(w, MHOD_TITLE, &pl.name);
-        let mut mhod_count = 1u32;
+        write_view_settings_mhod(w);
+        let mut mhod_count = 2u32;
+        if pl.is_master && !entries.is_empty() {
+            let members: Vec<&Track> = entries
+                .iter()
+                .map(|entry| &tracks[entry.track_id as usize - 1])
+                .collect();
+            write_library_indexes(w, &members)?;
+            mhod_count += 10;
+        }
         if let Some(pref) = &pl.spl_pref {
             write_splpref_mhod(w, pref);
             mhod_count += 1;
@@ -5898,6 +6056,7 @@ fn write_playlist_mhsd(
     let _ = mhlp_start; // mhlp total is not written (no total_size field in mhlp)
     let mhsd_total = (w.pos() - mhsd_start) as u32;
     w.fill_u32_le_at(mhsd_total_pos, mhsd_total);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -10099,6 +10258,142 @@ mod tests {
             [1, 0, 9, 3, 0, 8],
         ];
         assert_eq!(written_entries(&bytes, 3), [master, mine, (false, grouped)]);
+    }
+
+    /// Type and bytes of each `mhod` of a playlist of the section of type 2.
+    fn written_mhods(bytes: &[u8], playlist: usize) -> Vec<(u32, Vec<u8>)> {
+        let r = Reader::from_bytes(bytes).unwrap();
+        let number = |at: usize| r.u32_at(at).unwrap() as usize;
+        let section = find_mhsd(&r, 2, number(4), number(0x14)).unwrap();
+        let mut at = section + number(section + 4);
+        at += number(at + 4);
+        for _ in 0..playlist {
+            at += number(at + 8);
+        }
+        let count = number(at + 12);
+        at += number(at + 4);
+        (0..count)
+            .map(|_| {
+                assert!(r.check_magic(at, b"mhod"));
+                let mhod = bytes[at..at + number(at + 8)].to_vec();
+                at += mhod.len();
+                (u32::from_le_bytes(mhod[12..16].try_into().unwrap()), mhod)
+            })
+            .collect()
+    }
+
+    fn numbers(bytes: &[u8]) -> Vec<u32> {
+        bytes
+            .chunks_exact(4)
+            .map(|four| u32::from_le_bytes(four.try_into().unwrap()))
+            .collect()
+    }
+
+    /// An iPod showed the tracks but did not play them while the first of these was 0.
+    #[test]
+    fn strings_say_that_they_are_utf_16() {
+        let mut db = db_with_podcasts();
+        db.tracks[0].ipod_path = Some(":iPod_Control:Music:F00:A.mp3".into());
+        db.tracks[0].artist = Some("Someone".into());
+        let bytes = db.serialize().unwrap();
+        let mut strings = 0;
+        for at in 0..bytes.len() - 40 {
+            let kind = u32::from_le_bytes(bytes[at + 12..at + 16].try_into().unwrap());
+            if &bytes[at..at + 4] == b"mhod" && (kind < 32 || kind >= 200) {
+                let fields = numbers(&bytes[at + 8..at + 40]);
+                assert_eq!(fields[0], fields[5] + 40);
+                assert_eq!((fields[4], fields[6], fields[7]), (1, 1, 0), "type {kind}");
+                strings += 1;
+            }
+        }
+        assert!(strings > 10, "{strings}");
+    }
+
+    #[test]
+    fn sections_are_written_as_libgpod_does() {
+        let mut db = db_with_podcasts();
+        db.genius_cuid = Some("0123".into());
+        let bytes = db.serialize().unwrap();
+        let r = Reader::from_bytes(&bytes).unwrap();
+        let number = |at: usize| r.u32_at(at).unwrap() as usize;
+        let (mut at, mut kinds) = (number(4), Vec::new());
+        for _ in 0..number(0x14) {
+            assert_eq!(number(at + 4), 96);
+            kinds.push(number(at + 12));
+            // Sections without content have an empty list.
+            if [6, 10].contains(&number(at + 12)) {
+                assert_eq!(number(at + 8), 96 + 92);
+                assert!(r.check_magic(at + 96, b"mhlt"));
+                assert_eq!((number(at + 100), number(at + 104)), (92, 0));
+            }
+            at += number(at + 8);
+        }
+        assert_eq!(at, bytes.len());
+        kinds.sort();
+        assert_eq!(kinds, [1, 2, 3, 4, 5, 6, 8, 9, 10]);
+        assert_eq!(ItunesDb::parse(&bytes).unwrap().genius_cuid.as_deref(), Some("0123"));
+    }
+
+    #[test]
+    fn playlists_have_view_settings_and_the_main_one_sorting_indexes() {
+        let mut db = ItunesDb::new();
+        for (id, title, artist, album, disc, number) in [
+            (1, "b", "The Band", "Z", 2, 1),
+            (2, "Élan", "abba", "Y", 1, 2),
+            (3, "10 more", "Zed", "Y", 1, 1),
+            (4, "a", "", "Z", 1, 9),
+            (5, "A podcast", "Nobody", "Show", 1, 1),
+        ] {
+            db.tracks.push(Track {
+                id,
+                dbid: id.into(),
+                title: Some(title.into()),
+                artist: Some(artist.into()).filter(|s: &String| !s.is_empty()),
+                album: Some(album.into()),
+                disc_number: disc,
+                track_number: number,
+                ..Default::default()
+            });
+        }
+        // The index counts the members of this playlist.
+        db.add_playlist(make_master_playlist(vec![1, 2, 3, 4]), None);
+        let mut mine = Playlist::new("Mine", false);
+        mine.track_ids = vec![1];
+        db.add_playlist(mine, None);
+        let bytes = db.serialize().unwrap();
+
+        let kinds = |list: &[(u32, Vec<u8>)]| list.iter().map(|m| m.0).collect::<Vec<_>>();
+        let mine = written_mhods(&bytes, 1);
+        assert_eq!(kinds(&mine), [1, 100]);
+        assert_eq!(mine[1].1.len(), 648);
+        assert_eq!(numbers(&mine[1].1)[10..15], [0x010084, 5, 9, 3, 0x120001]);
+
+        let main = written_mhods(&bytes, 0);
+        assert_eq!(kinds(&main), [1, 100, 52, 53, 52, 53, 52, 53, 52, 53, 52, 53]);
+        let index = |at: usize| {
+            let (order, jumps) = (numbers(&main[at].1), numbers(&main[at + 1].1));
+            assert_eq!((order[6], order[7]), (jumps[6], 4));
+            assert_eq!(jumps[7] as usize, (jumps.len() - 10) / 3);
+            let letter = |n: u32| char::from_u32(n).unwrap();
+            let jumps = jumps[10..].chunks(3).map(|j| (letter(j[0]), j[1], j[2]));
+            (order[6], order[18..].to_vec(), jumps.collect::<Vec<_>>())
+        };
+        assert_eq!(index(2), (3, vec![2, 3, 0, 1], vec![('0', 0, 1), ('A', 1, 1), ('B', 2, 1), ('É', 3, 1)]));
+        assert_eq!(index(4), (5, vec![3, 1, 0, 2], vec![('0', 0, 1), ('A', 1, 1), ('B', 2, 1), ('Z', 3, 1)]));
+        assert_eq!(index(6), (4, vec![2, 1, 3, 0], vec![('Y', 0, 2), ('Z', 2, 2)]));
+        assert_eq!(index(8), (7, vec![3, 1, 0, 2], vec![('0', 0, 4)]));
+        assert_eq!(index(10), (0x12, vec![2, 1, 3, 0], vec![('0', 0, 4)]));
+    }
+
+    #[test]
+    fn positions_of_entries_are_as_long_as_in_libgpod() {
+        let bytes = db_with_podcasts().serialize().unwrap();
+        let positions: Vec<_> = (0..bytes.len() - 16)
+            .filter(|&at| &bytes[at..at + 4] == b"mhip")
+            .map(|at| numbers(&bytes[at + 76..at + 88]))
+            .filter(|mhod| mhod[2] != 0 && mhod[1] == 24)
+            .collect();
+        assert!(positions.iter().filter(|mhod| mhod[2] == 44).count() >= 20);
     }
 
     #[test]
