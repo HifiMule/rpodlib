@@ -627,6 +627,11 @@ pub(crate) fn install_staged_set_with_backup_rename(
                 false,
                 false,
             ));
+            // The thumbnails the old one names are removed further down.
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(source_db)?
+                .sync_all()?;
             std::fs::rename(source_db, target_db)?;
             moved.last_mut().unwrap().4 = true;
         }

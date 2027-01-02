@@ -176,10 +176,12 @@ fn live_slots(
     Some((stride, offsets))
 }
 
+/// `limit`: how many bytes may be compacted. Other files keep their gaps.
 pub(crate) fn plan<'a>(
     directory: &Path,
     artwork: impl Iterator<Item = &'a Artwork>,
     formats: &[ArtworkFormat],
+    mut limit: u64,
 ) -> Result<ArtworkReclamation> {
     let mut live: HashMap<String, Vec<_>> = HashMap::new();
     for item in artwork
@@ -228,9 +230,11 @@ pub(crate) fn plan<'a>(
             let Some((stride, offsets)) = live_slots(items, format, metadata.len()) else {
                 continue;
             };
-            if offsets.len() as u64 * stride == metadata.len() {
+            let compacted = offsets.len() as u64 * stride;
+            if compacted == metadata.len() || compacted > limit {
                 continue;
             }
+            limit -= compacted;
             let filename = (1..=u32::MAX)
                 .map(|index| format!("F{}_{index}.ithmb", format.format_id))
                 .find(|name| reserved.insert(name.to_ascii_lowercase()))
@@ -257,4 +261,52 @@ pub(crate) fn plan<'a>(
         result.retired.push(RetiredThumbnail { name, metadata });
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_write_compacts_no_more_than_the_limit() {
+        let directory = tempfile_directory();
+        let model = crate::DeviceCapabilities::new(crate::IpodGeneration::Video1);
+        let mut format = model.cover_art_formats()[0].clone();
+        (format.format_id, format.padding) = (1, 0);
+        // Two files of two slots, each with one live slot, and one dead file.
+        for name in ["F1_1.ithmb", "F1_2.ithmb", "F1_3.ithmb"] {
+            fs::write(directory.join(name), [7; 16]).unwrap();
+        }
+        let artwork = [1, 2].map(|index| Artwork {
+            thumbnail: Some(Thumb::Ipod {
+                items: vec![IpodThumbItem {
+                    format_id: 1,
+                    filename: format!(":F1_{index}.ithmb"),
+                    size: 8,
+                    ..Default::default()
+                }],
+                rotation: 0,
+            }),
+            ..Default::default()
+        });
+        for (limit, compacted, retired) in [(7, 0, 1), (8, 1, 2), (15, 1, 2), (16, 2, 3)] {
+            let plan = plan(
+                &directory,
+                artwork.iter(),
+                std::slice::from_ref(&format),
+                limit,
+            )
+            .unwrap();
+            assert_eq!(plan.filenames().count(), compacted, "{limit}");
+            assert_eq!(plan.retired.len(), retired, "{limit}");
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn tempfile_directory() -> PathBuf {
+        let name = format!("rpodlib-compaction-limit-{}", std::process::id());
+        let directory = std::env::temp_dir().join(name);
+        fs::create_dir(&directory).unwrap();
+        directory
+    }
 }

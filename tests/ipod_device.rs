@@ -241,3 +241,118 @@ fn aggregate_storage_info_still_works() {
     let info = storage_info(std::env::temp_dir()).unwrap();
     assert!(info.free <= info.capacity);
 }
+
+fn two_colors(width: usize, height: usize) -> Thumb {
+    // Red on the left, blue on the right.
+    let row = (0..width).flat_map(|x| if x < width / 2 { [248, 0, 0] } else { [0, 0, 248] });
+    let row: Vec<u8> = row.collect();
+    Thumb::new_from_pixels(rpodlib::image::OwnedThumbnailPixels {
+        pixels: row.repeat(height),
+        width,
+        height,
+        layout: rpodlib::image::PixelLayout::Rgb,
+    })
+    .unwrap()
+}
+
+fn artwork_files(mount: &TestMount) -> Vec<String> {
+    let entries = fs::read_dir(mount.0.join("iPod_Control/Artwork")).unwrap();
+    let mut names: Vec<_> = entries
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn covers_given_as_pixels_need_no_other_library() {
+    if gdk_available() {
+        return;
+    }
+    let mount = TestMount::new("pixels");
+    // An iPod of the fifth generation: each track has its own image.
+    fs::write(mount.0.join("iPod_Control/Device/SysInfo"), "ModelNumStr: MA146\n").unwrap();
+    let mut db = ItunesDb::new();
+    db.mountpoint = Some(mount.0.clone());
+    let cover = two_colors(300, 150);
+    for dbid in [1001, 1002] {
+        let mut track = Track { dbid, ..Default::default() };
+        track.set_pixbuf_thumbnail(cover.clone()).unwrap();
+        db.add_track(track, None, false);
+    }
+    db.write_to_mountpoint().unwrap();
+
+    assert_eq!(artwork_files(&mount), ["ArtworkDB", "F1028_1.ithmb", "F1029_1.ithmb"]);
+    let artwork = mount.0.join("iPod_Control/Artwork");
+    let covers =
+        rpodlib::artworkdb::parse_photo_db(&fs::read(artwork.join("ArtworkDB")).unwrap()).unwrap();
+    assert_eq!(covers.photos.len(), 2);
+    let stored = ItunesDb::parse_from_mountpoint(&mount.0).unwrap();
+    for (track, photo) in stored.tracks.iter().zip(&covers.photos) {
+        assert_eq!((track.has_artwork, track.mhii_link), (1, photo.id));
+        assert_eq!(photo.dbid, track.dbid);
+        let Some(Thumb::Ipod { items, .. }) = &photo.thumbnail else {
+            panic!("no image");
+        };
+        for (item, size) in items.iter().zip([200usize, 100]) {
+            let format = rpodlib::DeviceCapabilities::new(rpodlib::IpodGeneration::Video1)
+                .cover_art_formats()
+                .into_iter()
+                .find(|format| format.format_id == item.format_id)
+                .unwrap();
+            let file = fs::read(artwork.join(&item.filename[1..])).unwrap();
+            let image = item.image_item(&format).unwrap().decode_ithmb(&file).unwrap();
+            assert_eq!((image.width, image.height), (size, size / 2));
+            let at = |x: usize| &image.pixels[(size * 10 + x) * 3..][..3];
+            assert_eq!((at(5), at(size - 5)), (&[248, 0, 0][..], &[0, 0, 248][..]));
+        }
+    }
+
+    // One leaves with its image, and the other keeps its own.
+    let mut db = stored;
+    db.tracks.remove(0);
+    let playlists = db.playlists.iter_mut();
+    playlists.for_each(|list| list.track_ids.clear());
+    db.write_to_mountpoint().unwrap();
+    assert_eq!(artwork_files(&mount), ["ArtworkDB", "F1028_2.ithmb", "F1029_2.ithmb"]);
+
+    // Images that have to be decoded still need it.
+    db.tracks[0].set_thumbnails_from_data(&PNG_1X1);
+    let error = db.write_to_mountpoint().unwrap_err().to_string();
+    assert!(error.contains("RPODLIB_GDK_PIXBUF_PATH"), "{error}");
+}
+
+#[test]
+fn an_artwork_database_that_cannot_be_rewritten_does_not_stop_the_library() {
+    for (name, model, damage) in [
+        ("foreign", "MA146", Some(&b"from another program"[..])),
+        ("unknown", "none", None),
+    ] {
+        let mount = TestMount::new(name);
+        let sysinfo = mount.0.join("iPod_Control/Device/SysInfo");
+        fs::write(&sysinfo, "ModelNumStr: MA146\n").unwrap();
+        // An image whose track is gone, which a rewrite would leave out.
+        let mut db = ItunesDb::new();
+        db.mountpoint = Some(mount.0.clone());
+        let mut gone = Track { dbid: 9, ..Default::default() };
+        gone.set_pixbuf_thumbnail(two_colors(10, 10)).unwrap();
+        db.add_track(gone, None, false);
+        db.write_to_mountpoint().unwrap();
+        let mut db = ItunesDb::new();
+        db.mountpoint = Some(mount.0.clone());
+        let path = mount.0.join("iPod_Control/Artwork/ArtworkDB");
+        if let Some(damage) = damage {
+            fs::write(&path, damage).unwrap();
+        }
+        let bytes = fs::read(&path).unwrap();
+        fs::write(&sysinfo, format!("ModelNumStr: {model}\n")).unwrap();
+        db.add_track(Track { dbid: 1, title: Some("Song".into()), ..Default::default() }, None, false);
+        db.write_to_mountpoint().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes, "{name}");
+
+        // New covers would be lost: that is told.
+        db.tracks[0].set_pixbuf_thumbnail(two_colors(10, 10)).unwrap();
+        assert!(db.write_to_mountpoint().is_err(), "{name}");
+        assert_eq!(fs::read(&path).unwrap(), bytes, "{name}");
+    }
+}

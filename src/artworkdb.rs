@@ -1690,7 +1690,7 @@ pub fn merge_existing_artwork(
         artwork_dir,
         additions,
         formats,
-        Some(processor),
+        Some(crate::image::ThumbnailScaler::Gdk(processor)),
         max_file_size,
         &[],
         &[],
@@ -1704,7 +1704,7 @@ pub(crate) fn merge_existing_artwork_replacing(
     artwork_dir: &std::path::Path,
     additions: &[Artwork],
     formats: &[crate::sysinfo::ArtworkFormat],
-    processor: Option<&crate::image::GdkThumbnailProcessor>,
+    processor: Option<crate::image::ThumbnailScaler<'_>>,
     max_file_size: usize,
     replacements: &[u64],
     reassigned_owners: &[(u32, u64)],
@@ -1762,7 +1762,7 @@ pub fn merge_existing_artwork_fs(
         reserved_names,
         additions,
         formats,
-        Some(processor),
+        Some(crate::image::ThumbnailScaler::Gdk(processor)),
         max_file_size,
         &[],
         &[],
@@ -1778,7 +1778,7 @@ fn merge_existing_artwork_from_bytes(
     mut reserved: std::collections::HashSet<String>,
     additions: &[Artwork],
     formats: &[crate::sysinfo::ArtworkFormat],
-    processor: Option<&crate::image::GdkThumbnailProcessor>,
+    processor: Option<crate::image::ThumbnailScaler<'_>>,
     max_file_size: usize,
     replacements: &[u64],
     reassigned_owners: &[(u32, u64)],
@@ -1976,7 +1976,7 @@ pub fn generate_artwork_with_limit(
     generate_artwork_reserved(
         artwork,
         formats,
-        processor,
+        crate::image::ThumbnailScaler::Gdk(processor),
         max_file_size,
         std::collections::HashSet::new(),
         &std::collections::BTreeMap::new(),
@@ -1986,7 +1986,7 @@ pub fn generate_artwork_with_limit(
 pub(crate) fn generate_artwork_configured(
     artwork: &[Artwork],
     formats: &[crate::sysinfo::ArtworkFormat],
-    processor: &crate::image::GdkThumbnailProcessor,
+    processor: crate::image::ThumbnailScaler<'_>,
     logical_uyvy_sizes: &std::collections::BTreeMap<i32, (u32, u32)>,
 ) -> Result<GeneratedArtwork> {
     generate_artwork_reserved(
@@ -2002,7 +2002,7 @@ pub(crate) fn generate_artwork_configured(
 fn generate_artwork_reserved(
     artwork: &[Artwork],
     formats: &[crate::sysinfo::ArtworkFormat],
-    processor: &crate::image::GdkThumbnailProcessor,
+    processor: crate::image::ThumbnailScaler<'_>,
     max_file_size: usize,
     mut reserved: std::collections::HashSet<String>,
     logical_uyvy_sizes: &std::collections::BTreeMap<i32, (u32, u32)>,
@@ -2072,14 +2072,14 @@ fn generate_artwork_reserved(
                 });
             }
             let item = if let Some(&(width, height)) = logical_uyvy_sizes.get(&format.format_id) {
-                builder.push_thumb_logical_uyvy(
+                builder.push_scaled_logical_uyvy(
                     processor,
                     image.thumbnail.as_ref().unwrap(),
                     width as usize,
                     height as usize,
                 )?
             } else {
-                builder.push_thumb(processor, image.thumbnail.as_ref().unwrap())?
+                builder.push_scaled(processor, image.thumbnail.as_ref().unwrap())?
             };
             items[index].push(item);
         }

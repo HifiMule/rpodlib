@@ -29,6 +29,8 @@ pub use preview::ThumbnailPreviewContext;
 
 use crate::device::DeviceCapabilities;
 pub use crate::gdk_pixbuf::GdkThumbnailProcessor;
+mod scale;
+pub(crate) use scale::ThumbnailScaler;
 use crate::sysinfo::{ArtworkFormat, ThumbFormat};
 use crate::{Error, ErrorKind, Result};
 
@@ -379,7 +381,15 @@ impl IthmbBuilder {
         processor: &GdkThumbnailProcessor,
         thumb: &crate::artwork::Thumb,
     ) -> Result<crate::artwork::IpodThumbItem> {
-        let image = processor.transform_thumb(thumb, &self.format)?;
+        self.push_scaled(ThumbnailScaler::Gdk(processor), thumb)
+    }
+
+    pub(crate) fn push_scaled(
+        &mut self,
+        scaler: ThumbnailScaler<'_>,
+        thumb: &crate::artwork::Thumb,
+    ) -> Result<crate::artwork::IpodThumbItem> {
+        let image = scaler.transform_thumb(thumb, &self.format)?;
         self.push(&image.as_view())
     }
 
@@ -392,12 +402,23 @@ impl IthmbBuilder {
         logical_width: usize,
         logical_height: usize,
     ) -> Result<crate::artwork::IpodThumbItem> {
+        let scaler = ThumbnailScaler::Gdk(processor);
+        self.push_scaled_logical_uyvy(scaler, thumb, logical_width, logical_height)
+    }
+
+    pub(crate) fn push_scaled_logical_uyvy(
+        &mut self,
+        scaler: ThumbnailScaler<'_>,
+        thumb: &crate::artwork::Thumb,
+        logical_width: usize,
+        logical_height: usize,
+    ) -> Result<crate::artwork::IpodThumbItem> {
         let mut logical_format = self.format.clone();
         logical_format.width =
             i32::try_from(logical_width).map_err(|_| image_err("invalid logical width"))?;
         logical_format.height =
             i32::try_from(logical_height).map_err(|_| image_err("invalid logical height"))?;
-        let image = processor.transform_thumb(thumb, &logical_format)?;
+        let image = scaler.transform_thumb(thumb, &logical_format)?;
         self.push_logical_uyvy(&image.as_view(), logical_width, logical_height)
     }
 

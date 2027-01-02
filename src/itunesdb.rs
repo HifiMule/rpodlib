@@ -1371,6 +1371,10 @@ pub struct ItunesDb {
     /// Explicit logical dimensions for UYVY format IDs with known even
     /// physical device canvases. This runtime configuration is not serialized.
     pub uyvy_logical_sizes: std::collections::BTreeMap<i32, (u32, u32)>,
+    /// How many bytes of thumbnails one write may compact, or any number when
+    /// `None`. The copies need twice that space beside the originals. What is
+    /// left is compacted by a later write. This is not serialized.
+    pub artwork_compaction_limit: Option<u64>,
     /// Active iPhone sync context held between [`start_sync`][Self::start_sync]
     /// and [`stop_sync`][Self::stop_sync].  `None` on non-iPhone devices or
     /// before the first `start_sync` call.  Mirrors
@@ -1482,6 +1486,7 @@ impl ItunesDb {
             sysinfo: self.sysinfo.clone(),
             artwork_cache: ArtworkCache::default(),
             uyvy_logical_sizes: self.uyvy_logical_sizes.clone(),
+            artwork_compaction_limit: self.artwork_compaction_limit,
             #[cfg(feature = "iphone")]
             iphone_sync_context: None,
             #[cfg(feature = "iphone")]
@@ -1489,7 +1494,26 @@ impl ItunesDb {
         }
     }
 
+    /// An ArtworkDB that cannot be read or rewritten, as one of another program
+    /// may be, is left as it is unless there are new covers for it. The tracks
+    /// can be written without it.
     fn prepare_pending_artwork(
+        &self,
+        mountpoint: &Path,
+        caps: &crate::device::DeviceCapabilities<'_>,
+        timezone: i32,
+    ) -> crate::Result<Option<(Self, PendingArtworkWrite)>> {
+        let has_pending = self
+            .tracks
+            .iter()
+            .any(|track| track.pending_artwork.is_some());
+        match self.prepare_artwork_update(mountpoint, caps, timezone) {
+            Err(crate::Error::Parse { .. }) if !has_pending => Ok(None),
+            result => result,
+        }
+    }
+
+    fn prepare_artwork_update(
         &self,
         mountpoint: &Path,
         caps: &crate::device::DeviceCapabilities<'_>,
@@ -1573,6 +1597,7 @@ impl ItunesDb {
                     .filter(|image| live_ids.contains(&image.id))
                     .map(AsRef::as_ref),
                 &formats,
+                self.artwork_compaction_limit.unwrap_or(u64::MAX),
             )?;
             if !has_pending && replacements.is_empty() && reclamation.retired.is_empty() {
                 let mut seen = std::collections::HashSet::new();
@@ -1615,10 +1640,25 @@ impl ItunesDb {
                 }
             }
         }
-        let processor = if has_pending {
+        // Pixels can be scaled without GdkPixbuf, which then need not be there.
+        let only_pixels = self.tracks.iter().all(|track| {
+            matches!(
+                track.pending_artwork,
+                None | Some(crate::artwork::Thumb::Pixbuf { .. })
+            )
+        });
+        let built_in = only_pixels
+            && ["RPODLIB_GDK_PIXBUF_PATH", "RPODLIB_GOBJECT_PATH"]
+                .iter()
+                .all(|name| std::env::var_os(name).is_none());
+        let gdk = if has_pending && !built_in {
             Some(crate::image::GdkThumbnailProcessor::from_environment()?)
         } else {
             None
+        };
+        let processor = match &gdk {
+            Some(gdk) => Some(crate::image::ThumbnailScaler::Gdk(gdk)),
+            None => has_pending.then_some(crate::image::ThumbnailScaler::BuiltIn),
         };
         if existing.is_none()
             && self.tracks.iter().any(|track| {
@@ -1800,7 +1840,7 @@ impl ItunesDb {
                 &directory,
                 &additions,
                 &formats,
-                processor.as_ref(),
+                processor,
                 256_000_000,
                 &replacements,
                 &reassigned,
@@ -1820,7 +1860,7 @@ impl ItunesDb {
                 crate::artworkdb::generate_artwork_configured(
                     &additions,
                     &formats,
-                    processor.as_ref().ok_or_else(|| {
+                    processor.ok_or_else(|| {
                         itunes_err("thumbnail processor is required for new artwork")
                     })?,
                     &self.uyvy_logical_sizes,
@@ -1867,6 +1907,7 @@ impl ItunesDb {
             sysinfo: None,
             artwork_cache: ArtworkCache::default(),
             uyvy_logical_sizes: std::collections::BTreeMap::new(),
+            artwork_compaction_limit: None,
             #[cfg(feature = "iphone")]
             iphone_sync_context: None,
             #[cfg(feature = "iphone")]
@@ -5315,7 +5356,9 @@ impl Track {
         self.set_pixbuf_thumbnail(thumb)
     }
 
-    pub(crate) fn set_pixbuf_thumbnail(&mut self, thumb: crate::Thumb) -> Result<()> {
+    /// Associate a pixbuf-backed thumbnail, which several tracks can share without copies.
+    /// Writing pixels needs no GdkPixbuf: see [`crate::image`].
+    pub fn set_pixbuf_thumbnail(&mut self, thumb: crate::Thumb) -> Result<()> {
         let rotation = thumb.rotation();
         let mut artwork = crate::Artwork::new();
         artwork.set_thumbnail_from_pixbuf(thumb, rotation)?;
@@ -6139,6 +6182,7 @@ fn parse_mhbd(r: &Reader<'_>) -> Result<ItunesDb> {
         sysinfo: None,
         artwork_cache: ArtworkCache::default(),
         uyvy_logical_sizes: std::collections::BTreeMap::new(),
+        artwork_compaction_limit: None,
         #[cfg(feature = "iphone")]
         iphone_sync_context: None,
         #[cfg(feature = "iphone")]
